@@ -1,4 +1,4 @@
-"""50-class CJK Nano fp32 vs t2 + q8 shootout for little-ocr v2."""
+"""CJK Nano fp32 vs t2 + q8 shootout for little-ocr v2 (50-class and 800-class)."""
 from __future__ import annotations
 
 import argparse
@@ -9,11 +9,13 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
+import torch.nn.functional as F
 
+from ..classes import KANJI_L1
 from .eval import check_promotion, evaluate_arms
 from .model import RecogniserV2, V2Config
 from .render import AugmentConfig, discover_cjk_fonts, render_glyph
-from .train import TrainConfig, train_steps
+from .train import TrainConfig, compute_telemetry, cosface_margin, cosine_lr, train_steps
 
 # 50 common CJK kanji/hanzi supported across JP/CN/KR system fonts.
 CJK_50_CHARS: tuple[str, ...] = tuple(
@@ -153,7 +155,179 @@ def build_dataset(
     return torch.from_numpy(xs), torch.from_numpy(ys)
 
 
+def select_cjk_chars(n_classes: int, fonts: list[str]) -> tuple[str, ...]:
+    """Select ``n_classes`` distinct CJK characters supported across the given fonts."""
+    if n_classes <= 50:
+        return CJK_50_CHARS[:n_classes]
+
+    loaded_fonts: list[ImageFont.FreeTypeFont] = []
+    for path in fonts:
+        try:
+            loaded_fonts.append(ImageFont.truetype(path, size=24))
+        except OSError:
+            continue
+
+    selected: list[str] = []
+    seen: set[str] = set()
+    candidates = list(CJK_50_CHARS) + list(KANJI_L1)
+    for ch in candidates:
+        if ch in seen:
+            continue
+        if loaded_fonts:
+            supported = True
+            for font in loaded_fonts:
+                try:
+                    if font.getmask(ch).getbbox() is None:
+                        supported = False
+                        break
+                except Exception:
+                    supported = False
+                    break
+            if not supported:
+                continue
+        seen.add(ch)
+        selected.append(ch)
+        if len(selected) >= n_classes:
+            break
+
+    if len(selected) < n_classes:
+        for cp in range(0x4E00, 0x9FFF + 1):
+            ch = chr(cp)
+            if ch in seen:
+                continue
+            if loaded_fonts:
+                supported = True
+                for font in loaded_fonts:
+                    try:
+                        if font.getmask(ch).getbbox() is None:
+                            supported = False
+                            break
+                    except Exception:
+                        supported = False
+                        break
+                if not supported:
+                    continue
+            seen.add(ch)
+            selected.append(ch)
+            if len(selected) >= n_classes:
+                break
+
+    if len(selected) < n_classes:
+        raise RuntimeError(
+            f"Could only find {len(selected)} CJK chars supported across {len(loaded_fonts)} fonts (requested {n_classes})"
+        )
+    return tuple(selected)
+
+
+def _train_fp32_with_midpoint_snapshot(
+    model: RecogniserV2,
+    samples_x: torch.Tensor,
+    samples_y: torch.Tensor,
+    cfg: TrainConfig,
+    mid_step: int,
+) -> tuple[dict, dict[str, torch.Tensor]]:
+    """Train fp32 for ``cfg.total_steps`` and snapshot weights after ``mid_step`` steps."""
+    torch.manual_seed(cfg.seed)
+    gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
+
+    device = samples_x.device
+    n_samples = samples_x.shape[0]
+    batch_size = min(cfg.batch_size, n_samples)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=cfg.lr,
+        weight_decay=cfg.weight_decay,
+        betas=cfg.betas,
+    )
+
+    model.train()
+    initial_loss = 0.0
+    last_step_loss = 0.0
+    last_telemetry: dict[str, float] = {
+        "emb_std": 0.0,
+        "grad_norm": 0.0,
+        "t2_zero_rate": 0.0,
+    }
+    mid_snapshot: dict[str, torch.Tensor] | None = None
+
+    for step in range(cfg.total_steps):
+        if batch_size == n_samples:
+            bx, by = samples_x, samples_y
+        else:
+            idx = torch.randint(0, n_samples, (batch_size,), generator=gen).to(device)
+            bx, by = samples_x[idx], samples_y[idx]
+
+        lr = cosine_lr(
+            step,
+            cfg.total_steps,
+            cfg.lr,
+            warmup_frac=cfg.warmup_frac,
+            min_lr_frac=cfg.min_lr_frac,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        margin = cosface_margin(
+            step,
+            cfg.total_steps,
+            margin_start=cfg.margin_start,
+            margin_end=cfg.margin_end,
+            ramp_frac=cfg.margin_ramp_frac,
+        )
+
+        optimizer.zero_grad(set_to_none=True)
+        logits, emb = model(bx, targets=by, margin=margin)
+        loss = F.cross_entropy(logits, by)
+        loss.backward()
+
+        grad_norm = float(
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item()
+        )
+        optimizer.step()
+
+        loss_val = float(loss.detach().item())
+        if step == 0:
+            initial_loss = loss_val
+        last_step_loss = loss_val
+
+        if step == mid_step - 1:
+            mid_snapshot = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
+
+        if step == cfg.total_steps - 1:
+            last_telemetry = compute_telemetry(model, emb, grad_norm)
+
+    if mid_snapshot is None:
+        mid_snapshot = {
+            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+        }
+
+    model.eval()
+    with torch.no_grad():
+        eval_bs = 512
+        correct = 0
+        for start in range(0, n_samples, eval_bs):
+            ex = samples_x[start : start + eval_bs]
+            ey = samples_y[start : start + eval_bs]
+            eval_logits, _ = model(ex)
+            correct += int((eval_logits.argmax(dim=-1) == ey).sum().item())
+        final_acc = float(correct) / float(max(1, n_samples))
+
+    return (
+        {
+            "initial_loss": initial_loss,
+            "final_loss": last_step_loss,
+            "final_acc": final_acc,
+            "telemetry": last_telemetry,
+        },
+        mid_snapshot,
+    )
+
+
 def run_shootout(
+    n_classes: int = 50,
     total_steps: int = 400,
     batch_size: int = 64,
     lr: float = 2e-3,
@@ -162,23 +336,27 @@ def run_shootout(
     train_per_class: int = 40,
     val_per_class: int = 10,
     seed: int = 42,
+    equal_budget: bool | None = None,
     out_path: Path | None = None,
 ) -> dict:
-    """Run the 50-class CJK Nano fp32 vs t2 (cold & warm-start) + q8 shootout and save JSON summary."""
+    """Run the CJK Nano fp32 vs t2 + q8 shootout and save JSON summary."""
     t0_total = time.perf_counter()
-    assert len(CJK_50_CHARS) == 50 and len(set(CJK_50_CHARS)) == 50
+    use_equal_budget = (n_classes > 50) if equal_budget is None else equal_budget
+    stage = "800class" if n_classes == 800 else "50class"
 
     all_fonts = discover_cjk_fonts()
     cjk_fonts = filter_cjk_fonts(all_fonts)
     train_fonts, val_fonts = split_fonts(cjk_fonts)
+    chars = select_cjk_chars(n_classes, cjk_fonts)
+    assert len(chars) == n_classes and len(set(chars)) == n_classes
 
     aug_cfg = AugmentConfig()
     t0_data = time.perf_counter()
     x_train, y_train = build_dataset(
-        CJK_50_CHARS, train_fonts, train_per_class, seed=seed, aug_cfg=aug_cfg
+        chars, train_fonts, train_per_class, seed=seed, aug_cfg=aug_cfg
     )
     x_val, y_val = build_dataset(
-        CJK_50_CHARS, val_fonts, val_per_class, seed=seed + 1000, aug_cfg=aug_cfg
+        chars, val_fonts, val_per_class, seed=seed + 1000, aug_cfg=aug_cfg
     )
     data_sec = time.perf_counter() - t0_data
 
@@ -194,7 +372,14 @@ def run_shootout(
         total_steps=total_steps,
         seed=seed,
     )
-    effective_warm_steps = total_steps if warm_steps is None else warm_steps
+
+    if use_equal_budget:
+        mid_step = total_steps // 2
+        effective_warm_steps = total_steps - mid_step
+    else:
+        mid_step = total_steps
+        effective_warm_steps = total_steps if warm_steps is None else warm_steps
+
     warm_cfg = TrainConfig(
         lr=warm_lr,
         batch_size=batch_size,
@@ -206,41 +391,72 @@ def run_shootout(
 
     # Arm A: fp32 Nano
     torch.manual_seed(seed)
-    model_fp32 = RecogniserV2(V2Config.nano(n_prototypes=50, ternary=False)).to(device)
+    model_fp32 = RecogniserV2(V2Config.nano(n_prototypes=n_classes, ternary=False)).to(device)
     t0_fp32 = time.perf_counter()
-    res_fp32 = train_steps(model_fp32, x_train, y_train, cfg=train_cfg)
+    if use_equal_budget:
+        res_fp32, warm_init_state = _train_fp32_with_midpoint_snapshot(
+            model_fp32, x_train, y_train, cfg=train_cfg, mid_step=mid_step
+        )
+    else:
+        res_fp32 = train_steps(model_fp32, x_train, y_train, cfg=train_cfg)
+        warm_init_state = model_fp32.state_dict()
     fp32_sec = time.perf_counter() - t0_fp32
     fp32_sps = (total_steps * batch_size) / max(fp32_sec, 1e-6)
 
-    # Arm B/C (cold-start): t2 Nano from scratch
-    torch.manual_seed(seed)
-    model_t2 = RecogniserV2(V2Config.nano(n_prototypes=50, ternary=True)).to(device)
-    t0_t2 = time.perf_counter()
-    res_t2 = train_steps(model_t2, x_train, y_train, cfg=train_cfg)
-    t2_sec = time.perf_counter() - t0_t2
-    t2_sps = (total_steps * batch_size) / max(t2_sec, 1e-6)
+    # Arm B/C (cold-start): only run in non-equal-budget mode (50-class default)
+    res_t2: dict | None = None
+    arms: dict[str, float] | None = None
+    passed: bool | None = None
+    reasons: list[str] | None = None
+    t2_sec = 0.0
+    t2_sps = 0.0
+    if not use_equal_budget:
+        torch.manual_seed(seed)
+        model_t2 = RecogniserV2(V2Config.nano(n_prototypes=n_classes, ternary=True)).to(device)
+        t0_t2 = time.perf_counter()
+        res_t2 = train_steps(model_t2, x_train, y_train, cfg=train_cfg)
+        t2_sec = time.perf_counter() - t0_t2
+        t2_sps = (total_steps * batch_size) / max(t2_sec, 1e-6)
+        arms = evaluate_arms(model_fp32, model_t2, x_val, y_val)
+        passed, reasons = check_promotion(stage, arms)
 
-    # Arm B/C (warm-start): t2 Nano initialized from fp32 weights
+    # Arm B/C (warm-start): t2 Nano initialized from fp32 weights (midpoint for equal-budget)
     torch.manual_seed(seed)
-    model_t2_warm = RecogniserV2(V2Config.nano(n_prototypes=50, ternary=True)).to(device)
-    model_t2_warm.load_state_dict(model_fp32.state_dict())
+    model_t2_warm = RecogniserV2(V2Config.nano(n_prototypes=n_classes, ternary=True)).to(device)
+    model_t2_warm.load_state_dict(warm_init_state)
     t0_t2_warm = time.perf_counter()
     res_t2_warm = train_steps(model_t2_warm, x_train, y_train, cfg=warm_cfg)
     t2_warm_sec = time.perf_counter() - t0_t2_warm
     t2_warm_sps = (effective_warm_steps * batch_size) / max(t2_warm_sec, 1e-6)
 
-    # Evaluate Arm A (fp32), Arm B (t2), Arm C (t2 + q8) on held-out fonts
-    arms = evaluate_arms(model_fp32, model_t2, x_val, y_val)
-    passed, reasons = check_promotion("50class", arms)
-
     arms_warm = evaluate_arms(model_fp32, model_t2_warm, x_val, y_val)
-    passed_warm, reasons_warm = check_promotion("50class", arms_warm)
+    passed_warm, reasons_warm = check_promotion(stage, arms_warm)
     total_sec = time.perf_counter() - t0_total
 
-    summary = {
-        "experiment": "50class_nano_fp32_vs_t2_q8",
+    train_metrics: dict[str, float] = {
+        "fp32_final_loss": round(res_fp32["final_loss"], 4),
+        "fp32_train_acc": round(res_fp32["final_acc"], 4),
+        "fp32_emb_std": round(res_fp32["telemetry"]["emb_std"], 5),
+        "t2_warm_final_loss": round(res_t2_warm["final_loss"], 4),
+        "t2_warm_train_acc": round(res_t2_warm["final_acc"], 4),
+        "t2_warm_emb_std": round(res_t2_warm["telemetry"]["emb_std"], 5),
+        "t2_warm_zero_rate": round(res_t2_warm["telemetry"]["t2_zero_rate"], 4),
+    }
+    if res_t2 is not None:
+        train_metrics.update(
+            {
+                "t2_final_loss": round(res_t2["final_loss"], 4),
+                "t2_train_acc": round(res_t2["final_acc"], 4),
+                "t2_emb_std": round(res_t2["telemetry"]["emb_std"], 5),
+                "t2_zero_rate": round(res_t2["telemetry"]["t2_zero_rate"], 4),
+            }
+        )
+
+    summary: dict = {
+        "experiment": f"{n_classes}class_nano_fp32_vs_t2_q8",
         "device": str(device),
-        "n_classes": len(CJK_50_CHARS),
+        "n_classes": n_classes,
+        "equal_budget": use_equal_budget,
         "train_samples": int(x_train.shape[0]),
         "val_samples": int(x_val.shape[0]),
         "train_fonts": [Path(f).name for f in train_fonts],
@@ -249,8 +465,10 @@ def run_shootout(
             "lr": lr,
             "batch_size": batch_size,
             "total_steps": total_steps,
+            "fp32_steps_before_warm": mid_step,
             "warm_lr": warm_lr,
             "warm_steps": effective_warm_steps,
+            "warm_total_steps": mid_step + effective_warm_steps,
             "warm_margin_start": 0.15,
             "warm_margin_end": 0.15,
             "seed": seed,
@@ -265,58 +483,53 @@ def run_shootout(
             "t2_warm_samples_per_sec": round(t2_warm_sps, 1),
             "total_sec": round(total_sec, 3),
         },
-        "train_metrics": {
-            "fp32_final_loss": round(res_fp32["final_loss"], 4),
-            "fp32_train_acc": round(res_fp32["final_acc"], 4),
-            "fp32_emb_std": round(res_fp32["telemetry"]["emb_std"], 5),
-            "t2_final_loss": round(res_t2["final_loss"], 4),
-            "t2_train_acc": round(res_t2["final_acc"], 4),
-            "t2_emb_std": round(res_t2["telemetry"]["emb_std"], 5),
-            "t2_zero_rate": round(res_t2["telemetry"]["t2_zero_rate"], 4),
-            "t2_warm_final_loss": round(res_t2_warm["final_loss"], 4),
-            "t2_warm_train_acc": round(res_t2_warm["final_acc"], 4),
-            "t2_warm_emb_std": round(res_t2_warm["telemetry"]["emb_std"], 5),
-            "t2_warm_zero_rate": round(res_t2_warm["telemetry"]["t2_zero_rate"], 4),
-        },
-        "val_arms": {k: round(v, 4) for k, v in arms.items()},
-        "promotion_gate": {
-            "stage": "50class",
-            "passed": passed,
-            "reasons": reasons,
-        },
+        "train_metrics": train_metrics,
         "val_arms_warm": {k: round(v, 4) for k, v in arms_warm.items()},
         "promotion_gate_warm": {
-            "stage": "50class",
+            "stage": stage,
             "passed": passed_warm,
             "reasons": reasons_warm,
         },
     }
+    if arms is not None and passed is not None and reasons is not None:
+        summary["val_arms"] = {k: round(v, 4) for k, v in arms.items()}
+        summary["promotion_gate"] = {
+            "stage": stage,
+            "passed": passed,
+            "reasons": reasons,
+        }
 
     if out_path is None:
-        out_path = Path(__file__).resolve().parents[2] / "runs" / "v2_shootout_50.json"
+        out_path = Path(__file__).resolve().parents[2] / "runs" / f"v2_shootout_{n_classes}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="50-class CJK Nano fp32 vs t2+q8 shootout")
+    parser = argparse.ArgumentParser(description="CJK Nano fp32 vs t2+q8 shootout")
+    parser.add_argument("--classes", type=int, default=50)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--warm-lr", type=float, default=1e-3)
     parser.add_argument("--train-per-class", type=int, default=40)
     parser.add_argument("--val-per-class", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--equal-budget", action="store_true", default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
     summary = run_shootout(
+        n_classes=args.classes,
         total_steps=args.steps,
         batch_size=args.batch_size,
         lr=args.lr,
+        warm_lr=args.warm_lr,
         train_per_class=args.train_per_class,
         val_per_class=args.val_per_class,
         seed=args.seed,
+        equal_budget=args.equal_budget,
         out_path=args.out,
     )
     print(json.dumps(summary, indent=2))
