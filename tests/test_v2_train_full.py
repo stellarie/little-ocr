@@ -11,9 +11,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from little_ocr.v2.datasets import KMNIST_CHARS
+from little_ocr.v2.render import discover_cjk_fonts
 from little_ocr.v2.runtime import StandaloneRecogniser
-from little_ocr.v2.shootout import CJK_50_CHARS
-from little_ocr.v2.train_full import main, run_train_full
+from little_ocr.v2.shootout import CJK_50_CHARS, filter_cjk_fonts, split_fonts
+from little_ocr.v2.train_full import _get_font_cmap, _select_training_chars, main, run_train_full
 
 
 def test_train_full_cli_smoke_and_standalone_load(tmp_path: Path) -> None:
@@ -42,9 +43,13 @@ def test_train_full_cli_smoke_and_standalone_load(tmp_path: Path) -> None:
     locr_path = out_dir / "little_ocr_v2_nano.locr"
     q8pack_path = out_dir / "pan_cjk.q8pack"
     summary_path = out_dir / "summary.json"
+    fp32_ckpt = out_dir / "fp32.pt"
+    t2_ckpt = out_dir / "t2.pt"
 
     assert locr_path.is_file() and locr_path.stat().st_size > 0
     assert q8pack_path.is_file() and q8pack_path.stat().st_size > 0
+    assert fp32_ckpt.is_file() and fp32_ckpt.stat().st_size > 0
+    assert t2_ckpt.is_file() and t2_ckpt.stat().st_size > 0
     assert summary_path.is_file()
 
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -206,3 +211,48 @@ def test_train_full_with_kmnist_parquet(tmp_path: Path) -> None:
 
     summary_disk = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert "val_arms_kmnist" in summary_disk
+
+
+def test_select_training_chars_pan_cjk_10k_and_init_from(tmp_path: Path) -> None:
+    cjk_fonts = filter_cjk_fonts(discover_cjk_fonts())
+    train_fonts, val_fonts = split_fonts(cjk_fonts)
+
+    chars_10k = _select_training_chars(10000, train_fonts, val_fonts, include_kana=True)
+    assert len(chars_10k) == 10000
+    assert len(set(chars_10k)) == 10000
+
+    train_cmaps = [_get_font_cmap(f) for f in train_fonts]
+    val_cmaps = [_get_font_cmap(f) for f in val_fonts]
+    min_train = min(2, len(train_fonts))
+    for ch in chars_10k[:200] + chars_10k[-200:]:
+        cp = ord(ch)
+        assert sum(1 for cmap in train_cmaps if cp in cmap) >= min_train
+        assert sum(1 for cmap in val_cmaps if cp in cmap) >= 1
+
+    # Warm-start from 8-class fp32.pt into 12-class run
+    out_small = tmp_path / "small"
+    run_train_full(
+        arch="nano",
+        n_classes=8,
+        fp32_steps=4,
+        qat_steps=4,
+        train_per_class=2,
+        val_per_class=1,
+        out_dir=out_small,
+        bench_iters=3,
+    )
+    out_large = tmp_path / "large"
+    summary_large = run_train_full(
+        arch="nano",
+        n_classes=12,
+        fp32_steps=4,
+        qat_steps=4,
+        train_per_class=2,
+        val_per_class=1,
+        out_dir=out_large,
+        init_from=out_small / "fp32.pt",
+        bench_iters=3,
+    )
+    assert summary_large["n_classes"] == 12
+    assert (out_large / "fp32.pt").is_file()
+    assert (out_large / "t2.pt").is_file()

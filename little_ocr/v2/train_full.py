@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import struct
 import time
 from typing import Any
 
@@ -11,6 +12,7 @@ import numpy as np
 from PIL import Image
 import torch
 
+from ..classes import HIRAGANA, KANJI_L1, KANJI_L2, KATAKANA
 from .datasets import (
     KMNIST_CHARS,
     load_glyph_atlas_parquet,
@@ -23,9 +25,116 @@ from .historical import BalancedScriptSampler, HistoricalSample, split_by_source
 from .model import RecogniserV2, V2Config
 from .render import AugmentConfig, discover_cjk_fonts, render_glyph
 from .runtime import StandaloneRecogniser
-from .shootout import filter_cjk_fonts, select_cjk_chars, split_fonts
+from .shootout import CJK_50_CHARS, filter_cjk_fonts, split_fonts
 from .taxonomy import PrototypeEntry, VocabPack
 from .train import TrainConfig, train_steps
+
+_FONT_CMAP_CACHE: dict[str, set[int]] = {}
+
+
+def _parse_cmap_pure_python(font_path: str) -> set[int]:
+    """Read Unicode codepoints from a .ttf/.otf/.ttc cmap table (format 4 & 12)."""
+    data = Path(font_path).read_bytes()
+    if len(data) < 16:
+        return set()
+
+    sfnt_off = struct.unpack_from(">I", data, 12)[0] if data[:4] == b"ttcf" else 0
+    if sfnt_off + 12 > len(data):
+        return set()
+
+    num_tables = struct.unpack_from(">H", data, sfnt_off + 4)[0]
+    cmap_off = -1
+    for i in range(num_tables):
+        rec = sfnt_off + 12 + i * 16
+        if rec + 16 > len(data):
+            break
+        if data[rec : rec + 4] == b"cmap":
+            cmap_off = struct.unpack_from(">I", data, rec + 8)[0]
+            break
+    if cmap_off < 0 or cmap_off + 4 > len(data):
+        return set()
+
+    num_subtables = struct.unpack_from(">H", data, cmap_off + 2)[0]
+    best_fmt12: int | None = None
+    best_fmt4: int | None = None
+    for i in range(num_subtables):
+        rec = cmap_off + 4 + i * 8
+        if rec + 8 > len(data):
+            break
+        platform_id, encoding_id, sub_rel = struct.unpack_from(">HHI", data, rec)
+        sub_off = cmap_off + sub_rel
+        if sub_off + 2 > len(data):
+            continue
+        fmt = struct.unpack_from(">H", data, sub_off)[0]
+        if fmt == 12 and (platform_id == 0 or (platform_id == 3 and encoding_id == 10)):
+            best_fmt12 = sub_off
+        elif fmt == 4 and (platform_id == 0 or (platform_id == 3 and encoding_id == 1)):
+            best_fmt4 = sub_off
+
+    codepoints: set[int] = set()
+    if best_fmt12 is not None and best_fmt12 + 16 <= len(data):
+        n_groups = struct.unpack_from(">I", data, best_fmt12 + 12)[0]
+        pos = best_fmt12 + 16
+        for _ in range(n_groups):
+            if pos + 12 > len(data):
+                break
+            start_cp, end_cp, _ = struct.unpack_from(">III", data, pos)
+            codepoints.update(range(start_cp, end_cp + 1))
+            pos += 12
+        return codepoints
+
+    if best_fmt4 is not None and best_fmt4 + 14 <= len(data):
+        seg_count_x2 = struct.unpack_from(">H", data, best_fmt4 + 6)[0]
+        seg_count = seg_count_x2 // 2
+        end_off = best_fmt4 + 14
+        start_off = end_off + seg_count_x2 + 2
+        delta_off = start_off + seg_count_x2
+        range_off = delta_off + seg_count_x2
+        for i in range(seg_count):
+            end_cp = struct.unpack_from(">H", data, end_off + 2 * i)[0]
+            start_cp = struct.unpack_from(">H", data, start_off + 2 * i)[0]
+            if start_cp == 0xFFFF and end_cp == 0xFFFF:
+                continue
+            id_delta = struct.unpack_from(">h", data, delta_off + 2 * i)[0]
+            id_range_pos = range_off + 2 * i
+            id_range_offset = struct.unpack_from(">H", data, id_range_pos)[0]
+            if id_range_offset == 0:
+                for cp in range(start_cp, end_cp + 1):
+                    if (cp + id_delta) & 0xFFFF != 0:
+                        codepoints.add(cp)
+            else:
+                for cp in range(start_cp, end_cp + 1):
+                    glyph_pos = id_range_pos + id_range_offset + 2 * (cp - start_cp)
+                    if glyph_pos + 2 <= len(data):
+                        gid = struct.unpack_from(">H", data, glyph_pos)[0]
+                        if gid != 0 and (gid + id_delta) & 0xFFFF != 0:
+                            codepoints.add(cp)
+    return codepoints
+
+
+def _get_font_cmap(font_path: str) -> set[int]:
+    """Return cached Unicode codepoints supported by a .ttf/.otf/.ttc font."""
+    cached = _FONT_CMAP_CACHE.get(font_path)
+    if cached is not None:
+        return cached
+    try:
+        from fontTools.ttLib import TTFont  # type: ignore[import-not-found]
+
+        kwargs: dict[str, Any] = {"lazy": True}
+        if font_path.lower().endswith(".ttc"):
+            kwargs["fontNumber"] = 0
+        with TTFont(font_path, **kwargs) as tt:
+            cmap = tt.getBestCmap()
+            codepoints = set(cmap.keys()) if cmap else set()
+    except ImportError:
+        try:
+            codepoints = _parse_cmap_pure_python(font_path)
+        except Exception:
+            codepoints = set()
+    except Exception:
+        codepoints = set()
+    _FONT_CMAP_CACHE[font_path] = codepoints
+    return codepoints
 
 
 def build_multifont_dataset(
@@ -45,10 +154,15 @@ def build_multifont_dataset(
     xs = np.empty((total, 1, img_size, img_size), dtype=np.float32)
     ys = np.empty((total,), dtype=np.int64)
 
+    font_cmaps = {f: _get_font_cmap(f) for f in fonts}
     idx = 0
     for cls_id, ch in enumerate(chars):
+        cp = ord(ch)
+        supported = [f for f in fonts if cp in font_cmaps[f]]
+        if not supported:
+            supported = fonts
         for k in range(samples_per_class):
-            font_path = fonts[(cls_id + k) % len(fonts)]
+            font_path = supported[(cls_id + k) % len(supported)]
             vertical = vertical_p > 0.0 and float(rng.random()) < vertical_p
             arr = render_glyph(
                 ch,
@@ -135,29 +249,52 @@ _COMMON_KATAKANA: tuple[str, ...] = tuple(
 
 def _select_training_chars(
     n_classes: int,
-    cjk_fonts: list[str],
+    train_fonts: list[str],
+    val_fonts: list[str] | None = None,
     include_kana: bool = True,
 ) -> tuple[str, ...]:
-    """Select up to `n_classes` characters, optionally front-loading KMNIST + common kana."""
-    if not include_kana:
-        return select_cjk_chars(n_classes, cjk_fonts)
+    """Select up to `n_classes` Pan-CJK characters supported by train & val fonts."""
+    if val_fonts is None:
+        val_fonts = train_fonts
+
+    train_cmaps = [_get_font_cmap(f) for f in train_fonts]
+    val_cmaps = [_get_font_cmap(f) for f in val_fonts]
+    min_train = min(2, len(train_fonts))
+    min_val = min(1, len(val_fonts))
+
+    def _is_supported(ch: str) -> bool:
+        cp = ord(ch)
+        n_tr = sum(1 for cmap in train_cmaps if cp in cmap)
+        if n_tr < min_train:
+            return False
+        n_va = sum(1 for cmap in val_cmaps if cp in cmap)
+        return n_va >= min_val
 
     chars: list[str] = []
     seen: set[str] = set()
-    for ch in (*KMNIST_CHARS, *_COMMON_HIRAGANA, *_COMMON_KATAKANA):
-        if ch not in seen:
-            chars.append(ch)
-            seen.add(ch)
-            if len(chars) >= n_classes:
-                return tuple(chars)
 
-    remaining = n_classes - len(chars)
-    for ch in select_cjk_chars(remaining, cjk_fonts):
-        if ch not in seen:
-            chars.append(ch)
+    def _add_candidates(candidates: Any) -> bool:
+        for ch in candidates:
+            if ch in seen:
+                continue
             seen.add(ch)
-            if len(chars) >= n_classes:
-                break
+            if _is_supported(ch):
+                chars.append(ch)
+                if len(chars) >= n_classes:
+                    return True
+        return False
+
+    if include_kana:
+        if _add_candidates((*KMNIST_CHARS, *_COMMON_HIRAGANA, *_COMMON_KATAKANA, *HIRAGANA, *KATAKANA)):
+            return tuple(chars)
+
+    if _add_candidates(CJK_50_CHARS):
+        return tuple(chars)
+    if _add_candidates(KANJI_L1):
+        return tuple(chars)
+    if _add_candidates(KANJI_L2):
+        return tuple(chars)
+    _add_candidates(chr(cp) for cp in range(0x4E00, 0xA000))
     return tuple(chars)
 
 
@@ -185,6 +322,7 @@ def run_train_full(
     kmnist_dir: str | Path | None = None,
     kmnist_max_per_char: int = 200,
     out_dir: str | Path = "runs/v2_full",
+    init_from: str | Path | None = None,
     batch_size: int = 64,
     lr: float = 2e-3,
     qat_lr: float = 1e-3,
@@ -202,7 +340,8 @@ def run_train_full(
     all_fonts = discover_cjk_fonts()
     cjk_fonts = filter_cjk_fonts(all_fonts)
     train_fonts, val_fonts = split_fonts(cjk_fonts)
-    chars = _select_training_chars(n_classes, cjk_fonts, include_kana=include_kana)
+    chars = _select_training_chars(n_classes, train_fonts, val_fonts, include_kana=include_kana)
+    n_classes = len(chars)
     char_to_idx = {ch: i for i, ch in enumerate(chars)}
 
     aug_cfg = AugmentConfig()
@@ -382,9 +521,24 @@ def run_train_full(
     )
     torch.manual_seed(seed)
     model_fp32 = RecogniserV2(_make_v2_config(arch_key, n_classes, ternary=False)).to(device)
+    if init_from is not None:
+        ckpt_sd = torch.load(init_from, map_location=device, weights_only=True)
+        model_sd = model_fp32.state_dict()
+        compatible = {
+            k: v for k, v in ckpt_sd.items()
+            if k in model_sd and model_sd[k].shape == v.shape
+        }
+        model_fp32.load_state_dict(compatible, strict=False)
+        print(
+            f"[train_full] Warm-started fp32 from {init_from} "
+            f"({len(compatible)}/{len(model_sd)} tensors loaded)",
+            flush=True,
+        )
     t0_fp32 = time.perf_counter()
     res_fp32 = train_steps(model_fp32, x_train, y_train, cfg=fp32_cfg)
     fp32_sec = time.perf_counter() - t0_fp32
+    fp32_ckpt = out_path / "fp32.pt"
+    torch.save(model_fp32.state_dict(), fp32_ckpt)
     fp32_sps = (fp32_steps * min(batch_size, int(x_train.shape[0]))) / max(fp32_sec, 1e-6)
     print(
         f"[train_full] Finished fp32 phase in {fp32_sec:.1f}s "
@@ -403,6 +557,8 @@ def run_train_full(
     t0_qat = time.perf_counter()
     res_t2 = train_steps(model_t2, x_train, y_train, cfg=qat_cfg)
     qat_sec = time.perf_counter() - t0_qat
+    t2_ckpt = out_path / "t2.pt"
+    torch.save(model_t2.state_dict(), t2_ckpt)
     qat_sps = (qat_steps * min(batch_size, int(x_train.shape[0]))) / max(qat_sec, 1e-6)
     print(
         f"[train_full] Finished qat phase in {qat_sec:.1f}s "
@@ -500,6 +656,8 @@ def run_train_full(
         },
         "val_arms": {k: round(v, 4) for k, v in val_arms.items()},
         "exports": {
+            "fp32_ckpt": str(fp32_ckpt),
+            "t2_ckpt": str(t2_ckpt),
             "locr_path": str(locr_path),
             "locr_bytes": int(locr_bytes),
             "q8pack_path": str(q8pack_path),
@@ -555,6 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kmnist-dir", type=Path, default=None)
     parser.add_argument("--kmnist-max-per-char", type=int, default=200)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/v2_full"))
+    parser.add_argument("--init-from", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--qat-lr", type=float, default=1e-3)
@@ -582,6 +741,7 @@ def main(argv: list[str] | None = None) -> None:
         kmnist_dir=args.kmnist_dir,
         kmnist_max_per_char=args.kmnist_max_per_char,
         out_dir=args.out_dir,
+        init_from=args.init_from,
         batch_size=args.batch_size,
         lr=args.lr,
         qat_lr=args.qat_lr,
