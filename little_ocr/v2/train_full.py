@@ -12,6 +12,7 @@ from PIL import Image
 import torch
 
 from .datasets import (
+    KMNIST_CHARS,
     load_glyph_atlas_parquet,
     load_kmnist_parquet,
     load_kuzushiji_kanji_dir,
@@ -124,6 +125,42 @@ def _split_indices_by_source_doc(
     return train_idx, val_idx
 
 
+_COMMON_HIRAGANA: tuple[str, ...] = tuple(
+    "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
+)
+_COMMON_KATAKANA: tuple[str, ...] = tuple(
+    "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン"
+)
+
+
+def _select_training_chars(
+    n_classes: int,
+    cjk_fonts: list[str],
+    include_kana: bool = True,
+) -> tuple[str, ...]:
+    """Select up to `n_classes` characters, optionally front-loading KMNIST + common kana."""
+    if not include_kana:
+        return select_cjk_chars(n_classes, cjk_fonts)
+
+    chars: list[str] = []
+    seen: set[str] = set()
+    for ch in (*KMNIST_CHARS, *_COMMON_HIRAGANA, *_COMMON_KATAKANA):
+        if ch not in seen:
+            chars.append(ch)
+            seen.add(ch)
+            if len(chars) >= n_classes:
+                return tuple(chars)
+
+    remaining = n_classes - len(chars)
+    for ch in select_cjk_chars(remaining, cjk_fonts):
+        if ch not in seen:
+            chars.append(ch)
+            seen.add(ch)
+            if len(chars) >= n_classes:
+                break
+    return tuple(chars)
+
+
 def _make_v2_config(arch: str, n_classes: int, ternary: bool) -> V2Config:
     arch_key = arch.strip().lower()
     if arch_key == "nano":
@@ -141,10 +178,12 @@ def run_train_full(
     train_per_class: int = 40,
     val_per_class: int = 5,
     vertical_p: float = 0.25,
+    include_kana: bool = True,
     kuzushiji_dir: str | Path | None = None,
     glyph_atlas_dir: str | Path | None = None,
     glyph_atlas_max_per_char: int = 30,
     kmnist_dir: str | Path | None = None,
+    kmnist_max_per_char: int = 200,
     out_dir: str | Path = "runs/v2_full",
     batch_size: int = 64,
     lr: float = 2e-3,
@@ -162,7 +201,7 @@ def run_train_full(
     all_fonts = discover_cjk_fonts()
     cjk_fonts = filter_cjk_fonts(all_fonts)
     train_fonts, val_fonts = split_fonts(cjk_fonts)
-    chars = select_cjk_chars(n_classes, cjk_fonts)
+    chars = _select_training_chars(n_classes, cjk_fonts, include_kana=include_kana)
     char_to_idx = {ch: i for i, ch in enumerate(chars)}
 
     aug_cfg = AugmentConfig()
@@ -256,11 +295,23 @@ def run_train_full(
     kmnist_info: dict[str, Any] = {
         "enabled": False,
         "dir": str(kmnist_dir) if kmnist_dir is not None else None,
+        "max_per_char": kmnist_max_per_char,
         "matched_train": 0,
+        "matched_val": 0,
     }
+    x_kmnist_val: torch.Tensor | None = None
+    y_kmnist_val: torch.Tensor | None = None
     if kmnist_dir is not None and Path(kmnist_dir).exists():
         km_imgs, km_chars, _ = load_kmnist_parquet(kmnist_dir, split="train", size=32)
-        keep_idx = [i for i, ch in enumerate(km_chars) if ch in char_to_idx]
+        keep_idx: list[int] = []
+        per_char_counts: dict[str, int] = {}
+        for i, ch in enumerate(km_chars):
+            if ch not in char_to_idx:
+                continue
+            if kmnist_max_per_char > 0 and per_char_counts.get(ch, 0) >= kmnist_max_per_char:
+                continue
+            keep_idx.append(i)
+            per_char_counts[ch] = per_char_counts.get(ch, 0) + 1
         if keep_idx:
             kmnist_info["enabled"] = True
             kmnist_info["matched_train"] = len(keep_idx)
@@ -271,6 +322,20 @@ def run_train_full(
             )
             x_train = torch.cat([x_train, xkm_tr], dim=0)
             y_train = torch.cat([y_train, ykm_tr], dim=0)
+
+        try:
+            km_val_imgs, km_val_chars, _ = load_kmnist_parquet(kmnist_dir, split="test", size=32)
+        except FileNotFoundError:
+            km_val_imgs, km_val_chars = np.empty((0, 32, 32), dtype=np.uint8), []
+        val_keep_idx = [i for i, ch in enumerate(km_val_chars) if ch in char_to_idx]
+        if val_keep_idx:
+            kmnist_info["enabled"] = True
+            kmnist_info["matched_val"] = len(val_keep_idx)
+            x_kmnist_val, y_kmnist_val = _u8_to_model_tensors(
+                km_val_imgs[val_keep_idx],
+                [km_val_chars[i] for i in val_keep_idx],
+                char_to_idx,
+            )
 
     data_sec = time.perf_counter() - t0_data
 
@@ -285,6 +350,9 @@ def run_train_full(
     if x_ga_val is not None and y_ga_val is not None:
         x_ga_val = x_ga_val.to(device)
         y_ga_val = y_ga_val.to(device)
+    if x_kmnist_val is not None and y_kmnist_val is not None:
+        x_kmnist_val = x_kmnist_val.to(device)
+        y_kmnist_val = y_kmnist_val.to(device)
 
     fp32_cfg = TrainConfig(
         lr=lr,
@@ -302,14 +370,28 @@ def run_train_full(
     )
 
     # 1. Train fp32 model
+    print(
+        f"[train_full] Starting fp32 phase ({fp32_steps} steps, "
+        f"{x_train.shape[0]} train samples, {n_classes} classes, device={device})...",
+        flush=True,
+    )
     torch.manual_seed(seed)
     model_fp32 = RecogniserV2(_make_v2_config(arch_key, n_classes, ternary=False)).to(device)
     t0_fp32 = time.perf_counter()
     res_fp32 = train_steps(model_fp32, x_train, y_train, cfg=fp32_cfg)
     fp32_sec = time.perf_counter() - t0_fp32
     fp32_sps = (fp32_steps * min(batch_size, int(x_train.shape[0]))) / max(fp32_sec, 1e-6)
+    print(
+        f"[train_full] Finished fp32 phase in {fp32_sec:.1f}s "
+        f"({fp32_sps:.1f} samples/s, loss={res_fp32['final_loss']:.4f}, acc={res_fp32['final_acc']:.4f})",
+        flush=True,
+    )
 
     # 2. Plain warm-start t2 QAT from fp32 weights
+    print(
+        f"[train_full] Starting qat phase ({qat_steps} steps, lr={qat_lr})...",
+        flush=True,
+    )
     torch.manual_seed(seed)
     model_t2 = RecogniserV2(_make_v2_config(arch_key, n_classes, ternary=True)).to(device)
     model_t2.load_state_dict(model_fp32.state_dict())
@@ -317,6 +399,12 @@ def run_train_full(
     res_t2 = train_steps(model_t2, x_train, y_train, cfg=qat_cfg)
     qat_sec = time.perf_counter() - t0_qat
     qat_sps = (qat_steps * min(batch_size, int(x_train.shape[0]))) / max(qat_sec, 1e-6)
+    print(
+        f"[train_full] Finished qat phase in {qat_sec:.1f}s "
+        f"({qat_sps:.1f} samples/s, loss={res_t2['final_loss']:.4f}, "
+        f"acc={res_t2['final_acc']:.4f}, zero_rate={res_t2['telemetry']['t2_zero_rate']:.4f})",
+        flush=True,
+    )
 
     # 3. Evaluate Arm A (fp32), Arm B (t2), Arm C (t2 + q8) on held-out fonts (+ historical books)
     val_arms = evaluate_arms(model_fp32, model_t2, x_val, y_val)
@@ -326,6 +414,9 @@ def run_train_full(
     val_arms_glyph_atlas: dict[str, float] | None = None
     if x_ga_val is not None and y_ga_val is not None:
         val_arms_glyph_atlas = evaluate_arms(model_fp32, model_t2, x_ga_val, y_ga_val)
+    val_arms_kmnist: dict[str, float] | None = None
+    if x_kmnist_val is not None and y_kmnist_val is not None:
+        val_arms_kmnist = evaluate_arms(model_fp32, model_t2, x_kmnist_val, y_kmnist_val)
 
     # 4. Export packed t2 backbone (.locr) and q8 prototypes (.q8pack)
     t0_export = time.perf_counter()
@@ -367,6 +458,7 @@ def run_train_full(
         "arch": arch_key,
         "device": str(device),
         "n_classes": n_classes,
+        "include_kana": include_kana,
         "vertical_p": vertical_p,
         "train_samples": int(x_train.shape[0]),
         "val_samples": int(x_val.shape[0]),
@@ -426,6 +518,10 @@ def run_train_full(
         summary["val_arms_glyph_atlas"] = {
             k: round(v, 4) for k, v in val_arms_glyph_atlas.items()
         }
+    if val_arms_kmnist is not None:
+        summary["val_arms_kmnist"] = {
+            k: round(v, 4) for k, v in val_arms_kmnist.items()
+        }
 
     summary_path = out_path / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -443,10 +539,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-per-class", type=int, default=40)
     parser.add_argument("--val-per-class", type=int, default=5)
     parser.add_argument("--vertical-p", type=float, default=0.25)
+    parser.add_argument(
+        "--include-kana",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--kuzushiji-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-max-per-char", type=int, default=30)
     parser.add_argument("--kmnist-dir", type=Path, default=None)
+    parser.add_argument("--kmnist-max-per-char", type=int, default=200)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/v2_full"))
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=2e-3)
@@ -467,10 +569,12 @@ def main(argv: list[str] | None = None) -> None:
         train_per_class=args.train_per_class,
         val_per_class=args.val_per_class,
         vertical_p=args.vertical_p,
+        include_kana=args.include_kana,
         kuzushiji_dir=args.kuzushiji_dir,
         glyph_atlas_dir=args.glyph_atlas_dir,
         glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
         kmnist_dir=args.kmnist_dir,
+        kmnist_max_per_char=args.kmnist_max_per_char,
         out_dir=args.out_dir,
         batch_size=args.batch_size,
         lr=args.lr,

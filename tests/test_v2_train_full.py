@@ -10,6 +10,7 @@ from PIL import Image
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from little_ocr.v2.datasets import KMNIST_CHARS
 from little_ocr.v2.runtime import StandaloneRecogniser
 from little_ocr.v2.shootout import CJK_50_CHARS
 from little_ocr.v2.train_full import main, run_train_full
@@ -60,7 +61,7 @@ def test_train_full_cli_smoke_and_standalone_load(tmp_path: Path) -> None:
     sample = np.zeros((32, 32), dtype=np.uint8)
     preds = rec.predict_topk(sample, top_k=3)
     assert len(preds) == 3
-    expected_chars = set(CJK_50_CHARS[:8])
+    expected_chars = set(KMNIST_CHARS[:8])
     for pred in preds:
         assert pred["char"] in expected_chars
         assert np.isfinite(pred["score"])
@@ -86,6 +87,7 @@ def test_train_full_with_kuzushiji_dir(tmp_path: Path) -> None:
         train_per_class=4,
         val_per_class=2,
         vertical_p=0.25,
+        include_kana=False,
         kuzushiji_dir=kuzu_dir,
         out_dir=out_dir,
         bench_iters=5,
@@ -135,6 +137,7 @@ def test_train_full_with_glyph_atlas_parquet(tmp_path: Path) -> None:
         train_per_class=4,
         val_per_class=2,
         vertical_p=0.25,
+        include_kana=False,
         glyph_atlas_dir=tmp_path / "glyph_atlas",
         glyph_atlas_max_per_char=3,
         out_dir=out_dir,
@@ -147,3 +150,59 @@ def test_train_full_with_glyph_atlas_parquet(tmp_path: Path) -> None:
     assert summary["train_samples"] > 32
     assert "val_arms_glyph_atlas" in summary
     assert set(summary["val_arms_glyph_atlas"].keys()) >= {"fp32_acc", "t2_acc", "q8_acc"}
+
+
+def test_train_full_with_kmnist_parquet(tmp_path: Path) -> None:
+    km_dir = tmp_path / "kmnist" / "data"
+    km_dir.mkdir(parents=True)
+
+    rng = np.random.default_rng(777)
+    img_struct = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+
+    def _write_split(filename: str, per_label: int) -> None:
+        img_rows = []
+        label_rows = []
+        for label in range(3):
+            for idx in range(per_label):
+                arr = rng.integers(0, 256, size=(28, 28), dtype=np.uint8)
+                buf = io.BytesIO()
+                Image.fromarray(arr, mode="L").save(buf, format="PNG")
+                img_rows.append({"bytes": buf.getvalue(), "path": f"{filename}_{label}_{idx}.png"})
+                label_rows.append(label)
+        table = pa.table(
+            {
+                "image": pa.array(img_rows, type=img_struct),
+                "label": pa.array(label_rows, type=pa.int64()),
+            }
+        )
+        pq.write_table(table, km_dir / filename)
+
+    _write_split("train-00000-of-00001.parquet", per_label=5)
+    _write_split("test-00000-of-00001.parquet", per_label=2)
+
+    out_dir = tmp_path / "v2_full_kmnist"
+    summary = run_train_full(
+        arch="nano",
+        n_classes=12,
+        fp32_steps=6,
+        qat_steps=6,
+        train_per_class=4,
+        val_per_class=2,
+        vertical_p=0.25,
+        include_kana=True,
+        kmnist_dir=tmp_path / "kmnist",
+        kmnist_max_per_char=3,
+        out_dir=out_dir,
+        bench_iters=5,
+    )
+
+    assert summary["include_kana"] is True
+    assert summary["kmnist"]["enabled"] is True
+    assert summary["kmnist"]["matched_train"] == 9
+    assert summary["kmnist"]["matched_val"] == 6
+    assert summary["train_samples"] == 12 * 4 + 9
+    assert "val_arms_kmnist" in summary
+    assert set(summary["val_arms_kmnist"].keys()) >= {"fp32_acc", "t2_acc", "q8_acc"}
+
+    summary_disk = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert "val_arms_kmnist" in summary_disk
