@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 
 import torch
@@ -25,6 +26,8 @@ class TrainConfig:
     margin_end: float = 0.15
     margin_ramp_frac: float = 0.4
     seed: int = 42
+    log_every: int = 0
+    log_prefix: str = ""
 
 
 def cosine_lr(
@@ -127,6 +130,7 @@ def train_steps(
         "t2_zero_rate": 0.0,
     }
 
+    t0 = time.perf_counter()
     for step in range(cfg.total_steps):
         if batch_size == n_samples:
             bx, by = samples_x, samples_y
@@ -175,6 +179,25 @@ def train_steps(
                 **last_telemetry,
             }
         )
+        if cfg.log_every > 0 and (
+            (step + 1) % cfg.log_every == 0 or (step + 1) == cfg.total_steps
+        ):
+            done = step + 1
+            elapsed = max(time.perf_counter() - t0, 1e-6)
+            sps = (done * batch_size) / elapsed
+            rem_sec = (elapsed / done) * (cfg.total_steps - done)
+            if rem_sec >= 3600:
+                eta_str = f"{int(rem_sec // 3600)}h{int((rem_sec % 3600) // 60):02d}m"
+            elif rem_sec >= 60:
+                eta_str = f"{int(rem_sec // 60)}m{int(rem_sec % 60):02d}s"
+            else:
+                eta_str = f"{rem_sec:.0f}s"
+            prefix = cfg.log_prefix or "train"
+            print(
+                f"[{prefix}] step {done}/{cfg.total_steps} | loss {step_loss:.4f} | "
+                f"lr {lr:.2e} | margin {margin:.3f} | {sps:.1f} smp/s | eta {eta_str}",
+                flush=True,
+            )
 
     model.eval()
     with torch.no_grad():

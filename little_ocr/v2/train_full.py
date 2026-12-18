@@ -191,6 +191,7 @@ def run_train_full(
     kuzushiji_mix_ratio: float = 0.2,
     seed: int = 42,
     bench_iters: int = 20,
+    log_every: int = 250,
 ) -> dict[str, Any]:
     """Run full Pan-CJK fp32 -> warm-start t2 QAT training, evaluation, and export."""
     t0_total = time.perf_counter()
@@ -359,6 +360,8 @@ def run_train_full(
         batch_size=batch_size,
         total_steps=fp32_steps,
         seed=seed,
+        log_every=log_every,
+        log_prefix="fp32",
     )
     qat_cfg = TrainConfig(
         lr=qat_lr,
@@ -367,6 +370,8 @@ def run_train_full(
         margin_start=0.15,
         margin_end=0.15,
         seed=seed,
+        log_every=log_every,
+        log_prefix="qat",
     )
 
     # 1. Train fp32 model
@@ -555,6 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qat-lr", type=float, default=1e-3)
     parser.add_argument("--kuzushiji-mix-ratio", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--log-every", type=int, default=250)
     return parser
 
 
@@ -581,6 +587,7 @@ def main(argv: list[str] | None = None) -> None:
         qat_lr=args.qat_lr,
         kuzushiji_mix_ratio=args.kuzushiji_mix_ratio,
         seed=args.seed,
+        log_every=args.log_every,
     )
     print(json.dumps(summary, indent=2))
 
