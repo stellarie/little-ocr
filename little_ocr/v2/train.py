@@ -200,10 +200,19 @@ def train_steps(
             )
 
     model.eval()
+    eval_bs = 256
+    total_loss = 0.0
+    total_correct = 0
     with torch.no_grad():
-        eval_logits, _ = model(samples_x)
-        final_loss = float(F.cross_entropy(eval_logits, samples_y).item())
-        final_acc = float((eval_logits.argmax(dim=-1) == samples_y).float().mean().item())
+        for start in range(0, n_samples, eval_bs):
+            end = min(start + eval_bs, n_samples)
+            bx = samples_x[start:end]
+            by = samples_y[start:end]
+            logits, _ = model(bx)
+            total_loss += float(F.cross_entropy(logits, by, reduction="sum").item())
+            total_correct += int((logits.argmax(dim=-1) == by).sum().item())
+    final_loss = total_loss / max(n_samples, 1)
+    final_acc = total_correct / max(n_samples, 1)
 
     return {
         "initial_loss": initial_loss,
