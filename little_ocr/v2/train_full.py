@@ -1,0 +1,362 @@
+"""Full Pan-CJK multi-font + orientation + historical training & export pipeline for little-ocr v2."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+from PIL import Image
+import torch
+
+from .datasets import load_kuzushiji_kanji_dir
+from .eval import evaluate_arms
+from .export import export_locr, export_q8pack
+from .historical import BalancedScriptSampler, HistoricalSample, split_by_source_doc
+from .model import RecogniserV2, V2Config
+from .render import AugmentConfig, discover_cjk_fonts, render_glyph
+from .runtime import StandaloneRecogniser
+from .shootout import filter_cjk_fonts, select_cjk_chars, split_fonts
+from .taxonomy import PrototypeEntry, VocabPack
+from .train import TrainConfig, train_steps
+
+
+def build_multifont_dataset(
+    chars: tuple[str, ...],
+    fonts: list[str],
+    samples_per_class: int,
+    seed: int,
+    aug_cfg: AugmentConfig | None = None,
+    vertical_p: float = 0.25,
+    img_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Render a (N, 1, img_size, img_size) float32 dataset in [-1, 1] with UAX #50 orientation."""
+    rng = np.random.default_rng(seed)
+    aug_cfg = aug_cfg or AugmentConfig()
+    n_classes = len(chars)
+    total = n_classes * samples_per_class
+    xs = np.empty((total, 1, img_size, img_size), dtype=np.float32)
+    ys = np.empty((total,), dtype=np.int64)
+
+    idx = 0
+    for cls_id, ch in enumerate(chars):
+        for k in range(samples_per_class):
+            font_path = fonts[(cls_id + k) % len(fonts)]
+            vertical = vertical_p > 0.0 and float(rng.random()) < vertical_p
+            arr = render_glyph(
+                ch,
+                font_path,
+                size=img_size,
+                cfg=aug_cfg,
+                rng=rng,
+                vertical=vertical,
+            )
+            xs[idx, 0] = (arr.astype(np.float32) / 255.0) * 2.0 - 1.0
+            ys[idx] = cls_id
+            idx += 1
+
+    return torch.from_numpy(xs), torch.from_numpy(ys)
+
+
+def _load_historical_tensors(
+    samples: list[HistoricalSample],
+    char_to_idx: dict[str, int],
+    img_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Load historical glyph crops as (N, 1, img_size, img_size) float32 in [-1, 1]."""
+    xs = np.empty((len(samples), 1, img_size, img_size), dtype=np.float32)
+    ys = np.empty((len(samples),), dtype=np.int64)
+
+    for i, sample in enumerate(samples):
+        with Image.open(sample.path) as img:
+            gray = img.convert("L").resize((img_size, img_size), Image.Resampling.BILINEAR)
+            arr = np.asarray(gray, dtype=np.float32)
+        xs[i, 0] = (arr / 255.0) * 2.0 - 1.0
+        ys[i] = char_to_idx[sample.char]
+
+    return torch.from_numpy(xs), torch.from_numpy(ys)
+
+
+def _make_v2_config(arch: str, n_classes: int, ternary: bool) -> V2Config:
+    arch_key = arch.strip().lower()
+    if arch_key == "nano":
+        return V2Config.nano(n_prototypes=n_classes, ternary=ternary)
+    if arch_key == "base":
+        return V2Config.base(n_prototypes=n_classes, ternary=ternary)
+    raise ValueError(f"Unsupported arch {arch!r}; expected 'nano' or 'base'")
+
+
+def run_train_full(
+    arch: str = "nano",
+    n_classes: int = 800,
+    fp32_steps: int = 3000,
+    qat_steps: int = 1500,
+    train_per_class: int = 40,
+    val_per_class: int = 5,
+    vertical_p: float = 0.25,
+    kuzushiji_dir: str | Path | None = None,
+    out_dir: str | Path = "runs/v2_full",
+    batch_size: int = 64,
+    lr: float = 2e-3,
+    qat_lr: float = 1e-3,
+    kuzushiji_mix_ratio: float = 0.2,
+    seed: int = 42,
+    bench_iters: int = 20,
+) -> dict[str, Any]:
+    """Run full Pan-CJK fp32 -> warm-start t2 QAT training, evaluation, and export."""
+    t0_total = time.perf_counter()
+    arch_key = arch.strip().lower()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    all_fonts = discover_cjk_fonts()
+    cjk_fonts = filter_cjk_fonts(all_fonts)
+    train_fonts, val_fonts = split_fonts(cjk_fonts)
+    chars = select_cjk_chars(n_classes, cjk_fonts)
+    char_to_idx = {ch: i for i, ch in enumerate(chars)}
+
+    aug_cfg = AugmentConfig()
+    t0_data = time.perf_counter()
+    x_train, y_train = build_multifont_dataset(
+        chars=chars,
+        fonts=train_fonts,
+        samples_per_class=train_per_class,
+        seed=seed,
+        aug_cfg=aug_cfg,
+        vertical_p=vertical_p,
+    )
+    x_val, y_val = build_multifont_dataset(
+        chars=chars,
+        fonts=val_fonts,
+        samples_per_class=val_per_class,
+        seed=seed + 1000,
+        aug_cfg=aug_cfg,
+        vertical_p=vertical_p,
+    )
+
+    kuzu_info: dict[str, Any] = {
+        "enabled": False,
+        "dir": str(kuzushiji_dir) if kuzushiji_dir is not None else None,
+        "matched_train_pool": 0,
+        "sampled_train": 0,
+        "matched_val": 0,
+    }
+    x_kuzu_val: torch.Tensor | None = None
+    y_kuzu_val: torch.Tensor | None = None
+
+    if kuzushiji_dir is not None and Path(kuzushiji_dir).exists():
+        kuzu_samples, _ = load_kuzushiji_kanji_dir(kuzushiji_dir)
+        matched = [s for s in kuzu_samples if s.char in char_to_idx]
+        if matched:
+            kuzu_train, kuzu_val = split_by_source_doc(matched, val_ratio=0.15, seed=seed)
+            kuzu_info["enabled"] = True
+            kuzu_info["matched_train_pool"] = len(kuzu_train)
+            kuzu_info["matched_val"] = len(kuzu_val)
+
+            if kuzu_train and kuzushiji_mix_ratio > 0.0:
+                sampler = BalancedScriptSampler(kuzu_train, seed=seed)
+                n_mix = max(1, int(round(x_train.shape[0] * kuzushiji_mix_ratio)))
+                sampled = sampler.sample_batch(n_mix)
+                xk_tr, yk_tr = _load_historical_tensors(sampled, char_to_idx)
+                x_train = torch.cat([x_train, xk_tr], dim=0)
+                y_train = torch.cat([y_train, yk_tr], dim=0)
+                kuzu_info["sampled_train"] = len(sampled)
+
+            if kuzu_val:
+                x_kuzu_val, y_kuzu_val = _load_historical_tensors(kuzu_val, char_to_idx)
+
+    data_sec = time.perf_counter() - t0_data
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    x_train = x_train.to(device)
+    y_train = y_train.to(device)
+    x_val = x_val.to(device)
+    y_val = y_val.to(device)
+    if x_kuzu_val is not None and y_kuzu_val is not None:
+        x_kuzu_val = x_kuzu_val.to(device)
+        y_kuzu_val = y_kuzu_val.to(device)
+
+    fp32_cfg = TrainConfig(
+        lr=lr,
+        batch_size=batch_size,
+        total_steps=fp32_steps,
+        seed=seed,
+    )
+    qat_cfg = TrainConfig(
+        lr=qat_lr,
+        batch_size=batch_size,
+        total_steps=qat_steps,
+        margin_start=0.15,
+        margin_end=0.15,
+        seed=seed,
+    )
+
+    # 1. Train fp32 model
+    torch.manual_seed(seed)
+    model_fp32 = RecogniserV2(_make_v2_config(arch_key, n_classes, ternary=False)).to(device)
+    t0_fp32 = time.perf_counter()
+    res_fp32 = train_steps(model_fp32, x_train, y_train, cfg=fp32_cfg)
+    fp32_sec = time.perf_counter() - t0_fp32
+    fp32_sps = (fp32_steps * min(batch_size, int(x_train.shape[0]))) / max(fp32_sec, 1e-6)
+
+    # 2. Plain warm-start t2 QAT from fp32 weights
+    torch.manual_seed(seed)
+    model_t2 = RecogniserV2(_make_v2_config(arch_key, n_classes, ternary=True)).to(device)
+    model_t2.load_state_dict(model_fp32.state_dict())
+    t0_qat = time.perf_counter()
+    res_t2 = train_steps(model_t2, x_train, y_train, cfg=qat_cfg)
+    qat_sec = time.perf_counter() - t0_qat
+    qat_sps = (qat_steps * min(batch_size, int(x_train.shape[0]))) / max(qat_sec, 1e-6)
+
+    # 3. Evaluate Arm A (fp32), Arm B (t2), Arm C (t2 + q8) on held-out fonts (+ Kuzushiji books)
+    val_arms = evaluate_arms(model_fp32, model_t2, x_val, y_val)
+    val_arms_kuzushiji: dict[str, float] | None = None
+    if x_kuzu_val is not None and y_kuzu_val is not None:
+        val_arms_kuzushiji = evaluate_arms(model_fp32, model_t2, x_kuzu_val, y_kuzu_val)
+
+    # 4. Export packed t2 backbone (.locr) and q8 prototypes (.q8pack)
+    t0_export = time.perf_counter()
+    locr_path = out_path / f"little_ocr_v2_{arch_key}.locr"
+    q8pack_path = out_path / "pan_cjk.q8pack"
+
+    vocab_pack = VocabPack(
+        name="pan_cjk",
+        entries=[
+            PrototypeEntry(
+                prototype_id=i,
+                character_id=ord(ch),
+                char=ch,
+                script_id="modern_ja",
+                pack_name="pan_cjk",
+            )
+            for i, ch in enumerate(chars)
+        ],
+    )
+    export_locr(model_t2, locr_path)
+    export_q8pack(
+        model_t2.head.weight,
+        vocab_pack,
+        q8pack_path,
+        cos_scale=float(model_t2.head.scale),
+    )
+    export_sec = time.perf_counter() - t0_export
+
+    # 5. Verify standalone runtime & measure warm latency
+    recogniser = StandaloneRecogniser(locr_path, q8pack_path)
+    runtime_bench = recogniser.benchmark(n_iters=bench_iters, top_k=min(5, n_classes))
+    runtime_mem = recogniser.memory_footprint_bytes()
+
+    total_sec = time.perf_counter() - t0_total
+    locr_bytes = locr_path.stat().st_size
+    q8pack_bytes = q8pack_path.stat().st_size
+
+    summary: dict[str, Any] = {
+        "arch": arch_key,
+        "device": str(device),
+        "n_classes": n_classes,
+        "vertical_p": vertical_p,
+        "train_samples": int(x_train.shape[0]),
+        "val_samples": int(x_val.shape[0]),
+        "train_fonts": [Path(f).name for f in train_fonts],
+        "val_fonts": [Path(f).name for f in val_fonts],
+        "kuzushiji": kuzu_info,
+        "train_cfg": {
+            "fp32_steps": fp32_steps,
+            "qat_steps": qat_steps,
+            "batch_size": batch_size,
+            "lr": lr,
+            "qat_lr": qat_lr,
+            "seed": seed,
+        },
+        "timing": {
+            "data_gen_sec": round(data_sec, 3),
+            "fp32_train_sec": round(fp32_sec, 3),
+            "fp32_samples_per_sec": round(fp32_sps, 1),
+            "qat_train_sec": round(qat_sec, 3),
+            "qat_samples_per_sec": round(qat_sps, 1),
+            "export_sec": round(export_sec, 3),
+            "total_sec": round(total_sec, 3),
+        },
+        "train_metrics": {
+            "fp32_final_loss": round(res_fp32["final_loss"], 4),
+            "fp32_train_acc": round(res_fp32["final_acc"], 4),
+            "fp32_emb_std": round(res_fp32["telemetry"]["emb_std"], 5),
+            "t2_final_loss": round(res_t2["final_loss"], 4),
+            "t2_train_acc": round(res_t2["final_acc"], 4),
+            "t2_emb_std": round(res_t2["telemetry"]["emb_std"], 5),
+            "t2_zero_rate": round(res_t2["telemetry"]["t2_zero_rate"], 4),
+        },
+        "val_arms": {k: round(v, 4) for k, v in val_arms.items()},
+        "exports": {
+            "locr_path": str(locr_path),
+            "locr_bytes": int(locr_bytes),
+            "q8pack_path": str(q8pack_path),
+            "q8pack_bytes": int(q8pack_bytes),
+            "total_bytes": int(locr_bytes + q8pack_bytes),
+        },
+        "runtime_check": {
+            "backend": runtime_bench["backend"],
+            "n_iters": runtime_bench["n_iters"],
+            "p50_ms": round(runtime_bench["p50_ms"], 3),
+            "p95_ms": round(runtime_bench["p95_ms"], 3),
+            "mean_ms": round(runtime_bench["mean_ms"], 3),
+            "memory_footprint_bytes": runtime_mem,
+        },
+    }
+    if val_arms_kuzushiji is not None:
+        summary["val_arms_kuzushiji"] = {
+            k: round(v, 4) for k, v in val_arms_kuzushiji.items()
+        }
+
+    summary_path = out_path / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Full Pan-CJK multi-font + orientation + historical training & export pipeline"
+    )
+    parser.add_argument("--arch", choices=("nano", "base"), default="nano")
+    parser.add_argument("--classes", type=int, default=800)
+    parser.add_argument("--fp32-steps", type=int, default=3000)
+    parser.add_argument("--qat-steps", type=int, default=1500)
+    parser.add_argument("--train-per-class", type=int, default=40)
+    parser.add_argument("--val-per-class", type=int, default=5)
+    parser.add_argument("--vertical-p", type=float, default=0.25)
+    parser.add_argument("--kuzushiji-dir", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/v2_full"))
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--qat-lr", type=float, default=1e-3)
+    parser.add_argument("--kuzushiji-mix-ratio", type=float, default=0.2)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    summary = run_train_full(
+        arch=args.arch,
+        n_classes=args.classes,
+        fp32_steps=args.fp32_steps,
+        qat_steps=args.qat_steps,
+        train_per_class=args.train_per_class,
+        val_per_class=args.val_per_class,
+        vertical_p=args.vertical_p,
+        kuzushiji_dir=args.kuzushiji_dir,
+        out_dir=args.out_dir,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        qat_lr=args.qat_lr,
+        kuzushiji_mix_ratio=args.kuzushiji_mix_ratio,
+        seed=args.seed,
+    )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
