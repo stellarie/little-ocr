@@ -245,6 +245,13 @@ _COMMON_HIRAGANA: tuple[str, ...] = tuple(
 _COMMON_KATAKANA: tuple[str, ...] = tuple(
     "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン"
 )
+REQUIRED_KANA_PUNCT_82: tuple[str, ...] = tuple(
+    "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽ"
+    "ぁぃぅぇぉっゃゅょ"
+    "ガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポヴ"
+    "ァィゥェォッャュョー"
+    "。、「」『』！？・…（）"
+)
 
 
 def _select_training_chars(
@@ -285,7 +292,16 @@ def _select_training_chars(
         return False
 
     if include_kana:
-        if _add_candidates((*KMNIST_CHARS, *_COMMON_HIRAGANA, *_COMMON_KATAKANA, *HIRAGANA, *KATAKANA)):
+        if _add_candidates(
+            (
+                *KMNIST_CHARS,
+                *_COMMON_HIRAGANA,
+                *_COMMON_KATAKANA,
+                *REQUIRED_KANA_PUNCT_82,
+                *HIRAGANA,
+                *KATAKANA,
+            )
+        ):
             return tuple(chars)
 
     if _add_candidates(CJK_50_CHARS):
@@ -343,6 +359,18 @@ def run_train_full(
     chars = _select_training_chars(n_classes, train_fonts, val_fonts, include_kana=include_kana)
     n_classes = len(chars)
     char_to_idx = {ch: i for i, ch in enumerate(chars)}
+    missing_required = [ch for ch in REQUIRED_KANA_PUNCT_82 if ch not in char_to_idx]
+    required_kana_punct_coverage: dict[str, Any] = {
+        "present": len(REQUIRED_KANA_PUNCT_82) - len(missing_required),
+        "total": len(REQUIRED_KANA_PUNCT_82),
+        "missing": missing_required,
+    }
+    if include_kana and n_classes >= 200 and missing_required:
+        print(
+            f"[train_full] WARNING: {len(missing_required)}/{len(REQUIRED_KANA_PUNCT_82)} "
+            f"required kana/punct chars missing from vocab: {''.join(missing_required)}",
+            flush=True,
+        )
 
     aug_cfg = AugmentConfig()
     t0_data = time.perf_counter()
@@ -620,6 +648,7 @@ def run_train_full(
         "device": str(device),
         "n_classes": n_classes,
         "include_kana": include_kana,
+        "required_kana_punct_coverage": required_kana_punct_coverage,
         "vertical_p": vertical_p,
         "train_samples": int(x_train.shape[0]),
         "val_samples": int(x_val.shape[0]),

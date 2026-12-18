@@ -30,10 +30,18 @@ VERTICAL_PUNCT_MAP: dict[str, str] = {
 
 _FONT_EXTENSIONS: tuple[str, ...] = (".ttf", ".otf", ".ttc")
 
+DEFAULT_VN_PROFILE_PROBS: dict[str, float] = {
+    "clean_bow": 0.35,
+    "clean_wob": 0.15,
+    "mild_bow": 0.15,
+    "mild_wob": 0.10,
+    "vn_composite": 0.25,
+}
+
 
 @dataclass
 class AugmentConfig:
-    """Independent glyph augmentation parameters (decouples polarity from stroke ops)."""
+    """Glyph augmentation parameters with em-relative framing and 5-profile VN composite."""
 
     invert_p: float = 0.5
     stroke_ops: tuple[str, ...] = ("erode", "none", "dilate")
@@ -41,6 +49,11 @@ class AugmentConfig:
     blur_p: float = 0.25
     noise_std: float = 6.0
     outline_p: float = 0.15
+    em_framing: bool = True
+    jitter_px: float = 1.0
+    vn_profile_probs: dict[str, float] | None = field(
+        default_factory=lambda: dict(DEFAULT_VN_PROFILE_PROBS)
+    )
     vertical_punct_map: dict[str, str] = field(
         default_factory=lambda: dict(VERTICAL_PUNCT_MAP)
     )
@@ -89,30 +102,78 @@ def _fit_glyph_square(img: Image.Image, target_size: int, margin_ratio: float = 
     return canvas
 
 
-def render_glyph(
+def _render_em_framed(
     char: str,
+    glyph_char: str,
     font_path: str | Path | None,
-    size: int = 32,
-    cfg: AugmentConfig | None = None,
-    rng: np.random.Generator | None = None,
-    vertical: bool = False,
-) -> np.ndarray:
-    """Render a single glyph to a (size, size) uint8 array with independent augmentations."""
-    if cfg is None:
-        cfg = AugmentConfig()
-    if rng is None:
-        rng = np.random.default_rng()
+    size: int,
+    jitter_px: float,
+    rng: np.random.Generator,
+    vertical: bool,
+) -> tuple[Image.Image, int]:
+    """Render glyph at 4x resolution in an em-relative box (26x26 em + 3px margin at 32x32)."""
+    scale = 4
+    canvas_size = size * scale
+    margin = int(round(canvas_size * (3.0 / 32.0)))
+    em_px = max(1, canvas_size - 2 * margin)
+    font = _load_font(font_path, em_px)
 
-    glyph_char = map_vertical_punct(char, cfg.vertical_punct_map) if vertical else char
-    hi_res = max(64, size * 2)
-    font = _load_font(font_path, int(hi_res * 0.78))
+    jx = float(rng.uniform(-jitter_px * scale, jitter_px * scale)) if jitter_px > 0.0 else 0.0
+    jy = float(rng.uniform(-jitter_px * scale, jitter_px * scale)) if jitter_px > 0.0 else 0.0
 
-    # Render white ink (255) on black background (0) so morphology is polarity-invariant.
-    raw = Image.new("L", (hi_res * 2, hi_res * 2), color=0)
-    draw = ImageDraw.Draw(raw)
-    draw.text((hi_res, hi_res), glyph_char, fill=255, font=font, anchor="mm")
-    canvas = _fit_glyph_square(raw, hi_res)
+    canvas = Image.new("L", (canvas_size, canvas_size), color=0)
+    draw = ImageDraw.Draw(canvas)
 
+    if isinstance(font, ImageFont.FreeTypeFont):
+        ascent, descent = font.getmetrics()
+        line_h = max(1, ascent + descent)
+        baseline_y = margin + (em_px - line_h) / 2.0 + ascent + jy
+        advance = float(font.getlength(glyph_char))
+        if advance <= 0.0:
+            advance = float(em_px)
+        x = (canvas_size - advance) / 2.0 + jx
+        draw.text((x, baseline_y), glyph_char, fill=255, font=font, anchor="ls")
+    else:
+        draw.text(
+            (canvas_size / 2.0 + jx, canvas_size / 2.0 + jy),
+            glyph_char,
+            fill=255,
+            font=font,
+            anchor="mm",
+        )
+
+    if vertical and char in ("。", "、"):
+        bbox = canvas.getbbox()
+        if bbox is not None:
+            x0, y0, x1, y1 = bbox
+            cropped = canvas.crop(bbox)
+            shifted = Image.new("L", (canvas_size, canvas_size), color=0)
+            dst_x = max(0, min(canvas_size - (x1 - x0), canvas_size - x1))
+            dst_y = max(0, min(canvas_size - (y1 - y0), canvas_size - y1))
+            shifted.paste(cropped, (dst_x, dst_y))
+            canvas = shifted
+
+    return canvas, scale
+
+
+def _sample_vn_profile(
+    profile_probs: dict[str, float], rng: np.random.Generator
+) -> str:
+    names = list(profile_probs.keys())
+    weights = np.asarray([max(0.0, float(profile_probs[k])) for k in names], dtype=np.float64)
+    total = float(weights.sum())
+    if total <= 0.0:
+        return names[0]
+    weights /= total
+    idx = int(rng.choice(len(names), p=weights))
+    return names[idx]
+
+
+def _apply_mild_ops(
+    canvas: Image.Image,
+    cfg: AugmentConfig,
+    rng: np.random.Generator,
+) -> Image.Image:
     # 1. Stroke width op (sampled independently of polarity).
     if cfg.stroke_ops:
         op_idx = int(rng.integers(0, len(cfg.stroke_ops)))
@@ -143,15 +204,140 @@ def render_glyph(
         radius = float(rng.uniform(0.4, 1.0))
         canvas = canvas.filter(ImageFilter.GaussianBlur(radius=radius))
 
-    # 5. Downsample to target size.
+    return canvas
+
+
+def _composite_vn(
+    glyph_mask: Image.Image,
+    size: int,
+    scale: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Composite light-on-dark VN dialog box glyph at 4x and downsample to (size, size)."""
+    h, w = glyph_mask.size[1], glyph_mask.size[0]
+
+    # 1. Background luminance (18-65) + random-direction linear gradient (10-35 levels).
+    bg_lum = float(rng.uniform(18.0, 65.0))
+    grad_amp = float(rng.uniform(10.0, 35.0))
+    theta = float(rng.uniform(0.0, 2.0 * np.pi))
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xx = (xx / max(1, w - 1)) - 0.5
+    yy = (yy / max(1, h - 1)) - 0.5
+    proj = xx * np.cos(theta) + yy * np.sin(theta)
+    comp = bg_lum + grad_amp * proj
+
+    # 2. Blurred Gaussian texture (sigma 3-9, blur 0.5-1.5 output px).
+    tex_sigma = float(rng.uniform(3.0, 9.0))
+    tex_blur = float(rng.uniform(0.5, 1.5)) * scale
+    noise = rng.normal(0.0, tex_sigma, size=(h, w)).astype(np.float32)
+    noise_img = Image.fromarray(np.clip(noise + 128.0, 0.0, 255.0).astype(np.uint8), mode="L")
+    noise_blurred = np.asarray(
+        noise_img.filter(ImageFilter.GaussianBlur(radius=tex_blur)), dtype=np.float32
+    ) - 128.0
+    comp = np.clip(comp + noise_blurred, 0.0, 255.0)
+
+    # 3. Black drop shadow: offset (+1..+2, +1..+2) output px, alpha 0.35-0.70, blur 0.5-1.0 output px.
+    dx = int(round(float(rng.uniform(1.0, 2.0)) * scale))
+    dy = int(round(float(rng.uniform(1.0, 2.0)) * scale))
+    shadow_alpha = float(rng.uniform(0.35, 0.70))
+    shadow_sigma = float(rng.uniform(0.5, 1.0)) * scale
+    shadow_canvas = Image.new("L", (w, h), color=0)
+    shadow_canvas.paste(glyph_mask, (dx, dy))
+    shadow_canvas = shadow_canvas.filter(ImageFilter.GaussianBlur(radius=shadow_sigma))
+    shadow_a = (np.asarray(shadow_canvas, dtype=np.float32) / 255.0) * shadow_alpha
+    comp = comp * (1.0 - shadow_a)
+
+    # 4. Dark external outline: dilation 0.75-1.5 output px, luminance 0-30, alpha 0.85-1.0.
+    dilate_px = max(1, int(round(float(rng.uniform(0.75, 1.5)) * scale)))
+    kernel_size = 2 * dilate_px + 1
+    outline_mask = glyph_mask.filter(ImageFilter.MaxFilter(kernel_size))
+    outline_lum = float(rng.uniform(0.0, 30.0))
+    outline_alpha = float(rng.uniform(0.85, 1.0))
+    outline_a = (np.asarray(outline_mask, dtype=np.float32) / 255.0) * outline_alpha
+    comp = comp * (1.0 - outline_a) + outline_lum * outline_a
+
+    # 5. Bright glyph fill: 70% white (235-255), 30% colored-luma (155-234).
+    if float(rng.random()) < 0.70:
+        fill_lum = float(rng.uniform(235.0, 255.0))
+    else:
+        fill_lum = float(rng.uniform(155.0, 234.0))
+    glyph_a = np.asarray(glyph_mask, dtype=np.float32) / 255.0
+    comp = comp * (1.0 - glyph_a) + fill_lum * glyph_a
+
+    comp_img = Image.fromarray(np.clip(np.rint(comp), 0, 255).astype(np.uint8), mode="L")
+
+    # 6. Optional final blur (25% prob, sigma 0.2-0.5 output px).
+    if float(rng.random()) < 0.25:
+        final_sigma = float(rng.uniform(0.2, 0.5)) * scale
+        comp_img = comp_img.filter(ImageFilter.GaussianBlur(radius=final_sigma))
+
+    downsampled = comp_img.resize((size, size), Image.Resampling.LANCZOS)
+    return np.asarray(downsampled, dtype=np.uint8)
+
+
+def render_glyph(
+    char: str,
+    font_path: str | Path | None,
+    size: int = 32,
+    cfg: AugmentConfig | None = None,
+    rng: np.random.Generator | None = None,
+    vertical: bool = False,
+) -> np.ndarray:
+    """Render a single glyph to a (size, size) uint8 array with em-relative framing & augmentations."""
+    if cfg is None:
+        cfg = AugmentConfig()
+    if rng is None:
+        rng = np.random.default_rng()
+
+    glyph_char = map_vertical_punct(char, cfg.vertical_punct_map) if vertical else char
+
+    if cfg.em_framing:
+        canvas, scale = _render_em_framed(
+            char=char,
+            glyph_char=glyph_char,
+            font_path=font_path,
+            size=size,
+            jitter_px=cfg.jitter_px,
+            rng=rng,
+            vertical=vertical,
+        )
+    else:
+        scale = 2
+        hi_res = max(64, size * scale)
+        font = _load_font(font_path, int(hi_res * 0.78))
+        raw = Image.new("L", (hi_res * 2, hi_res * 2), color=0)
+        draw = ImageDraw.Draw(raw)
+        draw.text((hi_res, hi_res), glyph_char, fill=255, font=font, anchor="mm")
+        canvas = _fit_glyph_square(raw, hi_res)
+
+    if cfg.vn_profile_probs:
+        profile = _sample_vn_profile(cfg.vn_profile_probs, rng)
+        if profile == "vn_composite":
+            return _composite_vn(canvas, size=size, scale=scale, rng=rng)
+        if profile in ("clean_bow", "clean_wob"):
+            downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
+            arr = np.asarray(downsampled, dtype=np.float32)
+            if profile == "clean_bow":
+                arr = 255.0 - arr
+            return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+        # mild_bow or mild_wob
+        canvas = _apply_mild_ops(canvas, cfg, rng)
+        downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
+        arr = np.asarray(downsampled, dtype=np.float32)
+        if profile == "mild_bow":
+            arr = 255.0 - arr
+        if cfg.noise_std > 0.0:
+            arr = arr + rng.normal(0.0, cfg.noise_std, size=arr.shape).astype(np.float32)
+        return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+
+    # Legacy independent-op mode when vn_profile_probs is None or empty.
+    canvas = _apply_mild_ops(canvas, cfg, rng)
     downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
     arr = np.asarray(downsampled, dtype=np.float32)
 
-    # 6. Polarity inversion (sampled independently of stroke_op).
     if cfg.invert_p > 0.0 and float(rng.random()) < cfg.invert_p:
         arr = 255.0 - arr
 
-    # 7. Additive Gaussian noise.
     if cfg.noise_std > 0.0:
         arr = arr + rng.normal(0.0, cfg.noise_std, size=arr.shape).astype(np.float32)
 

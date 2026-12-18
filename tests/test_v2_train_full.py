@@ -14,7 +14,13 @@ from little_ocr.v2.datasets import KMNIST_CHARS
 from little_ocr.v2.render import discover_cjk_fonts
 from little_ocr.v2.runtime import StandaloneRecogniser
 from little_ocr.v2.shootout import CJK_50_CHARS, filter_cjk_fonts, split_fonts
-from little_ocr.v2.train_full import _get_font_cmap, _select_training_chars, main, run_train_full
+from little_ocr.v2.train_full import (
+    REQUIRED_KANA_PUNCT_82,
+    _get_font_cmap,
+    _select_training_chars,
+    main,
+    run_train_full,
+)
 
 
 def test_train_full_cli_smoke_and_standalone_load(tmp_path: Path) -> None:
@@ -256,3 +262,17 @@ def test_select_training_chars_pan_cjk_10k_and_init_from(tmp_path: Path) -> None
     assert summary_large["n_classes"] == 12
     assert (out_large / "fp32.pt").is_file()
     assert (out_large / "t2.pt").is_file()
+
+
+def test_required_82_kana_punct_in_3200_vocab() -> None:
+    assert len(REQUIRED_KANA_PUNCT_82) == 82
+    assert len(set(REQUIRED_KANA_PUNCT_82)) == 82
+
+    cjk_fonts = filter_cjk_fonts(discover_cjk_fonts())
+    train_fonts, val_fonts = split_fonts(cjk_fonts)
+    chars_3200 = _select_training_chars(3200, train_fonts, val_fonts, include_kana=True)
+
+    assert len(chars_3200) == 3200
+    vocab_set = set(chars_3200)
+    missing = [ch for ch in REQUIRED_KANA_PUNCT_82 if ch not in vocab_set]
+    assert missing == [], f"Missing required kana/punct chars: {''.join(missing)}"

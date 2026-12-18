@@ -85,6 +85,7 @@ def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
         blur_p=0.0,
         noise_std=0.0,
         outline_p=0.0,
+        vn_profile_probs=None,
     )
     cfg_light_erode = AugmentConfig(
         invert_p=1.0,
@@ -93,6 +94,7 @@ def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
         blur_p=0.0,
         noise_std=0.0,
         outline_p=0.0,
+        vn_profile_probs=None,
     )
     cfg_dark_dilate = AugmentConfig(
         invert_p=0.0,
@@ -101,6 +103,7 @@ def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
         blur_p=0.0,
         noise_std=0.0,
         outline_p=0.0,
+        vn_profile_probs=None,
     )
 
     img_dark_erode = render_glyph(
@@ -185,3 +188,58 @@ def test_sqrt_frequency_weights_and_balanced_sampler_deterministic() -> None:
     script_counts = Counter(s.script_id for s in batch_a)
     assert script_counts["kuzushiji"] > 50
     assert script_counts["seal"] > 50
+
+
+def _pick_cjk_font() -> str:
+    fonts = discover_cjk_fonts()
+    preferred = ("yugothr.ttc", "yugothm.ttc", "msyh.ttc", "meiryo.ttc", "msgothic.ttc")
+    for name in preferred:
+        for path in fonts:
+            if Path(path).name.lower() == name:
+                return path
+    assert fonts, "Expected at least one system font for CJK em-framing test"
+    return fonts[0]
+
+
+def test_em_relative_framing_preserves_kana_and_punct_scale_and_position() -> None:
+    font_path = _pick_cjk_font()
+    cfg = AugmentConfig(
+        em_framing=True,
+        jitter_px=0.0,
+        vn_profile_probs={"clean_wob": 1.0},
+    )
+
+    img_tsu = render_glyph("つ", font_path=font_path, size=32, cfg=cfg, rng=np.random.default_rng(1))
+    img_small_tsu = render_glyph("っ", font_path=font_path, size=32, cfg=cfg, rng=np.random.default_rng(1))
+    img_kuchi = render_glyph("口", font_path=font_path, size=32, cfg=cfg, rng=np.random.default_rng(1))
+    img_period = render_glyph("。", font_path=font_path, size=32, cfg=cfg, rng=np.random.default_rng(1))
+
+    ink_tsu = int((img_tsu > 32).sum())
+    ink_small_tsu = int((img_small_tsu > 32).sum())
+    ink_kuchi = int((img_kuchi > 32).sum())
+    ink_period = int((img_period > 32).sum())
+
+    assert ink_small_tsu > 0
+    assert ink_small_tsu < ink_tsu
+    assert ink_period > 0
+    assert ink_period < ink_kuchi
+
+    # Period '。' sits in the lower-left quadrant of the 32x32 cell.
+    ys, xs = np.nonzero(img_period > 32)
+    assert float(ys.mean()) > 16.0
+    assert float(xs.mean()) < 16.0
+
+
+def test_vn_composite_profile_bright_foreground_on_dark_background() -> None:
+    font_path = _pick_cjk_font()
+    cfg = AugmentConfig(
+        em_framing=True,
+        jitter_px=1.0,
+        vn_profile_probs={"vn_composite": 1.0},
+    )
+    img = render_glyph("山", font_path=font_path, size=32, cfg=cfg, rng=np.random.default_rng(42))
+
+    assert img.shape == (32, 32)
+    assert img.dtype == np.uint8
+    assert float(img.mean()) < 140.0
+    assert int(img.max()) - int(img.min()) > 100
