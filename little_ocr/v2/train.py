@@ -200,7 +200,10 @@ def train_steps(
             with torch.no_grad():
                 z_target = model.encode(bx_target)
             jepa_loss = (1.0 - (z_pred * z_target).sum(dim=-1)).mean()
-            loss = ce_loss + cfg.jepa_lambda * jepa_loss
+            ramp_steps = max(1, int(0.15 * cfg.total_steps))
+            jepa_scale = min(1.0, (step + 1) / ramp_steps)
+            var_loss = F.relu(0.08 - emb.std(dim=0, unbiased=False)).mean()
+            loss = ce_loss + (cfg.jepa_lambda * jepa_scale) * jepa_loss + 2.0 * var_loss
             step_jepa_loss = float(jepa_loss.item())
         else:
             loss = ce_loss
