@@ -11,7 +11,11 @@ import numpy as np
 from PIL import Image
 import torch
 
-from .datasets import load_kuzushiji_kanji_dir
+from .datasets import (
+    load_glyph_atlas_parquet,
+    load_kmnist_parquet,
+    load_kuzushiji_kanji_dir,
+)
 from .eval import evaluate_arms
 from .export import export_locr, export_q8pack
 from .historical import BalancedScriptSampler, HistoricalSample, split_by_source_doc
@@ -79,6 +83,47 @@ def _load_historical_tensors(
     return torch.from_numpy(xs), torch.from_numpy(ys)
 
 
+def _u8_to_model_tensors(
+    images_u8: np.ndarray,
+    chars: list[str],
+    char_to_idx: dict[str, int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert `(N, H, W)` uint8 grayscale crops to `(N, 1, H, W)` float32 in `[-1, 1]`."""
+    xs = (images_u8.astype(np.float32) / 255.0) * 2.0 - 1.0
+    xs = xs[:, None, :, :]
+    ys = np.array([char_to_idx[ch] for ch in chars], dtype=np.int64)
+    return torch.from_numpy(xs), torch.from_numpy(ys)
+
+
+def _split_indices_by_source_doc(
+    source_docs: list[str],
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> tuple[list[int], list[int]]:
+    """Split sample indices by `source_doc` so no book appears in both train and val."""
+    doc_to_indices: dict[str, list[int]] = {}
+    for idx, doc in enumerate(source_docs):
+        doc_to_indices.setdefault(doc, []).append(idx)
+
+    unique_docs = sorted(doc_to_indices.keys())
+    if len(unique_docs) < 2 or val_ratio <= 0.0:
+        return list(range(len(source_docs))), []
+
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(unique_docs))
+    n_val_docs = max(1, min(len(unique_docs) - 1, int(round(len(unique_docs) * val_ratio))))
+    val_docs = {unique_docs[i] for i in order[:n_val_docs]}
+
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    for doc in unique_docs:
+        if doc in val_docs:
+            val_idx.extend(doc_to_indices[doc])
+        else:
+            train_idx.extend(doc_to_indices[doc])
+    return train_idx, val_idx
+
+
 def _make_v2_config(arch: str, n_classes: int, ternary: bool) -> V2Config:
     arch_key = arch.strip().lower()
     if arch_key == "nano":
@@ -97,6 +142,9 @@ def run_train_full(
     val_per_class: int = 5,
     vertical_p: float = 0.25,
     kuzushiji_dir: str | Path | None = None,
+    glyph_atlas_dir: str | Path | None = None,
+    glyph_atlas_max_per_char: int = 30,
+    kmnist_dir: str | Path | None = None,
     out_dir: str | Path = "runs/v2_full",
     batch_size: int = 64,
     lr: float = 2e-3,
@@ -167,6 +215,63 @@ def run_train_full(
             if kuzu_val:
                 x_kuzu_val, y_kuzu_val = _load_historical_tensors(kuzu_val, char_to_idx)
 
+    glyph_atlas_info: dict[str, Any] = {
+        "enabled": False,
+        "dir": str(glyph_atlas_dir) if glyph_atlas_dir is not None else None,
+        "max_per_char": glyph_atlas_max_per_char,
+        "matched_train": 0,
+        "matched_val": 0,
+    }
+    x_ga_val: torch.Tensor | None = None
+    y_ga_val: torch.Tensor | None = None
+
+    if glyph_atlas_dir is not None and Path(glyph_atlas_dir).exists():
+        ga_imgs, ga_chars, ga_docs, _ = load_glyph_atlas_parquet(
+            glyph_atlas_dir,
+            target_chars=set(char_to_idx.keys()),
+            max_per_char=glyph_atlas_max_per_char,
+            size=32,
+        )
+        if len(ga_chars) > 0:
+            tr_idx, va_idx = _split_indices_by_source_doc(ga_docs, val_ratio=0.15, seed=seed)
+            glyph_atlas_info["enabled"] = True
+            glyph_atlas_info["matched_train"] = len(tr_idx)
+            glyph_atlas_info["matched_val"] = len(va_idx)
+
+            if tr_idx:
+                xga_tr, yga_tr = _u8_to_model_tensors(
+                    ga_imgs[tr_idx],
+                    [ga_chars[i] for i in tr_idx],
+                    char_to_idx,
+                )
+                x_train = torch.cat([x_train, xga_tr], dim=0)
+                y_train = torch.cat([y_train, yga_tr], dim=0)
+            if va_idx:
+                x_ga_val, y_ga_val = _u8_to_model_tensors(
+                    ga_imgs[va_idx],
+                    [ga_chars[i] for i in va_idx],
+                    char_to_idx,
+                )
+
+    kmnist_info: dict[str, Any] = {
+        "enabled": False,
+        "dir": str(kmnist_dir) if kmnist_dir is not None else None,
+        "matched_train": 0,
+    }
+    if kmnist_dir is not None and Path(kmnist_dir).exists():
+        km_imgs, km_chars, _ = load_kmnist_parquet(kmnist_dir, split="train", size=32)
+        keep_idx = [i for i, ch in enumerate(km_chars) if ch in char_to_idx]
+        if keep_idx:
+            kmnist_info["enabled"] = True
+            kmnist_info["matched_train"] = len(keep_idx)
+            xkm_tr, ykm_tr = _u8_to_model_tensors(
+                km_imgs[keep_idx],
+                [km_chars[i] for i in keep_idx],
+                char_to_idx,
+            )
+            x_train = torch.cat([x_train, xkm_tr], dim=0)
+            y_train = torch.cat([y_train, ykm_tr], dim=0)
+
     data_sec = time.perf_counter() - t0_data
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -177,6 +282,9 @@ def run_train_full(
     if x_kuzu_val is not None and y_kuzu_val is not None:
         x_kuzu_val = x_kuzu_val.to(device)
         y_kuzu_val = y_kuzu_val.to(device)
+    if x_ga_val is not None and y_ga_val is not None:
+        x_ga_val = x_ga_val.to(device)
+        y_ga_val = y_ga_val.to(device)
 
     fp32_cfg = TrainConfig(
         lr=lr,
@@ -210,11 +318,14 @@ def run_train_full(
     qat_sec = time.perf_counter() - t0_qat
     qat_sps = (qat_steps * min(batch_size, int(x_train.shape[0]))) / max(qat_sec, 1e-6)
 
-    # 3. Evaluate Arm A (fp32), Arm B (t2), Arm C (t2 + q8) on held-out fonts (+ Kuzushiji books)
+    # 3. Evaluate Arm A (fp32), Arm B (t2), Arm C (t2 + q8) on held-out fonts (+ historical books)
     val_arms = evaluate_arms(model_fp32, model_t2, x_val, y_val)
     val_arms_kuzushiji: dict[str, float] | None = None
     if x_kuzu_val is not None and y_kuzu_val is not None:
         val_arms_kuzushiji = evaluate_arms(model_fp32, model_t2, x_kuzu_val, y_kuzu_val)
+    val_arms_glyph_atlas: dict[str, float] | None = None
+    if x_ga_val is not None and y_ga_val is not None:
+        val_arms_glyph_atlas = evaluate_arms(model_fp32, model_t2, x_ga_val, y_ga_val)
 
     # 4. Export packed t2 backbone (.locr) and q8 prototypes (.q8pack)
     t0_export = time.perf_counter()
@@ -262,6 +373,8 @@ def run_train_full(
         "train_fonts": [Path(f).name for f in train_fonts],
         "val_fonts": [Path(f).name for f in val_fonts],
         "kuzushiji": kuzu_info,
+        "glyph_atlas": glyph_atlas_info,
+        "kmnist": kmnist_info,
         "train_cfg": {
             "fp32_steps": fp32_steps,
             "qat_steps": qat_steps,
@@ -309,6 +422,10 @@ def run_train_full(
         summary["val_arms_kuzushiji"] = {
             k: round(v, 4) for k, v in val_arms_kuzushiji.items()
         }
+    if val_arms_glyph_atlas is not None:
+        summary["val_arms_glyph_atlas"] = {
+            k: round(v, 4) for k, v in val_arms_glyph_atlas.items()
+        }
 
     summary_path = out_path / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -327,6 +444,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--val-per-class", type=int, default=5)
     parser.add_argument("--vertical-p", type=float, default=0.25)
     parser.add_argument("--kuzushiji-dir", type=Path, default=None)
+    parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
+    parser.add_argument("--glyph-atlas-max-per-char", type=int, default=30)
+    parser.add_argument("--kmnist-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/v2_full"))
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=2e-3)
@@ -348,6 +468,9 @@ def main(argv: list[str] | None = None) -> None:
         val_per_class=args.val_per_class,
         vertical_p=args.vertical_p,
         kuzushiji_dir=args.kuzushiji_dir,
+        glyph_atlas_dir=args.glyph_atlas_dir,
+        glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
+        kmnist_dir=args.kmnist_dir,
         out_dir=args.out_dir,
         batch_size=args.batch_size,
         lr=args.lr,

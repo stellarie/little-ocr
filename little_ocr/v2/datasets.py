@@ -2,17 +2,23 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+import io
 from pathlib import Path
 import re
 import shutil
 from typing import Any
 import urllib.request
 
+import numpy as np
+from PIL import Image
+import pyarrow.parquet as pq
+
 from little_ocr.v2.historical import HistoricalSample
 from little_ocr.v2.taxonomy import PrototypeEntry, VocabPack
 
 _IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"})
 _CODEPOINT_DIR_RE = re.compile(r"^[Uu]\+([0-9A-Fa-f]{4,6})$")
+KMNIST_CHARS: tuple[str, ...] = ("お", "き", "す", "つ", "な", "は", "ま", "や", "れ", "を")
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,20 @@ DATASET_LICENSES: dict[str, DatasetLicense] = {
         commercial_redistribution_allowed=False,
         source_url="https://huggingface.co/datasets/Ran0/JieZi",
         notes="Non-commercial, no-derivatives license; do not redistribute commercially.",
+    ),
+    "glyph-atlas-kanji": DatasetLicense(
+        dataset_id="glyph-atlas-kanji",
+        license_name="CC BY-SA 4.0",
+        commercial_redistribution_allowed=True,
+        source_url="https://huggingface.co/datasets/glyphatlas/glyph-atlas-kanji",
+        notes="Glyph Atlas Kanji dataset; attribution and share-alike required.",
+    ),
+    "kmnist": DatasetLicense(
+        dataset_id="kmnist",
+        license_name="CC BY-SA 4.0",
+        commercial_redistribution_allowed=True,
+        source_url="http://codh.rois.ac.jp/kmnist/",
+        notes="CODH Kuzushiji-MNIST (10-class hiragana) dataset; attribution and share-alike required.",
     ),
 }
 
@@ -128,9 +148,12 @@ def _normalize_jiezi_script(raw_script: Any) -> str:
     return lowered.replace(" ", "_")
 
 
-def _build_vocab_pack(samples: list[HistoricalSample], pack_name: str) -> VocabPack:
-    """Build a deterministic VocabPack from historical samples."""
-    unique_pairs = sorted({(s.char, s.script_id) for s in samples})
+def _build_vocab_pack_from_pairs(
+    pairs: Iterable[tuple[str, str]],
+    pack_name: str,
+) -> VocabPack:
+    """Build a deterministic VocabPack from `(char, script_id)` pairs."""
+    unique_pairs = sorted(set(pairs))
     char_to_id: dict[str, int] = {}
     entries: list[PrototypeEntry] = []
 
@@ -148,6 +171,193 @@ def _build_vocab_pack(samples: list[HistoricalSample], pack_name: str) -> VocabP
         )
 
     return VocabPack(name=pack_name, entries=entries)
+
+
+def _build_vocab_pack(samples: list[HistoricalSample], pack_name: str) -> VocabPack:
+    """Build a deterministic VocabPack from historical samples."""
+    return _build_vocab_pack_from_pairs(
+        ((s.char, s.script_id) for s in samples),
+        pack_name=pack_name,
+    )
+
+
+def _decode_parquet_image_u8(raw_image: Any, size: int) -> np.ndarray:
+    """Decode a HuggingFace Parquet image struct (`{'bytes': ..., 'path': ...}`) or raw bytes."""
+    if isinstance(raw_image, dict):
+        img_bytes = raw_image.get("bytes")
+    else:
+        img_bytes = raw_image
+    if not isinstance(img_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError(f"Unsupported Parquet image payload type: {type(raw_image).__name__}")
+    with Image.open(io.BytesIO(bytes(img_bytes))) as img:
+        gray = img.convert("L").resize((size, size), Image.Resampling.BILINEAR)
+        return np.asarray(gray, dtype=np.uint8)
+
+
+def _discover_parquet_shards(
+    root_dir: str | Path,
+    subdirs: tuple[str, ...] = ("data",),
+    split_prefix: str | None = None,
+) -> list[Path]:
+    """Find sorted `.parquet` shards under `root_dir` or known subdirectories."""
+    root = Path(root_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Parquet dataset path not found: {root}")
+    if root.is_file():
+        if root.suffix.lower() != ".parquet":
+            raise FileNotFoundError(f"Expected a .parquet file, got: {root}")
+        return [root]
+
+    search_dirs: list[Path] = []
+    for sub in subdirs:
+        candidate = root / sub
+        if candidate.is_dir():
+            search_dirs.append(candidate)
+    search_dirs.append(root)
+
+    for directory in search_dirs:
+        if split_prefix:
+            matched = sorted(directory.glob(f"{split_prefix}*.parquet"))
+            if matched:
+                return matched
+        shards = sorted(directory.glob("*.parquet"))
+        if shards:
+            return shards
+
+    raise FileNotFoundError(f"No .parquet shards found under: {root}")
+
+
+def load_glyph_atlas_parquet(
+    root_dir: str | Path,
+    target_chars: set[str] | None = None,
+    max_per_char: int | None = None,
+    size: int = 32,
+    max_shards: int | None = None,
+    pack_name: str = "glyph-atlas-kanji",
+) -> tuple[np.ndarray, list[str], list[str], VocabPack]:
+    """Load Glyph Atlas Kanji crops from Parquet shards into uint8 `(N, size, size)` arrays.
+
+    Extracts `(images_u8, chars, source_docs, vocab_pack)` where `source_docs` comes from
+    `book_id` (falling back to `page_id` / `id` / image path) for leak-free book-level splits.
+    """
+    shards = _discover_parquet_shards(root_dir, subdirs=("data",))
+    if max_shards is not None:
+        shards = shards[:max_shards]
+
+    images: list[np.ndarray] = []
+    chars: list[str] = []
+    source_docs: list[str] = []
+    char_counts: dict[str, int] = {}
+    pairs: set[tuple[str, str]] = set()
+    target_set = set(target_chars) if target_chars is not None else None
+
+    for shard in shards:
+        pf = pq.ParquetFile(shard)
+        available = set(pf.schema_arrow.names)
+        doc_col = next(
+            (c for c in ("book_id", "source_doc", "page_id", "id") if c in available),
+            None,
+        )
+        cols = ["image", "char"]
+        if doc_col is not None:
+            cols.append(doc_col)
+
+        done_all_targets = False
+        for batch in pf.iter_batches(batch_size=1024, columns=cols):
+            data = batch.to_pydict()
+            raw_imgs = data["image"]
+            raw_chars = data["char"]
+            raw_docs = data[doc_col] if doc_col is not None else [None] * len(raw_chars)
+
+            for raw_img, raw_ch, raw_doc in zip(raw_imgs, raw_chars, raw_docs):
+                if not raw_ch:
+                    continue
+                ch = str(raw_ch).strip()
+                if not ch:
+                    continue
+                if target_set is not None and ch not in target_set:
+                    continue
+                if max_per_char is not None and char_counts.get(ch, 0) >= max_per_char:
+                    continue
+
+                images.append(_decode_parquet_image_u8(raw_img, size=size))
+                chars.append(ch)
+                if raw_doc is not None and str(raw_doc).strip():
+                    doc_id = str(raw_doc).strip()
+                elif isinstance(raw_img, dict) and raw_img.get("path"):
+                    doc_id = _extract_source_doc(str(raw_img["path"]))
+                else:
+                    doc_id = shard.stem
+                source_docs.append(doc_id)
+                char_counts[ch] = char_counts.get(ch, 0) + 1
+                pairs.add((ch, "glyph_atlas"))
+
+                if (
+                    target_set is not None
+                    and max_per_char is not None
+                    and len(char_counts) == len(target_set)
+                    and all(v >= max_per_char for v in char_counts.values())
+                ):
+                    done_all_targets = True
+                    break
+            if done_all_targets:
+                break
+        if done_all_targets:
+            break
+
+    if images:
+        images_u8 = np.stack(images, axis=0)
+    else:
+        images_u8 = np.empty((0, size, size), dtype=np.uint8)
+    vocab_pack = _build_vocab_pack_from_pairs(pairs, pack_name=pack_name)
+    return images_u8, chars, source_docs, vocab_pack
+
+
+def load_kmnist_parquet(
+    root_dir: str | Path,
+    split: str = "train",
+    max_samples: int | None = None,
+    size: int = 32,
+    pack_name: str = "kmnist",
+) -> tuple[np.ndarray, list[str], VocabPack]:
+    """Load Kuzushiji-MNIST (KMNIST) Parquet shards and map labels `0..9` to hiragana."""
+    shards = _discover_parquet_shards(
+        root_dir,
+        subdirs=("kmnist", "data"),
+        split_prefix=f"{split}-",
+    )
+
+    images: list[np.ndarray] = []
+    chars: list[str] = []
+    pairs: set[tuple[str, str]] = set()
+
+    for shard in shards:
+        pf = pq.ParquetFile(shard)
+        for batch in pf.iter_batches(batch_size=1024, columns=["image", "label"]):
+            data = batch.to_pydict()
+            for raw_img, raw_label in zip(data["image"], data["label"]):
+                if raw_label is None:
+                    continue
+                label_idx = int(raw_label)
+                if not (0 <= label_idx < len(KMNIST_CHARS)):
+                    continue
+                ch = KMNIST_CHARS[label_idx]
+                images.append(_decode_parquet_image_u8(raw_img, size=size))
+                chars.append(ch)
+                pairs.add((ch, "kuzushiji"))
+                if max_samples is not None and len(images) >= max_samples:
+                    break
+            if max_samples is not None and len(images) >= max_samples:
+                break
+        if max_samples is not None and len(images) >= max_samples:
+            break
+
+    if images:
+        images_u8 = np.stack(images, axis=0)
+    else:
+        images_u8 = np.empty((0, size, size), dtype=np.uint8)
+    vocab_pack = _build_vocab_pack_from_pairs(pairs, pack_name=pack_name)
+    return images_u8, chars, vocab_pack
 
 
 def load_kuzushiji_kanji_dir(

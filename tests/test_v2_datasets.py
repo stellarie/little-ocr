@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import io
 from pathlib import Path
+
+import numpy as np
+from PIL import Image
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from little_ocr.v2.datasets import (
     DATASET_LICENSES,
+    KMNIST_CHARS,
     download_codh_kuzushiji_manifest,
     get_dataset_license,
+    load_glyph_atlas_parquet,
     load_jiezi_records,
+    load_kmnist_parquet,
     load_kuzushiji_kanji_dir,
 )
 from little_ocr.v2.historical import split_by_source_doc
@@ -127,3 +136,84 @@ def test_download_codh_kuzushiji_manifest_contains_expected_urls() -> None:
         "http://codh.rois.ac.jp/kmnist/dataset/k49/k49-train-imgs.npz"
     )
     assert manifest["kuzushiji-kanji"]["license"].license_name == "CC BY-SA 4.0"
+
+
+def _png_bytes(val: int, size: tuple[int, int] = (16, 16)) -> bytes:
+    buf = io.BytesIO()
+    arr = np.full(size, val, dtype=np.uint8)
+    Image.fromarray(arr, mode="L").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_parquet_dataset_licenses_registered() -> None:
+    ga = get_dataset_license("glyph-atlas-kanji")
+    km = get_dataset_license("kmnist")
+    assert ga.license_name == "CC BY-SA 4.0"
+    assert ga.commercial_redistribution_allowed is True
+    assert km.license_name == "CC BY-SA 4.0"
+    assert km.commercial_redistribution_allowed is True
+
+
+def test_load_glyph_atlas_parquet_filters_and_caps(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    img_struct = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    table = pa.table(
+        {
+            "image": pa.array(
+                [
+                    {"bytes": _png_bytes(10), "path": "images/a1.png"},
+                    {"bytes": _png_bytes(20), "path": "images/a2.png"},
+                    {"bytes": _png_bytes(30), "path": "images/a3.png"},
+                    {"bytes": _png_bytes(40), "path": "images/b1.png"},
+                    {"bytes": _png_bytes(50), "path": "images/c1.png"},
+                ],
+                type=img_struct,
+            ),
+            "char": pa.array(["家", "家", "家", "水", "火"], type=pa.string()),
+            "book_id": pa.array(["book1", "book2", "book3", "book1", "book2"], type=pa.string()),
+        }
+    )
+    pq.write_table(table, data_dir / "train-00000-of-00001.parquet")
+
+    imgs, chars, docs, pack = load_glyph_atlas_parquet(
+        tmp_path,
+        target_chars={"家", "水"},
+        max_per_char=2,
+        size=24,
+    )
+    assert imgs.shape == (3, 24, 24)
+    assert imgs.dtype == np.uint8
+    assert chars == ["家", "家", "水"]
+    assert docs == ["book1", "book2", "book1"]
+    assert pack.name == "glyph-atlas-kanji"
+    assert [e.char for e in pack.entries] == ["家", "水"]
+
+
+def test_load_kmnist_parquet_maps_hiragana_labels(tmp_path: Path) -> None:
+    sub = tmp_path / "kmnist"
+    sub.mkdir()
+
+    img_struct = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    table = pa.table(
+        {
+            "image": pa.array(
+                [{"bytes": _png_bytes(i * 20), "path": None} for i in range(4)],
+                type=img_struct,
+            ),
+            "label": pa.array([0, 3, 8, 9], type=pa.int64()),
+        }
+    )
+    pq.write_table(table, sub / "train-00000-of-00001.parquet")
+
+    imgs, chars, pack = load_kmnist_parquet(tmp_path, split="train", max_samples=3, size=28)
+    assert imgs.shape == (3, 28, 28)
+    assert imgs.dtype == np.uint8
+    assert chars == [KMNIST_CHARS[0], KMNIST_CHARS[3], KMNIST_CHARS[8]]
+    assert pack.name == "kmnist"
+    assert {(e.char, e.script_id) for e in pack.entries} == {
+        ("お", "kuzushiji"),
+        ("つ", "kuzushiji"),
+        ("れ", "kuzushiji"),
+    }

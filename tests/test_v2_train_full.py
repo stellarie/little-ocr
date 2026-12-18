@@ -1,11 +1,14 @@
 """End-to-end smoke tests for little_ocr.v2.train_full."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from little_ocr.v2.runtime import StandaloneRecogniser
 from little_ocr.v2.shootout import CJK_50_CHARS
@@ -94,3 +97,53 @@ def test_train_full_with_kuzushiji_dir(tmp_path: Path) -> None:
     assert summary["train_samples"] > 32
     assert "val_arms_kuzushiji" in summary
     assert set(summary["val_arms_kuzushiji"].keys()) >= {"fp32_acc", "t2_acc", "q8_acc"}
+
+
+def test_train_full_with_glyph_atlas_parquet(tmp_path: Path) -> None:
+    ga_dir = tmp_path / "glyph_atlas" / "data"
+    ga_dir.mkdir(parents=True)
+
+    rng = np.random.default_rng(321)
+    img_rows = []
+    char_rows = []
+    book_rows = []
+    for ch in CJK_50_CHARS[:3]:
+        for book in ("bk_alpha", "bk_beta", "bk_gamma"):
+            arr = rng.integers(0, 256, size=(32, 32), dtype=np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(arr, mode="L").save(buf, format="PNG")
+            img_rows.append({"bytes": buf.getvalue(), "path": f"images/{book}.png"})
+            char_rows.append(ch)
+            book_rows.append(book)
+
+    img_struct = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    table = pa.table(
+        {
+            "image": pa.array(img_rows, type=img_struct),
+            "char": pa.array(char_rows, type=pa.string()),
+            "book_id": pa.array(book_rows, type=pa.string()),
+        }
+    )
+    pq.write_table(table, ga_dir / "train-00000-of-00001.parquet")
+
+    out_dir = tmp_path / "v2_full_ga"
+    summary = run_train_full(
+        arch="nano",
+        n_classes=8,
+        fp32_steps=6,
+        qat_steps=6,
+        train_per_class=4,
+        val_per_class=2,
+        vertical_p=0.25,
+        glyph_atlas_dir=tmp_path / "glyph_atlas",
+        glyph_atlas_max_per_char=3,
+        out_dir=out_dir,
+        bench_iters=5,
+    )
+
+    assert summary["glyph_atlas"]["enabled"] is True
+    assert summary["glyph_atlas"]["matched_train"] > 0
+    assert summary["glyph_atlas"]["matched_val"] > 0
+    assert summary["train_samples"] > 32
+    assert "val_arms_glyph_atlas" in summary
+    assert set(summary["val_arms_glyph_atlas"].keys()) >= {"fp32_acc", "t2_acc", "q8_acc"}
