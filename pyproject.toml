@@ -1,0 +1,8 @@
+[project]
+name = "little-ocr"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = ["numpy", "pillow>=13", "fonttools"]
+
+[tool.setuptools]
+packages = ["little_ocr"]
