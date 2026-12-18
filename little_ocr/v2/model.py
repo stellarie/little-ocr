@@ -249,6 +249,31 @@ class RecogniserV2(nn.Module):
         cls_tok = self.norm(t[:, 0])
         return F.normalize(self.embed_proj(cls_tok), dim=-1)
 
+    def encode_masked(
+        self,
+        x: torch.Tensor,
+        mask_ratio: float,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Encode with a deterministic random fraction of patch tokens zeroed out."""
+        if mask_ratio <= 0.0:
+            return self.encode(x)
+        t = self.patch_embed(self.patchify(x))
+        b, n_patches, _ = t.shape
+        n_mask = int(round(n_patches * min(max(mask_ratio, 0.0), 1.0)))
+        if n_mask > 0:
+            scores = torch.rand((b, n_patches), generator=generator)
+            mask_idx = scores.argsort(dim=1)[:, :n_mask]
+            keep = torch.ones((b, n_patches), dtype=t.dtype)
+            keep.scatter_(1, mask_idx, 0.0)
+            t = t * keep.to(device=t.device, dtype=t.dtype).unsqueeze(-1)
+        t = torch.cat([self.cls.expand(b, -1, -1), t], dim=1) + self.pos
+        last_idx = len(self.blocks) - 1
+        for i, blk in enumerate(self.blocks):
+            t = blk(t, cls_only=(self.cfg.final_cls_only and i == last_idx))
+        cls_tok = self.norm(t[:, 0])
+        return F.normalize(self.embed_proj(cls_tok), dim=-1)
+
     def forward(
         self,
         x: torch.Tensor,

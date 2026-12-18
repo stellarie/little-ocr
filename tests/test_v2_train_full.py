@@ -18,6 +18,7 @@ from little_ocr.v2.train_full import (
     REQUIRED_KANA_PUNCT_82,
     _get_font_cmap,
     _select_training_chars,
+    build_parser,
     main,
     run_train_full,
 )
@@ -276,3 +277,50 @@ def test_required_82_kana_punct_in_3200_vocab() -> None:
     vocab_set = set(chars_3200)
     missing = [ch for ch in REQUIRED_KANA_PUNCT_82 if ch not in vocab_set]
     assert missing == [], f"Missing required kana/punct chars: {''.join(missing)}"
+
+
+def test_train_full_cli_jepa_flags_and_summary(tmp_path: Path) -> None:
+    parser = build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.jepa_lambda == 0.0
+    assert defaults.jepa_mask_ratio == 0.25
+    assert defaults.jepa_cross_view is True
+
+    parsed = parser.parse_args(
+        ["--jepa-lambda", "0.5", "--jepa-mask-ratio", "0.3", "--no-jepa-cross-view"]
+    )
+    assert parsed.jepa_lambda == 0.5
+    assert parsed.jepa_mask_ratio == 0.3
+    assert parsed.jepa_cross_view is False
+
+    out_dir = tmp_path / "v2_full_jepa"
+    main(
+        [
+            "--arch",
+            "nano",
+            "--classes",
+            "8",
+            "--fp32-steps",
+            "6",
+            "--qat-steps",
+            "6",
+            "--train-per-class",
+            "4",
+            "--val-per-class",
+            "2",
+            "--jepa-lambda",
+            "0.5",
+            "--jepa-mask-ratio",
+            "0.25",
+            "--no-jepa-cross-view",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["train_cfg"]["jepa_lambda"] == 0.5
+    assert summary["train_cfg"]["jepa_mask_ratio"] == 0.25
+    assert summary["train_cfg"]["jepa_cross_view"] is False
+    assert (out_dir / "little_ocr_v2_nano.locr").is_file()
+    assert (out_dir / "pan_cjk.q8pack").is_file()

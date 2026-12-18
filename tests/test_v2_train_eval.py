@@ -121,3 +121,75 @@ def test_check_promotion_rejects_near_random_and_accepts_healthy():
     )
     assert not ok_q8
     assert any("q8_drop" in r for r in reasons_q8)
+
+
+def test_jepa_disabled_preserves_exact_baseline():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=2, seed=13)
+    torch.manual_seed(42)
+    model_a = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    torch.manual_seed(42)
+    model_b = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+
+    res_a = train_steps(
+        model_a,
+        x,
+        y,
+        TrainConfig(total_steps=12, batch_size=8, lr=3e-3, seed=42),
+    )
+    res_b = train_steps(
+        model_b,
+        x,
+        y,
+        TrainConfig(total_steps=12, batch_size=8, lr=3e-3, seed=42, jepa_lambda=0.0),
+    )
+    assert res_a["final_loss"] == res_b["final_loss"]
+    assert all(row["jepa_loss"] == 0.0 for row in res_b["history"])
+
+    with torch.no_grad():
+        assert torch.allclose(model_b.encode(x[:4]), model_b.encode_masked(x[:4], 0.0))
+
+
+def test_jepa_auxiliary_loss_deterministic_and_non_collapsed():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=2, seed=17)
+    cfg = TrainConfig(
+        total_steps=30,
+        batch_size=16,
+        lr=3e-3,
+        seed=42,
+        jepa_lambda=0.5,
+        jepa_mask_ratio=0.25,
+        jepa_cross_view=True,
+    )
+
+    torch.manual_seed(99)
+    model_1 = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_1 = train_steps(model_1, x, y, cfg)
+
+    torch.manual_seed(99)
+    model_2 = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_2 = train_steps(model_2, x, y, cfg)
+
+    assert res_1["final_loss"] == res_2["final_loss"]
+    assert res_1["final_loss"] < res_1["initial_loss"]
+    assert all(math.isfinite(row["jepa_loss"]) for row in res_1["history"])
+    assert res_1["telemetry"]["emb_std"] > 0.0
+
+
+def test_jepa_auxiliary_loss_with_ternary():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=2, seed=19)
+    torch.manual_seed(77)
+    model = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=True))
+    cfg = TrainConfig(
+        total_steps=20,
+        batch_size=16,
+        lr=3e-3,
+        seed=42,
+        jepa_lambda=0.5,
+        jepa_mask_ratio=0.25,
+        jepa_cross_view=True,
+    )
+    res = train_steps(model, x, y, cfg)
+    assert res["final_loss"] < res["initial_loss"]
+    assert all(math.isfinite(row["jepa_loss"]) for row in res["history"])
+    assert res["telemetry"]["emb_std"] > 0.0
+    assert 0.0 < res["telemetry"]["t2_zero_rate"] < 1.0

@@ -28,6 +28,9 @@ class TrainConfig:
     seed: int = 42
     log_every: int = 0
     log_prefix: str = ""
+    jepa_lambda: float = 0.0
+    jepa_mask_ratio: float = 0.25
+    jepa_cross_view: bool = True
 
 
 def cosine_lr(
@@ -133,11 +136,20 @@ def train_steps(
     t0 = time.perf_counter()
     ema_loss: float | None = None
     ema_acc: float | None = None
+    use_jepa = cfg.jepa_lambda > 0.0
+    class_to_indices: dict[int, list[int]] = {}
+    if use_jepa and cfg.jepa_cross_view:
+        for sample_idx, label in enumerate(samples_y.detach().cpu().tolist()):
+            class_to_indices.setdefault(int(label), []).append(sample_idx)
+
     for step in range(cfg.total_steps):
         if batch_size == n_samples:
+            idx_cpu: list[int] | None = list(range(n_samples)) if use_jepa else None
             bx, by = samples_x, samples_y
         else:
-            idx = torch.randint(0, n_samples, (batch_size,), generator=gen).to(device)
+            idx_t = torch.randint(0, n_samples, (batch_size,), generator=gen)
+            idx_cpu = idx_t.tolist() if use_jepa else None
+            idx = idx_t.to(device)
             bx, by = samples_x[idx], samples_y[idx]
 
         lr = cosine_lr(
@@ -160,7 +172,39 @@ def train_steps(
 
         optimizer.zero_grad(set_to_none=True)
         logits, emb = model(bx, targets=by, margin=margin)
-        loss = F.cross_entropy(logits, by)
+        ce_loss = F.cross_entropy(logits, by)
+        if use_jepa:
+            if cfg.jepa_cross_view:
+                assert idx_cpu is not None
+                by_cpu = by.detach().cpu().tolist()
+                target_indices: list[int] = []
+                for src_idx, cls_id in zip(idx_cpu, by_cpu):
+                    pool = class_to_indices[int(cls_id)]
+                    if len(pool) <= 1:
+                        target_indices.append(src_idx)
+                    else:
+                        r = int(torch.randint(0, len(pool), (1,), generator=gen).item())
+                        if pool[r] == src_idx:
+                            r = (r + 1) % len(pool)
+                        target_indices.append(pool[r])
+                bx_target = samples_x[
+                    torch.tensor(target_indices, dtype=torch.long, device=device)
+                ]
+            else:
+                bx_target = bx
+            z_pred = (
+                model.encode_masked(bx, cfg.jepa_mask_ratio, generator=gen)
+                if cfg.jepa_mask_ratio > 0.0
+                else emb
+            )
+            with torch.no_grad():
+                z_target = model.encode(bx_target)
+            jepa_loss = (1.0 - (z_pred * z_target).sum(dim=-1)).mean()
+            loss = ce_loss + cfg.jepa_lambda * jepa_loss
+            step_jepa_loss = float(jepa_loss.item())
+        else:
+            loss = ce_loss
+            step_jepa_loss = 0.0
         loss.backward()
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item()
@@ -179,6 +223,7 @@ def train_steps(
             {
                 "step": float(step),
                 "loss": step_loss,
+                "jepa_loss": step_jepa_loss,
                 "lr": lr,
                 "margin": margin,
                 **last_telemetry,
@@ -201,6 +246,7 @@ def train_steps(
                 return f"{sec:.0f}s"
 
             prefix = cfg.log_prefix or "train"
+            jepa_part = f" | jepa {step_jepa_loss:.4f}" if use_jepa else ""
             z_part = (
                 f" | z {last_telemetry['t2_zero_rate'] * 100:.1f}%"
                 if model.cfg.ternary
@@ -208,7 +254,7 @@ def train_steps(
             )
             print(
                 f"[{prefix}] step {done}/{cfg.total_steps} (ep {ep:.2f}) | "
-                f"loss {step_loss:.4f} (ema {ema_loss:.4f}) | "
+                f"loss {step_loss:.4f} (ema {ema_loss:.4f}){jepa_part} | "
                 f"acc {ema_acc * 100:.1f}% | lr {lr:.2e} | m {margin:.3f} | "
                 f"std {last_telemetry['emb_std']:.4f} | gn {grad_norm:.2f}{z_part} | "
                 f"{sps:.0f} smp/s | elap {_fmt_sec(elapsed)} | eta {_fmt_sec(rem_sec)}",

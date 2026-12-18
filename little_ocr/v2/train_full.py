@@ -346,6 +346,9 @@ def run_train_full(
     seed: int = 42,
     bench_iters: int = 20,
     log_every: int = 250,
+    jepa_lambda: float = 0.0,
+    jepa_mask_ratio: float = 0.25,
+    jepa_cross_view: bool = True,
 ) -> dict[str, Any]:
     """Run full Pan-CJK fp32 -> warm-start t2 QAT training, evaluation, and export."""
     t0_total = time.perf_counter()
@@ -529,6 +532,9 @@ def run_train_full(
         seed=seed,
         log_every=log_every,
         log_prefix="fp32",
+        jepa_lambda=jepa_lambda,
+        jepa_mask_ratio=jepa_mask_ratio,
+        jepa_cross_view=jepa_cross_view,
     )
     qat_cfg = TrainConfig(
         lr=qat_lr,
@@ -539,6 +545,9 @@ def run_train_full(
         seed=seed,
         log_every=log_every,
         log_prefix="qat",
+        jepa_lambda=jepa_lambda,
+        jepa_mask_ratio=jepa_mask_ratio,
+        jepa_cross_view=jepa_cross_view,
     )
 
     # 1. Train fp32 model
@@ -664,6 +673,9 @@ def run_train_full(
             "lr": lr,
             "qat_lr": qat_lr,
             "seed": seed,
+            "jepa_lambda": jepa_lambda,
+            "jepa_mask_ratio": jepa_mask_ratio,
+            "jepa_cross_view": jepa_cross_view,
         },
         "timing": {
             "data_gen_sec": round(data_sec, 3),
@@ -749,6 +761,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kuzushiji-mix-ratio", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-every", type=int, default=250)
+    parser.add_argument("--jepa-lambda", type=float, default=0.0)
+    parser.add_argument("--jepa-mask-ratio", type=float, default=0.25)
+    parser.add_argument(
+        "--jepa-cross-view",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     return parser
 
 
@@ -777,6 +796,9 @@ def main(argv: list[str] | None = None) -> None:
         kuzushiji_mix_ratio=args.kuzushiji_mix_ratio,
         seed=args.seed,
         log_every=args.log_every,
+        jepa_lambda=args.jepa_lambda,
+        jepa_mask_ratio=args.jepa_mask_ratio,
+        jepa_cross_view=args.jepa_cross_view,
     )
     print(json.dumps(summary, indent=2))
 

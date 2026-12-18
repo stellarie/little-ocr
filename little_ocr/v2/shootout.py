@@ -338,6 +338,9 @@ def run_shootout(
     seed: int = 42,
     equal_budget: bool | None = None,
     out_path: Path | None = None,
+    jepa_lambda: float = 0.0,
+    jepa_mask_ratio: float = 0.25,
+    jepa_cross_view: bool = True,
 ) -> dict:
     """Run the CJK Nano fp32 vs t2 + q8 shootout and save JSON summary."""
     t0_total = time.perf_counter()
@@ -371,6 +374,9 @@ def run_shootout(
         batch_size=batch_size,
         total_steps=total_steps,
         seed=seed,
+        jepa_lambda=jepa_lambda,
+        jepa_mask_ratio=jepa_mask_ratio,
+        jepa_cross_view=jepa_cross_view,
     )
 
     if use_equal_budget:
@@ -387,6 +393,9 @@ def run_shootout(
         margin_start=0.15,
         margin_end=0.15,
         seed=seed,
+        jepa_lambda=jepa_lambda,
+        jepa_mask_ratio=jepa_mask_ratio,
+        jepa_cross_view=jepa_cross_view,
     )
 
     # Arm A: fp32 Nano
@@ -472,6 +481,9 @@ def run_shootout(
             "warm_margin_start": 0.15,
             "warm_margin_end": 0.15,
             "seed": seed,
+            "jepa_lambda": jepa_lambda,
+            "jepa_mask_ratio": jepa_mask_ratio,
+            "jepa_cross_view": jepa_cross_view,
         },
         "timing": {
             "data_gen_sec": round(data_sec, 3),
@@ -518,6 +530,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--equal-budget", action="store_true", default=None)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--jepa-lambda", type=float, default=0.0)
+    parser.add_argument("--jepa-mask-ratio", type=float, default=0.25)
+    parser.add_argument(
+        "--jepa-cross-view",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     args = parser.parse_args()
 
     summary = run_shootout(
@@ -531,6 +550,9 @@ def main() -> None:
         seed=args.seed,
         equal_budget=args.equal_budget,
         out_path=args.out,
+        jepa_lambda=args.jepa_lambda,
+        jepa_mask_ratio=args.jepa_mask_ratio,
+        jepa_cross_view=args.jepa_cross_view,
     )
     print(json.dumps(summary, indent=2))
 
