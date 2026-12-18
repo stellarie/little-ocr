@@ -25,21 +25,37 @@ def evaluate_arms(
     model_t2: RecogniserV2,
     x_val: torch.Tensor,
     y_val: torch.Tensor,
+    batch_size: int = 256,
 ) -> dict[str, float]:
     """Evaluate Arm A (fp32), Arm B (t2 + fp32 proto), and Arm C (t2 + q8 proto)."""
     model_fp32.eval()
     model_t2.eval()
 
-    logits_a, _ = model_fp32(x_val)
-    fp32_acc = float((logits_a.argmax(dim=-1) == y_val).float().mean().item())
-
-    logits_b, emb_b = model_t2(x_val)
-    t2_acc = float((logits_b.argmax(dim=-1) == y_val).float().mean().item())
-
+    n_samples = int(x_val.shape[0])
     w_norm = F.normalize(model_t2.head.weight.detach(), dim=-1)
     q_weight, scales = quantize_prototypes_q8(w_norm)
-    logits_c = q8_prototype_logits(emb_b, q_weight, scales, scale=model_t2.head.scale)
-    q8_acc = float((logits_c.argmax(dim=-1) == y_val).float().mean().item())
+
+    correct_a = 0
+    correct_b = 0
+    correct_c = 0
+    for start in range(0, n_samples, batch_size):
+        end = min(start + batch_size, n_samples)
+        bx = x_val[start:end]
+        by = y_val[start:end]
+
+        logits_a, _ = model_fp32(bx)
+        correct_a += int((logits_a.argmax(dim=-1) == by).sum().item())
+
+        logits_b, emb_b = model_t2(bx)
+        correct_b += int((logits_b.argmax(dim=-1) == by).sum().item())
+
+        logits_c = q8_prototype_logits(emb_b, q_weight, scales, scale=model_t2.head.scale)
+        correct_c += int((logits_c.argmax(dim=-1) == by).sum().item())
+
+    denom = max(n_samples, 1)
+    fp32_acc = correct_a / denom
+    t2_acc = correct_b / denom
+    q8_acc = correct_c / denom
 
     return {
         "fp32_acc": fp32_acc,
