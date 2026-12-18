@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+from little_ocr.v2.historical import (
+    BalancedScriptSampler,
+    HistoricalSample,
+    split_by_source_doc,
+    sqrt_frequency_weights,
+)
+from little_ocr.v2.render import (
+    AugmentConfig,
+    discover_cjk_fonts,
+    map_vertical_punct,
+    render_glyph,
+)
+from little_ocr.v2.taxonomy import PrototypeEntry, TaxonomyRegistry, VocabPack
+
+
+def test_taxonomy_multi_pack_dedup_and_aggregation(tmp_path: Path) -> None:
+    pack_ja = VocabPack(
+        name="modern_ja",
+        entries=[
+            PrototypeEntry(0, 0, "山", "modern_ja", "modern_ja"),
+            PrototypeEntry(1, 1, "川", "modern_ja", "modern_ja"),
+        ],
+    )
+    pack_kuzushiji = VocabPack(
+        name="kuzushiji",
+        entries=[
+            PrototypeEntry(0, 0, "山", "kuzushiji", "kuzushiji"),
+            PrototypeEntry(1, 1, "山", "kuzushiji", "kuzushiji"),
+            PrototypeEntry(2, 2, "木", "kuzushiji", "kuzushiji"),
+        ],
+    )
+
+    pack_path = tmp_path / "kuzushiji.json"
+    pack_kuzushiji.save(pack_path)
+    reloaded = VocabPack.load(pack_path)
+    assert reloaded.name == "kuzushiji"
+    assert len(reloaded.entries) == 3
+
+    registry = TaxonomyRegistry()
+    registry.load_pack(pack_ja)
+    registry.load_pack_file(pack_path)
+
+    # Shared character '山' is deduplicated across packs, while prototypes stay distinct.
+    assert registry.num_characters == 3
+    assert registry.num_prototypes == 5
+    shan_id = registry.char_to_char_id["山"]
+    assert len(registry.char_id_to_protos[shan_id]) == 3
+
+    # Prototype scores: give one kuzushiji prototype of '山' the highest score.
+    proto_scores = np.zeros(registry.num_prototypes, dtype=np.float32)
+    shan_protos = registry.char_id_to_protos[shan_id]
+    chuan_proto = registry.char_id_to_protos[registry.char_to_char_id["川"]][0]
+    mu_proto = registry.char_id_to_protos[registry.char_to_char_id["木"]][0]
+
+    proto_scores[shan_protos[0]] = 0.2
+    proto_scores[shan_protos[1]] = 0.9
+    proto_scores[shan_protos[2]] = 0.4
+    proto_scores[chuan_proto] = 0.85
+    proto_scores[mu_proto] = 0.5
+
+    ranked = registry.aggregate_character_scores(proto_scores, top_k=3)
+    assert [char for _, char, _ in ranked] == ["山", "川", "木"]
+    assert np.isclose(ranked[0][2], 0.9)
+
+    # With calibration penalty for multi-prototype classes, '川' (1 proto) can overtake '山' (3 protos).
+    calibrated = registry.aggregate_character_scores(
+        proto_scores, top_k=3, multi_proto_penalty=0.1
+    )
+    assert calibrated[0][1] == "川"
+    assert calibrated[1][1] == "山"
+
+
+def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
+    cfg_dark_erode = AugmentConfig(
+        invert_p=0.0,
+        stroke_ops=("erode",),
+        max_rotation_deg=0.0,
+        blur_p=0.0,
+        noise_std=0.0,
+        outline_p=0.0,
+    )
+    cfg_light_erode = AugmentConfig(
+        invert_p=1.0,
+        stroke_ops=("erode",),
+        max_rotation_deg=0.0,
+        blur_p=0.0,
+        noise_std=0.0,
+        outline_p=0.0,
+    )
+    cfg_dark_dilate = AugmentConfig(
+        invert_p=0.0,
+        stroke_ops=("dilate",),
+        max_rotation_deg=0.0,
+        blur_p=0.0,
+        noise_std=0.0,
+        outline_p=0.0,
+    )
+
+    img_dark_erode = render_glyph(
+        "A", font_path=None, size=32, cfg=cfg_dark_erode, rng=np.random.default_rng(7)
+    )
+    img_light_erode = render_glyph(
+        "A", font_path=None, size=32, cfg=cfg_light_erode, rng=np.random.default_rng(7)
+    )
+    img_dark_dilate = render_glyph(
+        "A", font_path=None, size=32, cfg=cfg_dark_dilate, rng=np.random.default_rng(7)
+    )
+
+    assert img_dark_erode.shape == (32, 32)
+    assert img_dark_erode.dtype == np.uint8
+    assert img_light_erode.shape == (32, 32)
+    assert img_light_erode.dtype == np.uint8
+
+    # Polarity inversion is exact complement when noise=0, proving stroke op is decoupled.
+    assert np.array_equal(img_light_erode, 255 - img_dark_erode)
+    # Dilation produces more ink than erosion on the same polarity.
+    assert int(img_dark_dilate.sum()) >= int(img_dark_erode.sum())
+
+    # Vertical punctuation mapping helper.
+    assert map_vertical_punct("ー") == "丨"
+    assert map_vertical_punct("「") == "﹁"
+    assert map_vertical_punct("山") == "山"
+
+    # Font discovery returns a list of strings without raising.
+    fonts = discover_cjk_fonts()
+    assert isinstance(fonts, list)
+
+
+def test_split_by_source_doc_zero_leakage() -> None:
+    samples = [
+        HistoricalSample(
+            path=f"doc{d}/p{i}.png",
+            char=chr(0x5C71 + (i % 5)),
+            script_id="kuzushiji",
+            source_doc=f"book_{d:02d}",
+        )
+        for d in range(10)
+        for i in range(6)
+    ]
+
+    train1, val1 = split_by_source_doc(samples, val_ratio=0.2, seed=123)
+    train2, val2 = split_by_source_doc(samples, val_ratio=0.2, seed=123)
+
+    assert train1 == train2
+    assert val1 == val2
+    assert len(train1) + len(val1) == len(samples)
+    assert len(train1) > 0 and len(val1) > 0
+
+    train_docs = {s.source_doc for s in train1}
+    val_docs = {s.source_doc for s in val1}
+    assert train_docs.isdisjoint(val_docs)
+
+
+def test_sqrt_frequency_weights_and_balanced_sampler_deterministic() -> None:
+    counts = {"common": 100, "medium": 25, "singleton": 1}
+    weights = sqrt_frequency_weights(counts, max_singleton_repeat=3)
+
+    assert np.isclose(sum(weights.values()), 1.0)
+    assert weights["common"] > weights["medium"] > weights["singleton"]
+    # Singleton weight is capped relative to its natural frequency (1 / 126).
+    assert weights["singleton"] <= (3.0 / 126.0) * 1.1
+
+    samples: list[HistoricalSample] = []
+    for i in range(20):
+        samples.append(HistoricalSample(f"k_a_{i}.png", "山", "kuzushiji", "b1"))
+    samples.append(HistoricalSample("k_rare_0.png", "鬱", "kuzushiji", "b1"))
+    for i in range(5):
+        samples.append(HistoricalSample(f"s_a_{i}.png", "山", "seal", "b2"))
+    samples.append(HistoricalSample("s_rare_0.png", "龍", "seal", "b2"))
+
+    sampler_a = BalancedScriptSampler(samples, max_singleton_repeat=3, seed=99)
+    sampler_b = BalancedScriptSampler(samples, max_singleton_repeat=3, seed=99)
+
+    batch_a = sampler_a.sample_batch(200)
+    batch_b = sampler_b.sample_batch(200)
+    assert batch_a == batch_b
+
+    script_counts = Counter(s.script_id for s in batch_a)
+    assert script_counts["kuzushiji"] > 50
+    assert script_counts["seal"] > 50
