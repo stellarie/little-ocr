@@ -1,0 +1,614 @@
+"""Curriculum expansion trainer (e.g. 3.2k -> 10k) for little-ocr v2."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .datasets import load_glyph_atlas_parquet, load_kmnist_parquet
+from .eval import evaluate_arms
+from .export import export_locr, export_q8pack, load_q8pack
+from .model import RecogniserV2, V2Config
+from .render import AugmentConfig, discover_cjk_fonts, render_glyph
+from .runtime import StandaloneRecogniser
+from .shootout import filter_cjk_fonts, split_fonts
+from .taxonomy import PrototypeEntry, VocabPack
+from .train import TrainConfig, train_steps
+from .train_full import (
+    _get_font_cmap,
+    _select_training_chars,
+    _split_indices_by_source_doc,
+    _u8_to_model_tensors,
+    build_multifont_dataset,
+)
+
+
+@torch.no_grad()
+def mint_new_prototypes(
+    model_fp32: RecogniserV2,
+    new_chars: tuple[str, ...] | list[str],
+    train_fonts: list[str],
+    font_cmaps: dict[str, set[int]],
+    samples_per_char: int = 16,
+    batch_size: int = 256,
+    vertical_p: float = 0.15,
+    seed: int = 42,
+) -> torch.Tensor:
+    """Render clean/mild views for ``new_chars`` and return L2-normalized mean embeddings."""
+    n_new = len(new_chars)
+    embed_dim = int(model_fp32.cfg.embed_dim)
+    if n_new == 0:
+        return torch.empty((0, embed_dim), dtype=torch.float32)
+
+    img_size = int(model_fp32.cfg.img_size)
+    rng = np.random.default_rng(seed)
+    mint_aug = AugmentConfig(
+        invert_p=0.5,
+        stroke_ops=("none",),
+        max_rotation_deg=3.0,
+        blur_p=0.1,
+        noise_std=2.0,
+        outline_p=0.0,
+    )
+
+    total = n_new * samples_per_char
+    xs = np.empty((total, 1, img_size, img_size), dtype=np.float32)
+    idx = 0
+    for i, ch in enumerate(new_chars):
+        cp = ord(ch)
+        supported = [f for f in train_fonts if cp in font_cmaps.get(f, ())]
+        if not supported:
+            supported = train_fonts
+        for k in range(samples_per_char):
+            font_path = supported[(i + k) % len(supported)]
+            vertical = vertical_p > 0.0 and float(rng.random()) < vertical_p
+            arr = render_glyph(
+                ch,
+                font_path,
+                size=img_size,
+                cfg=mint_aug,
+                rng=rng,
+                vertical=vertical,
+            )
+            xs[idx, 0] = (arr.astype(np.float32) / 255.0) * 2.0 - 1.0
+            idx += 1
+
+    device = next(model_fp32.parameters()).device
+    was_training = model_fp32.training
+    model_fp32.eval()
+
+    x_tensor = torch.from_numpy(xs)
+    embs_chunks: list[torch.Tensor] = []
+    for start in range(0, total, batch_size):
+        end = min(start + batch_size, total)
+        bx = x_tensor[start:end].to(device)
+        emb = model_fp32.encode(bx).detach().float().cpu()
+        embs_chunks.append(emb)
+
+    if was_training:
+        model_fp32.train()
+
+    all_embs = torch.cat(embs_chunks, dim=0).view(n_new, samples_per_char, embed_dim)
+    mean_embs = all_embs.mean(dim=1)
+    return F.normalize(mean_embs, dim=-1).to(torch.float32)
+
+
+def expand_head_with_minted(
+    base_model: RecogniserV2,
+    base_chars: tuple[str, ...] | list[str],
+    target_chars: tuple[str, ...] | list[str],
+    minted_weights: torch.Tensor,
+) -> RecogniserV2:
+    """Create an expanded fp32 RecogniserV2 preserving base prototypes and filling new rows."""
+    device = next(base_model.parameters()).device
+    new_cfg = replace(base_model.cfg, n_prototypes=len(target_chars), ternary=False)
+    expanded = RecogniserV2(new_cfg).to(device)
+
+    base_sd = base_model.state_dict()
+    backbone_sd = {k: v for k, v in base_sd.items() if k != "head.weight"}
+    expanded.load_state_dict(backbone_sd, strict=False)
+
+    base_char_to_idx = {ch: i for i, ch in enumerate(base_chars)}
+    new_indices = [i for i, ch in enumerate(target_chars) if ch not in base_char_to_idx]
+    if len(new_indices) != int(minted_weights.shape[0]):
+        raise ValueError(
+            f"minted_weights rows ({minted_weights.shape[0]}) != new chars ({len(new_indices)})"
+        )
+
+    with torch.no_grad():
+        base_head = base_model.head.weight.detach().to(device=device, dtype=expanded.head.weight.dtype)
+        new_head = expanded.head.weight.data
+
+        preserved_norms: list[torch.Tensor] = []
+        for tgt_idx, ch in enumerate(target_chars):
+            if ch in base_char_to_idx:
+                row = base_head[base_char_to_idx[ch]]
+                new_head[tgt_idx].copy_(row)
+                preserved_norms.append(row.norm(p=2))
+
+        if preserved_norms:
+            mean_norm = float(torch.stack(preserved_norms).mean().item())
+        else:
+            mean_norm = 1.0
+
+        if new_indices:
+            minted_normed = F.normalize(
+                minted_weights.to(device=device, dtype=new_head.dtype), dim=-1
+            )
+            scaled_minted = minted_normed * mean_norm
+            for minted_row_idx, tgt_idx in enumerate(new_indices):
+                new_head[tgt_idx].copy_(scaled_minted[minted_row_idx])
+
+    return expanded
+
+
+@torch.no_grad()
+def _eval_fp32_acc_loss(
+    model: RecogniserV2,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    batch_size: int = 256,
+) -> dict[str, float]:
+    """Evaluate fp32 top-1 accuracy and cross-entropy loss."""
+    n_samples = int(x.shape[0])
+    if n_samples == 0:
+        return {"acc": 0.0, "loss": 0.0}
+    model.eval()
+    correct = 0
+    total_loss = 0.0
+    for start in range(0, n_samples, batch_size):
+        end = min(start + batch_size, n_samples)
+        bx = x[start:end]
+        by = y[start:end]
+        logits, _ = model(bx)
+        correct += int((logits.argmax(dim=-1) == by).sum().item())
+        total_loss += float(F.cross_entropy(logits, by, reduction="sum").item())
+    return {
+        "acc": correct / n_samples,
+        "loss": total_loss / n_samples,
+    }
+
+
+def _infer_arch_from_state_dict(sd: dict[str, torch.Tensor]) -> str:
+    hidden = int(sd["cls"].shape[-1])
+    if hidden == 256:
+        return "base"
+    return "nano"
+
+
+def _make_v2_config(arch: str, n_classes: int, ternary: bool) -> V2Config:
+    arch_key = arch.strip().lower()
+    if arch_key == "nano":
+        return V2Config.nano(n_prototypes=n_classes, ternary=ternary)
+    if arch_key == "base":
+        return V2Config.base(n_prototypes=n_classes, ternary=ternary)
+    raise ValueError(f"Unsupported arch {arch!r}; expected 'nano' or 'base'")
+
+
+def run_curriculum_10k(
+    base_dir: str | Path,
+    target_classes: int = 10000,
+    mint_per_char: int = 16,
+    train_per_class: int = 15,
+    val_per_class: int = 3,
+    head_steps: int = 2000,
+    joint_steps: int = 15000,
+    qat_steps: int = 10000,
+    batch_size: int = 128,
+    num_threads: int = 12,
+    jepa_lambda: float = 0.10,
+    jepa_every: int = 4,
+    jepa_mask_ratio: float = 0.0,
+    glyph_atlas_dir: str | Path | None = None,
+    glyph_atlas_max_per_char: int = 15,
+    kmnist_dir: str | Path | None = None,
+    kmnist_max_per_char: int = 200,
+    out_dir: str | Path = "runs/v2_nano_10k_curriculum",
+    log_every: int = 250,
+    seed: int = 42,
+    vertical_p: float = 0.25,
+    bench_iters: int = 20,
+) -> dict[str, Any]:
+    """Expand a trained base RecogniserV2 to ``target_classes`` via 3-stage curriculum."""
+    t0_total = time.perf_counter()
+    if num_threads is not None and num_threads > 0:
+        torch.set_num_threads(num_threads)
+
+    base_path = Path(base_dir)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    base_fp32_path = base_path / "fp32.pt"
+    base_pack_path = base_path / "pan_cjk.q8pack"
+    if not base_fp32_path.is_file():
+        raise FileNotFoundError(f"Missing base checkpoint: {base_fp32_path}")
+    if not base_pack_path.is_file():
+        raise FileNotFoundError(f"Missing base vocab pack: {base_pack_path}")
+
+    pack_header, _, _ = load_q8pack(base_pack_path)
+    base_chars: tuple[str, ...] = tuple(e["char"] for e in pack_header["entries"])
+    n_base = len(base_chars)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    base_sd = torch.load(base_fp32_path, map_location=device, weights_only=True)
+    arch_key = _infer_arch_from_state_dict(base_sd)
+    base_model = RecogniserV2(_make_v2_config(arch_key, n_base, ternary=False)).to(device)
+    base_model.load_state_dict(base_sd)
+    base_model.eval()
+
+    all_fonts = discover_cjk_fonts()
+    cjk_fonts = filter_cjk_fonts(all_fonts)
+    train_fonts, val_fonts = split_fonts(cjk_fonts)
+    font_cmaps = {f: _get_font_cmap(f) for f in train_fonts}
+
+    # Select target_classes Pan-CJK chars preserving base_chars at exact indices 0..n_base-1
+    base_set = set(base_chars)
+    candidates = _select_training_chars(
+        target_classes + n_base, train_fonts, val_fonts, include_kana=True
+    )
+    new_chars_list: list[str] = []
+    for ch in candidates:
+        if ch in base_set:
+            continue
+        new_chars_list.append(ch)
+        if n_base + len(new_chars_list) >= target_classes:
+            break
+    new_chars: tuple[str, ...] = tuple(new_chars_list)
+    target_chars: tuple[str, ...] = base_chars + new_chars
+    n_target = len(target_chars)
+    char_to_idx = {ch: i for i, ch in enumerate(target_chars)}
+
+    print(
+        f"[curriculum] Expanding {arch_key} {n_base} -> {n_target} classes "
+        f"(+{len(new_chars)} new), device={device}",
+        flush=True,
+    )
+
+    # 1. Mint prototypes for new_chars & expand head
+    t0_mint = time.perf_counter()
+    minted = mint_new_prototypes(
+        model_fp32=base_model,
+        new_chars=new_chars,
+        train_fonts=train_fonts,
+        font_cmaps=font_cmaps,
+        samples_per_char=mint_per_char,
+        batch_size=max(batch_size, 256),
+        vertical_p=0.15,
+        seed=seed,
+    )
+    model_fp32 = expand_head_with_minted(base_model, base_chars, target_chars, minted)
+    mint_sec = time.perf_counter() - t0_mint
+
+    # 2. Build train & val datasets
+    t0_data = time.perf_counter()
+    aug_cfg = AugmentConfig()
+    x_train, y_train = build_multifont_dataset(
+        chars=target_chars,
+        fonts=train_fonts,
+        samples_per_class=train_per_class,
+        seed=seed,
+        aug_cfg=aug_cfg,
+        vertical_p=vertical_p,
+    )
+    x_val, y_val = build_multifont_dataset(
+        chars=target_chars,
+        fonts=val_fonts,
+        samples_per_class=val_per_class,
+        seed=seed + 1000,
+        aug_cfg=aug_cfg,
+        vertical_p=vertical_p,
+    )
+
+    glyph_atlas_info: dict[str, Any] = {
+        "enabled": False,
+        "dir": str(glyph_atlas_dir) if glyph_atlas_dir is not None else None,
+        "max_per_char": glyph_atlas_max_per_char,
+        "matched_train": 0,
+        "matched_val": 0,
+    }
+    if glyph_atlas_dir is not None and Path(glyph_atlas_dir).exists():
+        ga_imgs, ga_chars, ga_docs, _ = load_glyph_atlas_parquet(
+            glyph_atlas_dir,
+            target_chars=set(char_to_idx.keys()),
+            max_per_char=glyph_atlas_max_per_char,
+            size=32,
+        )
+        if len(ga_chars) > 0:
+            tr_idx, va_idx = _split_indices_by_source_doc(ga_docs, val_ratio=0.15, seed=seed)
+            glyph_atlas_info["enabled"] = True
+            glyph_atlas_info["matched_train"] = len(tr_idx)
+            glyph_atlas_info["matched_val"] = len(va_idx)
+            if tr_idx:
+                xga_tr, yga_tr = _u8_to_model_tensors(
+                    ga_imgs[tr_idx], [ga_chars[i] for i in tr_idx], char_to_idx
+                )
+                x_train = torch.cat([x_train, xga_tr], dim=0)
+                y_train = torch.cat([y_train, yga_tr], dim=0)
+
+    kmnist_info: dict[str, Any] = {
+        "enabled": False,
+        "dir": str(kmnist_dir) if kmnist_dir is not None else None,
+        "max_per_char": kmnist_max_per_char,
+        "matched_train": 0,
+    }
+    if kmnist_dir is not None and Path(kmnist_dir).exists():
+        km_imgs, km_chars, _ = load_kmnist_parquet(kmnist_dir, split="train", size=32)
+        keep_idx: list[int] = []
+        per_char_counts: dict[str, int] = {}
+        for i, ch in enumerate(km_chars):
+            if ch not in char_to_idx:
+                continue
+            if kmnist_max_per_char > 0 and per_char_counts.get(ch, 0) >= kmnist_max_per_char:
+                continue
+            keep_idx.append(i)
+            per_char_counts[ch] = per_char_counts.get(ch, 0) + 1
+        if keep_idx:
+            kmnist_info["enabled"] = True
+            kmnist_info["matched_train"] = len(keep_idx)
+            xkm_tr, ykm_tr = _u8_to_model_tensors(
+                km_imgs[keep_idx], [km_chars[i] for i in keep_idx], char_to_idx
+            )
+            x_train = torch.cat([x_train, xkm_tr], dim=0)
+            y_train = torch.cat([y_train, ykm_tr], dim=0)
+
+    data_sec = time.perf_counter() - t0_data
+    x_train = x_train.to(device)
+    y_train = y_train.to(device)
+    x_val = x_val.to(device)
+    y_val = y_val.to(device)
+
+    old_mask = y_val < n_base
+    new_mask = y_val >= n_base
+
+    # 3. Zero-shot 10k evaluation BEFORE training
+    zs_all = _eval_fp32_acc_loss(model_fp32, x_val, y_val)
+    zs_old = _eval_fp32_acc_loss(model_fp32, x_val[old_mask], y_val[old_mask])
+    zs_new = _eval_fp32_acc_loss(model_fp32, x_val[new_mask], y_val[new_mask])
+    zeroshot_val = {
+        "acc": round(zs_all["acc"], 4),
+        "loss": round(zs_all["loss"], 4),
+        "old_acc": round(zs_old["acc"], 4),
+        "old_loss": round(zs_old["loss"], 4),
+        "new_acc": round(zs_new["acc"], 4),
+        "new_loss": round(zs_new["loss"], 4),
+    }
+    print(
+        f"[curriculum] Zero-shot val: all={zs_all['acc']*100:.2f}% (loss {zs_all['loss']:.4f}) | "
+        f"old={zs_old['acc']*100:.2f}% | new={zs_new['acc']*100:.2f}%",
+        flush=True,
+    )
+
+    # 4. Stage 1: Head warmup (backbone frozen)
+    t0_head = time.perf_counter()
+    head_cfg = TrainConfig(
+        freeze_backbone=True,
+        lr=5e-4,
+        margin_start=0.0,
+        margin_end=0.0,
+        jepa_lambda=0.0,
+        batch_size=batch_size,
+        total_steps=head_steps,
+        num_threads=num_threads,
+        seed=seed,
+        log_every=log_every,
+        log_prefix="head",
+    )
+    res_head = train_steps(model_fp32, x_train, y_train, cfg=head_cfg)
+    head_sec = time.perf_counter() - t0_head
+
+    # 5. Stage 2: Joint fine-tuning (differential LR + delayed margin + optional JEPA)
+    t0_joint = time.perf_counter()
+    joint_cfg = TrainConfig(
+        freeze_backbone=False,
+        lr=3e-4,
+        backbone_lr=2e-4,
+        margin_start=0.0,
+        margin_end=0.10,
+        margin_delay_frac=0.15,
+        jepa_lambda=jepa_lambda,
+        jepa_every=jepa_every,
+        jepa_mask_ratio=jepa_mask_ratio,
+        batch_size=batch_size,
+        total_steps=joint_steps,
+        num_threads=num_threads,
+        seed=seed + 1,
+        log_every=log_every,
+        log_prefix="joint",
+    )
+    res_joint = train_steps(model_fp32, x_train, y_train, cfg=joint_cfg)
+    joint_sec = time.perf_counter() - t0_joint
+
+    fp32_ckpt = out_path / "fp32.pt"
+    torch.save(model_fp32.state_dict(), fp32_ckpt)
+
+    # 6. Stage 3: Warm-start t2 QAT
+    t0_qat = time.perf_counter()
+    torch.manual_seed(seed + 2)
+    model_t2 = RecogniserV2(_make_v2_config(arch_key, n_target, ternary=True)).to(device)
+    model_t2.load_state_dict(model_fp32.state_dict())
+    qat_cfg = TrainConfig(
+        lr=1e-4,
+        backbone_lr=5e-5,
+        margin_start=0.10,
+        margin_end=0.10,
+        jepa_lambda=0.0,
+        batch_size=batch_size,
+        total_steps=qat_steps,
+        num_threads=num_threads,
+        seed=seed + 2,
+        log_every=log_every,
+        log_prefix="qat",
+    )
+    res_qat = train_steps(model_t2, x_train, y_train, cfg=qat_cfg)
+    qat_sec = time.perf_counter() - t0_qat
+
+    t2_ckpt = out_path / "t2.pt"
+    torch.save(model_t2.state_dict(), t2_ckpt)
+
+    # 7. Evaluate old / new / all held-out unseen-font accuracy & loss
+    val_arms_all = evaluate_arms(model_fp32, model_t2, x_val, y_val)
+    val_arms_old = evaluate_arms(model_fp32, model_t2, x_val[old_mask], y_val[old_mask])
+    val_arms_new = (
+        evaluate_arms(model_fp32, model_t2, x_val[new_mask], y_val[new_mask])
+        if bool(new_mask.any())
+        else {k: 0.0 for k in val_arms_all}
+    )
+
+    # 8. Export .locr + .q8pack
+    t0_export = time.perf_counter()
+    locr_path = out_path / f"little_ocr_v2_{arch_key}.locr"
+    q8pack_path = out_path / "pan_cjk.q8pack"
+    vocab_pack = VocabPack(
+        name="pan_cjk",
+        entries=[
+            PrototypeEntry(
+                prototype_id=i,
+                character_id=ord(ch),
+                char=ch,
+                script_id="modern_ja",
+                pack_name="pan_cjk",
+            )
+            for i, ch in enumerate(target_chars)
+        ],
+    )
+    export_locr(model_t2, locr_path)
+    export_q8pack(
+        model_t2.head.weight,
+        vocab_pack,
+        q8pack_path,
+        cos_scale=float(model_t2.head.scale),
+    )
+    export_sec = time.perf_counter() - t0_export
+
+    # 9. Standalone runtime verification
+    recogniser = StandaloneRecogniser(locr_path, q8pack_path)
+    runtime_bench = recogniser.benchmark(n_iters=bench_iters, top_k=min(5, n_target))
+    runtime_mem = recogniser.memory_footprint_bytes()
+
+    total_sec = time.perf_counter() - t0_total
+    locr_bytes = locr_path.stat().st_size
+    q8pack_bytes = q8pack_path.stat().st_size
+
+    summary: dict[str, Any] = {
+        "arch": arch_key,
+        "device": str(device),
+        "base_dir": str(base_path),
+        "n_base_classes": n_base,
+        "n_new_classes": len(new_chars),
+        "n_classes": n_target,
+        "train_samples": int(x_train.shape[0]),
+        "val_samples": int(x_val.shape[0]),
+        "train_fonts": [Path(f).name for f in train_fonts],
+        "val_fonts": [Path(f).name for f in val_fonts],
+        "glyph_atlas": glyph_atlas_info,
+        "kmnist": kmnist_info,
+        "zeroshot_val": zeroshot_val,
+        "train_metrics": {
+            "head_final_loss": round(res_head["final_loss"], 4),
+            "head_train_acc": round(res_head["final_acc"], 4),
+            "joint_final_loss": round(res_joint["final_loss"], 4),
+            "joint_train_acc": round(res_joint["final_acc"], 4),
+            "qat_final_loss": round(res_qat["final_loss"], 4),
+            "qat_train_acc": round(res_qat["final_acc"], 4),
+            "t2_zero_rate": round(res_qat["telemetry"]["t2_zero_rate"], 4),
+        },
+        "val_arms_all": {k: round(v, 4) for k, v in val_arms_all.items()},
+        "val_arms_old": {k: round(v, 4) for k, v in val_arms_old.items()},
+        "val_arms_new": {k: round(v, 4) for k, v in val_arms_new.items()},
+        "timing": {
+            "mint_sec": round(mint_sec, 3),
+            "data_gen_sec": round(data_sec, 3),
+            "head_sec": round(head_sec, 3),
+            "joint_sec": round(joint_sec, 3),
+            "qat_sec": round(qat_sec, 3),
+            "export_sec": round(export_sec, 3),
+            "total_sec": round(total_sec, 3),
+        },
+        "exports": {
+            "fp32_ckpt": str(fp32_ckpt),
+            "t2_ckpt": str(t2_ckpt),
+            "locr_path": str(locr_path),
+            "locr_bytes": int(locr_bytes),
+            "q8pack_path": str(q8pack_path),
+            "q8pack_bytes": int(q8pack_bytes),
+            "total_bytes": int(locr_bytes + q8pack_bytes),
+        },
+        "runtime_check": {
+            "backend": runtime_bench["backend"],
+            "n_iters": runtime_bench["n_iters"],
+            "p50_ms": round(runtime_bench["p50_ms"], 3),
+            "p95_ms": round(runtime_bench["p95_ms"], 3),
+            "mean_ms": round(runtime_bench["mean_ms"], 3),
+            "memory_footprint_bytes": runtime_mem,
+        },
+    }
+
+    summary_path = out_path / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Curriculum expansion trainer (3.2k -> 10k) for little-ocr v2."
+    )
+    parser.add_argument("--base-dir", type=Path, required=True)
+    parser.add_argument("--target-classes", type=int, default=10000)
+    parser.add_argument("--mint-per-char", type=int, default=16)
+    parser.add_argument("--train-per-class", type=int, default=15)
+    parser.add_argument("--val-per-class", type=int, default=3)
+    parser.add_argument("--head-steps", type=int, default=2000)
+    parser.add_argument("--joint-steps", type=int, default=15000)
+    parser.add_argument("--qat-steps", type=int, default=10000)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--num-threads", type=int, default=12)
+    parser.add_argument("--jepa-lambda", type=float, default=0.10)
+    parser.add_argument("--jepa-every", type=int, default=4)
+    parser.add_argument("--jepa-mask-ratio", type=float, default=0.0)
+    parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
+    parser.add_argument("--glyph-atlas-max-per-char", type=int, default=15)
+    parser.add_argument("--kmnist-dir", type=Path, default=None)
+    parser.add_argument("--kmnist-max-per-char", type=int, default=200)
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/v2_nano_10k_curriculum"))
+    parser.add_argument("--log-every", type=int, default=250)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    summary = run_curriculum_10k(
+        base_dir=args.base_dir,
+        target_classes=args.target_classes,
+        mint_per_char=args.mint_per_char,
+        train_per_class=args.train_per_class,
+        val_per_class=args.val_per_class,
+        head_steps=args.head_steps,
+        joint_steps=args.joint_steps,
+        qat_steps=args.qat_steps,
+        batch_size=args.batch_size,
+        num_threads=args.num_threads,
+        jepa_lambda=args.jepa_lambda,
+        jepa_every=args.jepa_every,
+        jepa_mask_ratio=args.jepa_mask_ratio,
+        glyph_atlas_dir=args.glyph_atlas_dir,
+        glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
+        kmnist_dir=args.kmnist_dir,
+        kmnist_max_per_char=args.kmnist_max_per_char,
+        out_dir=args.out_dir,
+        log_every=args.log_every,
+        seed=args.seed,
+    )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

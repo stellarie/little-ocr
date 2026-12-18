@@ -38,6 +38,9 @@ def evaluate_arms(
     correct_a = 0
     correct_b = 0
     correct_c = 0
+    loss_a = 0.0
+    loss_b = 0.0
+    loss_c = 0.0
     for start in range(0, n_samples, batch_size):
         end = min(start + batch_size, n_samples)
         bx = x_val[start:end]
@@ -45,12 +48,15 @@ def evaluate_arms(
 
         logits_a, _ = model_fp32(bx)
         correct_a += int((logits_a.argmax(dim=-1) == by).sum().item())
+        loss_a += float(F.cross_entropy(logits_a, by, reduction="sum").item())
 
         logits_b, emb_b = model_t2(bx)
         correct_b += int((logits_b.argmax(dim=-1) == by).sum().item())
+        loss_b += float(F.cross_entropy(logits_b, by, reduction="sum").item())
 
         logits_c = q8_prototype_logits(emb_b, q_weight, scales, scale=model_t2.head.scale)
         correct_c += int((logits_c.argmax(dim=-1) == by).sum().item())
+        loss_c += float(F.cross_entropy(logits_c, by, reduction="sum").item())
 
     denom = max(n_samples, 1)
     fp32_acc = correct_a / denom
@@ -63,6 +69,9 @@ def evaluate_arms(
         "q8_acc": q8_acc,
         "t2_drop": fp32_acc - t2_acc,
         "q8_drop": t2_acc - q8_acc,
+        "fp32_loss": loss_a / denom,
+        "t2_loss": loss_b / denom,
+        "q8_loss": loss_c / denom,
     }
 
 

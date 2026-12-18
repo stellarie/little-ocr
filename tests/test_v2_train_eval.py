@@ -193,3 +193,70 @@ def test_jepa_auxiliary_loss_with_ternary():
     assert all(math.isfinite(row["jepa_loss"]) for row in res["history"])
     assert res["telemetry"]["emb_std"] > 0.0
     assert 0.0 < res["telemetry"]["t2_zero_rate"] < 1.0
+
+
+def test_sparse_jepa_with_predictor_no_mask():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=2, seed=23)
+    torch.manual_seed(42)
+    model = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    cfg = TrainConfig(
+        total_steps=60,
+        batch_size=16,
+        lr=3e-3,
+        seed=42,
+        jepa_lambda=0.5,
+        jepa_mask_ratio=0.0,
+        jepa_cross_view=True,
+        jepa_every=4,
+        jepa_batch_frac=0.5,
+        jepa_predictor=True,
+    )
+    res = train_steps(model, x, y, cfg)
+    assert res["final_loss"] < res["initial_loss"]
+    assert all(math.isfinite(row["jepa_loss"]) for row in res["history"])
+    assert res["history"][0]["jepa_loss"] > 0.0
+    assert res["history"][1]["jepa_loss"] == 0.0
+    assert res["telemetry"]["emb_std"] >= 0.05
+
+
+def test_freeze_backbone_updates_only_head():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=2, seed=29)
+    torch.manual_seed(55)
+    model = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    head_before = model.head.weight.detach().clone()
+    backbone_before = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if not name.startswith("head.")
+    }
+
+    cfg = TrainConfig(
+        total_steps=10,
+        batch_size=16,
+        lr=3e-3,
+        seed=42,
+        freeze_backbone=True,
+    )
+    train_steps(model, x, y, cfg)
+
+    assert not torch.equal(model.head.weight.detach(), head_before)
+    for name, param in model.named_parameters():
+        if not name.startswith("head."):
+            assert torch.equal(param.detach(), backbone_before[name]), (
+                f"backbone param {name} changed under freeze_backbone=True"
+            )
+            assert param.requires_grad
+
+
+def test_evaluate_arms_returns_finite_losses():
+    torch.manual_seed(123)
+    x, y = _synthetic_glyphs(n_classes=8, per_class=2, seed=31)
+    model_fp32 = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    model_t2 = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=True))
+    model_t2.load_state_dict(model_fp32.state_dict())
+
+    metrics = evaluate_arms(model_fp32, model_t2, x, y)
+    for key in ("fp32_loss", "t2_loss", "q8_loss"):
+        assert key in metrics
+        assert math.isfinite(metrics[key])
+        assert metrics[key] > 0.0
