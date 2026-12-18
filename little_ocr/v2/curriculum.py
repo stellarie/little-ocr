@@ -434,10 +434,11 @@ def run_curriculum_10k(
     model_t2 = RecogniserV2(_make_v2_config(arch_key, n_target, ternary=True)).to(device)
     model_t2.load_state_dict(model_fp32.state_dict())
     qat_cfg = TrainConfig(
-        lr=1e-4,
-        backbone_lr=5e-5,
-        margin_start=0.10,
-        margin_end=0.10,
+        lr=5e-4,
+        backbone_lr=5e-4,
+        margin_start=0.0,
+        margin_end=0.0,
+        margin_ramp_frac=0.0,
         jepa_lambda=0.0,
         batch_size=batch_size,
         total_steps=qat_steps,
