@@ -4,7 +4,7 @@
 
 **无需 PyTorch、可在 CPU 上运行的轻量级三值化泛中日韩字符识别器~**
 
-[English](README.md) | 简体中文 | [繁體中文](README.zh-TW.md)
+[English](README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
 `little-ocr` (≧∀≦)
 
