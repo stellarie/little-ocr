@@ -157,12 +157,14 @@ def run_shootout(
     total_steps: int = 400,
     batch_size: int = 64,
     lr: float = 2e-3,
+    warm_steps: int | None = None,
+    warm_lr: float = 1e-3,
     train_per_class: int = 40,
     val_per_class: int = 10,
     seed: int = 42,
     out_path: Path | None = None,
 ) -> dict:
-    """Run the 50-class CJK Nano fp32 vs t2 + q8 shootout and save JSON summary."""
+    """Run the 50-class CJK Nano fp32 vs t2 (cold & warm-start) + q8 shootout and save JSON summary."""
     t0_total = time.perf_counter()
     assert len(CJK_50_CHARS) == 50 and len(set(CJK_50_CHARS)) == 50
 
@@ -192,6 +194,15 @@ def run_shootout(
         total_steps=total_steps,
         seed=seed,
     )
+    effective_warm_steps = total_steps if warm_steps is None else warm_steps
+    warm_cfg = TrainConfig(
+        lr=warm_lr,
+        batch_size=batch_size,
+        total_steps=effective_warm_steps,
+        margin_start=0.15,
+        margin_end=0.15,
+        seed=seed,
+    )
 
     # Arm A: fp32 Nano
     torch.manual_seed(seed)
@@ -201,7 +212,7 @@ def run_shootout(
     fp32_sec = time.perf_counter() - t0_fp32
     fp32_sps = (total_steps * batch_size) / max(fp32_sec, 1e-6)
 
-    # Arm B/C: t2 Nano
+    # Arm B/C (cold-start): t2 Nano from scratch
     torch.manual_seed(seed)
     model_t2 = RecogniserV2(V2Config.nano(n_prototypes=50, ternary=True)).to(device)
     t0_t2 = time.perf_counter()
@@ -209,9 +220,21 @@ def run_shootout(
     t2_sec = time.perf_counter() - t0_t2
     t2_sps = (total_steps * batch_size) / max(t2_sec, 1e-6)
 
+    # Arm B/C (warm-start): t2 Nano initialized from fp32 weights
+    torch.manual_seed(seed)
+    model_t2_warm = RecogniserV2(V2Config.nano(n_prototypes=50, ternary=True)).to(device)
+    model_t2_warm.load_state_dict(model_fp32.state_dict())
+    t0_t2_warm = time.perf_counter()
+    res_t2_warm = train_steps(model_t2_warm, x_train, y_train, cfg=warm_cfg)
+    t2_warm_sec = time.perf_counter() - t0_t2_warm
+    t2_warm_sps = (effective_warm_steps * batch_size) / max(t2_warm_sec, 1e-6)
+
     # Evaluate Arm A (fp32), Arm B (t2), Arm C (t2 + q8) on held-out fonts
     arms = evaluate_arms(model_fp32, model_t2, x_val, y_val)
     passed, reasons = check_promotion("50class", arms)
+
+    arms_warm = evaluate_arms(model_fp32, model_t2_warm, x_val, y_val)
+    passed_warm, reasons_warm = check_promotion("50class", arms_warm)
     total_sec = time.perf_counter() - t0_total
 
     summary = {
@@ -226,6 +249,10 @@ def run_shootout(
             "lr": lr,
             "batch_size": batch_size,
             "total_steps": total_steps,
+            "warm_lr": warm_lr,
+            "warm_steps": effective_warm_steps,
+            "warm_margin_start": 0.15,
+            "warm_margin_end": 0.15,
             "seed": seed,
         },
         "timing": {
@@ -234,6 +261,8 @@ def run_shootout(
             "fp32_samples_per_sec": round(fp32_sps, 1),
             "t2_train_sec": round(t2_sec, 3),
             "t2_samples_per_sec": round(t2_sps, 1),
+            "t2_warm_train_sec": round(t2_warm_sec, 3),
+            "t2_warm_samples_per_sec": round(t2_warm_sps, 1),
             "total_sec": round(total_sec, 3),
         },
         "train_metrics": {
@@ -244,12 +273,22 @@ def run_shootout(
             "t2_train_acc": round(res_t2["final_acc"], 4),
             "t2_emb_std": round(res_t2["telemetry"]["emb_std"], 5),
             "t2_zero_rate": round(res_t2["telemetry"]["t2_zero_rate"], 4),
+            "t2_warm_final_loss": round(res_t2_warm["final_loss"], 4),
+            "t2_warm_train_acc": round(res_t2_warm["final_acc"], 4),
+            "t2_warm_emb_std": round(res_t2_warm["telemetry"]["emb_std"], 5),
+            "t2_warm_zero_rate": round(res_t2_warm["telemetry"]["t2_zero_rate"], 4),
         },
         "val_arms": {k: round(v, 4) for k, v in arms.items()},
         "promotion_gate": {
             "stage": "50class",
             "passed": passed,
             "reasons": reasons,
+        },
+        "val_arms_warm": {k: round(v, 4) for k, v in arms_warm.items()},
+        "promotion_gate_warm": {
+            "stage": "50class",
+            "passed": passed_warm,
+            "reasons": reasons_warm,
         },
     }
 
