@@ -131,6 +131,8 @@ def train_steps(
     }
 
     t0 = time.perf_counter()
+    ema_loss: float | None = None
+    ema_acc: float | None = None
     for step in range(cfg.total_steps):
         if batch_size == n_samples:
             bx, by = samples_x, samples_y
@@ -166,6 +168,9 @@ def train_steps(
         optimizer.step()
 
         step_loss = float(loss.item())
+        step_acc = float((logits.detach().argmax(dim=-1) == by).float().mean().item())
+        ema_loss = step_loss if ema_loss is None else 0.95 * ema_loss + 0.05 * step_loss
+        ema_acc = step_acc if ema_acc is None else 0.95 * ema_acc + 0.05 * step_acc
         if step == 0:
             initial_loss = step_loss
         last_step_loss = step_loss
@@ -186,16 +191,27 @@ def train_steps(
             elapsed = max(time.perf_counter() - t0, 1e-6)
             sps = (done * batch_size) / elapsed
             rem_sec = (elapsed / done) * (cfg.total_steps - done)
-            if rem_sec >= 3600:
-                eta_str = f"{int(rem_sec // 3600)}h{int((rem_sec % 3600) // 60):02d}m"
-            elif rem_sec >= 60:
-                eta_str = f"{int(rem_sec // 60)}m{int(rem_sec % 60):02d}s"
-            else:
-                eta_str = f"{rem_sec:.0f}s"
+            ep = (done * batch_size) / max(n_samples, 1)
+
+            def _fmt_sec(sec: float) -> str:
+                if sec >= 3600:
+                    return f"{int(sec // 3600)}h{int((sec % 3600) // 60):02d}m"
+                if sec >= 60:
+                    return f"{int(sec // 60)}m{int(sec % 60):02d}s"
+                return f"{sec:.0f}s"
+
             prefix = cfg.log_prefix or "train"
+            z_part = (
+                f" | z {last_telemetry['t2_zero_rate'] * 100:.1f}%"
+                if model.cfg.ternary
+                else ""
+            )
             print(
-                f"[{prefix}] step {done}/{cfg.total_steps} | loss {step_loss:.4f} | "
-                f"lr {lr:.2e} | margin {margin:.3f} | {sps:.1f} smp/s | eta {eta_str}",
+                f"[{prefix}] step {done}/{cfg.total_steps} (ep {ep:.2f}) | "
+                f"loss {step_loss:.4f} (ema {ema_loss:.4f}) | "
+                f"acc {ema_acc * 100:.1f}% | lr {lr:.2e} | m {margin:.3f} | "
+                f"std {last_telemetry['emb_std']:.4f} | gn {grad_norm:.2f}{z_part} | "
+                f"{sps:.0f} smp/s | elap {_fmt_sec(elapsed)} | eta {_fmt_sec(rem_sec)}",
                 flush=True,
             )
 
