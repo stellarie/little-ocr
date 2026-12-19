@@ -1,11 +1,12 @@
 """Compact binary export (.locr / .q8pack) and little-infer parity verification."""
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import struct
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
@@ -273,7 +274,7 @@ def load_locr(path: str | Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
 
 
 def export_q8pack(
-    head_weight: "torch.Tensor",
+    head_weight: "torch.Tensor | np.ndarray",
     pack: "VocabPack",
     path: str | Path,
     cos_scale: float = 24.0,
@@ -282,7 +283,10 @@ def export_q8pack(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    w = head_weight.detach().cpu().numpy().astype(np.float32, copy=False)
+    if hasattr(head_weight, "detach"):
+        w = head_weight.detach().cpu().numpy().astype(np.float32, copy=False)
+    else:
+        w = np.asarray(head_weight, dtype=np.float32)
     if w.ndim != 2:
         raise ValueError(f"Expected 2D head_weight, got shape {w.shape}")
     n_proto, embed_dim = w.shape
@@ -621,3 +625,175 @@ def verify_little_infer_parity(
         "gemm_q8_max_diff": gemm_q8_max_diff,
         "passed": passed,
     }
+
+
+def export_modular_q8packs(
+    head_weight: "torch.Tensor | np.ndarray",
+    trained_chars: Sequence[str],
+    out_dir: str | Path,
+    cos_scale: float = 24.0,
+    pack_names: Sequence[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Slice ``head_weight`` into modular ``.q8pack`` files under ``out_dir``."""
+    from .taxonomy import (
+        MODULAR_PACK_NAMES,
+        PrototypeEntry,
+        VocabPack,
+        build_modular_pack_charsets,
+        infer_script_id,
+    )
+
+    selected = tuple(MODULAR_PACK_NAMES) if pack_names is None else tuple(pack_names)
+    if not selected:
+        raise ValueError("pack_names must not be empty")
+    unknown = [name for name in selected if name not in MODULAR_PACK_NAMES]
+    if unknown:
+        raise ValueError(
+            f"Unknown modular pack name(s): {unknown}; expected subset of {MODULAR_PACK_NAMES}"
+        )
+
+    if hasattr(head_weight, "detach"):
+        w_cpu = head_weight.detach().cpu()
+    else:
+        w_cpu = np.asarray(head_weight, dtype=np.float32)
+
+    if w_cpu.ndim != 2:
+        raise ValueError(f"Expected 2D head_weight, got shape {tuple(w_cpu.shape)}")
+
+    chars_list = [str(ch) for ch in trained_chars]
+    if len(chars_list) != int(w_cpu.shape[0]):
+        raise ValueError(
+            f"trained_chars length ({len(chars_list)}) != head_weight rows ({int(w_cpu.shape[0])})"
+        )
+
+    char_to_idx: dict[str, int] = {}
+    for idx, ch in enumerate(chars_list):
+        char_to_idx.setdefault(ch, idx)
+
+    charsets = build_modular_pack_charsets(chars_list)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    fixed_scripts = {
+        "jp_core": "modern_ja",
+        "jp_extended": "modern_ja",
+        "zh_sc": "modern_zh_sc",
+        "zh_tc": "modern_zh_tc",
+    }
+
+    summary: dict[str, dict[str, Any]] = {}
+    for pack_name in selected:
+        pack_chars = charsets[pack_name]
+        if not pack_chars:
+            raise ValueError(
+                f"Modular pack {pack_name!r} has 0 entries for the provided trained_chars"
+            )
+        indices = [char_to_idx[ch] for ch in pack_chars]
+        fixed_script = fixed_scripts.get(pack_name)
+        entries = [
+            PrototypeEntry(
+                prototype_id=local_i,
+                character_id=ord(ch),
+                char=ch,
+                script_id=fixed_script if fixed_script is not None else infer_script_id(ch),
+                pack_name=pack_name,
+            )
+            for local_i, ch in enumerate(pack_chars)
+        ]
+        pack = VocabPack(name=pack_name, entries=entries)
+        meta = export_q8pack(
+            w_cpu[indices],
+            pack,
+            out_path / f"{pack_name}.q8pack",
+            cos_scale=cos_scale,
+        )
+        summary[pack_name] = meta
+    return summary
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entrypoint to slice a trained checkpoint + pan_cjk pack into modular .q8pack files."""
+    from .taxonomy import MODULAR_PACK_NAMES
+
+    parser = argparse.ArgumentParser(
+        description="Export modular .q8pack files from a trained RecogniserV2 checkpoint."
+    )
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=None,
+        help="Run directory containing t2.pt (or fp32.pt) and pan_cjk.q8pack.",
+    )
+    parser.add_argument(
+        "--ckpt",
+        type=Path,
+        default=None,
+        help="Explicit checkpoint path (t2.pt or fp32.pt).",
+    )
+    parser.add_argument(
+        "--base-pack",
+        type=Path,
+        default=None,
+        help="Explicit base pan_cjk.q8pack path providing ordered trained_chars.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory for modular .q8pack files (defaults to <run-dir>/packs).",
+    )
+    parser.add_argument(
+        "--packs",
+        nargs="+",
+        default=list(MODULAR_PACK_NAMES),
+        choices=list(MODULAR_PACK_NAMES),
+        help="Modular pack names to export.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.run_dir is None and (args.ckpt is None or args.base_pack is None):
+        parser.error("Provide --run-dir or both --ckpt and --base-pack")
+
+    if args.ckpt is not None:
+        ckpt_path = args.ckpt
+    else:
+        t2_candidate = args.run_dir / "t2.pt"
+        fp32_candidate = args.run_dir / "fp32.pt"
+        ckpt_path = t2_candidate if t2_candidate.is_file() else fp32_candidate
+
+    base_pack_path = args.base_pack if args.base_pack is not None else (args.run_dir / "pan_cjk.q8pack")
+    out_dir = args.out_dir if args.out_dir is not None else (
+        args.run_dir / "packs" if args.run_dir is not None else ckpt_path.parent / "packs"
+    )
+
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+    if not base_pack_path.is_file():
+        raise FileNotFoundError(f"Base pack not found: {base_pack_path}")
+
+    import torch
+
+    q8_header, _, _ = load_q8pack(base_pack_path)
+    trained_chars = [str(entry["char"]) for entry in q8_header["entries"]]
+    cos_scale = float(q8_header.get("cos_scale", 24.0))
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if isinstance(ckpt, dict) and "head.weight" in ckpt:
+        head_weight = ckpt["head.weight"]
+    elif isinstance(ckpt, dict) and "state_dict" in ckpt and "head.weight" in ckpt["state_dict"]:
+        head_weight = ckpt["state_dict"]["head.weight"]
+    else:
+        raise KeyError(f"Could not find 'head.weight' in checkpoint {ckpt_path}")
+
+    summary = export_modular_q8packs(
+        head_weight=head_weight,
+        trained_chars=trained_chars,
+        out_dir=out_dir,
+        cos_scale=cos_scale,
+        pack_names=args.packs,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

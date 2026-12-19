@@ -100,6 +100,55 @@ def test_standalone_parity_with_pytorch_nano_ternary(tmp_path: Path):
     assert topk[0]["script_id"] == "modern_ja"
 
 
+def test_standalone_parity_with_pytorch_nano_wide_ternary(tmp_path: Path):
+    """Export nano_wide ternary model to .locr + .q8pack and verify parity with & without little_gemm."""
+    torch.manual_seed(1234)
+    cfg = V2Config.nano_wide(n_prototypes=50, ternary=True)
+    model = RecogniserV2(cfg).eval()
+
+    locr_path = tmp_path / "nano_wide_t2.locr"
+    q8_path = tmp_path / "modern_ja.q8pack"
+    pack = _make_vocab_pack("modern_ja", 50)
+
+    export_locr(model, locr_path)
+    export_q8pack(model.head.weight, pack, q8_path, cos_scale=cfg.cos_scale)
+
+    rng = np.random.default_rng(7)
+    cell_u8 = rng.integers(0, 256, size=(32, 32), dtype=np.uint8)
+
+    # PyTorch reference
+    x_f32 = (cell_u8.astype(np.float32) * (2.0 / 255.0) - 1.0)[None, None, :, :]
+    with torch.no_grad():
+        emb_pt = model.encode(torch.from_numpy(x_f32))[0].cpu().numpy()
+        logits_pt = model(torch.from_numpy(x_f32))[0].cpu().numpy()
+    pt_top1_idx = int(np.argmax(logits_pt))
+    pt_top1_char = pack.entries[pt_top1_idx].char
+    pt_top1_id = pack.entries[pt_top1_idx].character_id
+
+    for use_little_gemm in (True, False):
+        rec = StandaloneRecogniser(
+            locr_path, q8_path, cache_size=16, use_little_gemm=use_little_gemm
+        )
+        emb_rt = rec.encode(cell_u8)
+        assert emb_rt.shape == (cfg.embed_dim,)
+        assert emb_rt.dtype == np.float32
+        max_diff = float(np.max(np.abs(emb_pt - emb_rt)))
+        assert max_diff < 1e-4, (
+            f"use_little_gemm={use_little_gemm}: encode() max abs diff {max_diff:.6g} >= 1e-4"
+        )
+
+        topk = rec.predict_topk(cell_u8, top_k=5)
+        assert len(topk) == 5
+        assert topk[0]["char"] == pt_top1_char
+        assert topk[0]["character_id"] == pt_top1_id
+        assert topk[0]["script_id"] == "modern_ja"
+
+        mem = rec.memory_footprint_bytes()
+        assert mem["total_bytes"] < 1_500_000, (
+            f"use_little_gemm={use_little_gemm}: resident memory {mem['total_bytes']} >= 1.5 MB"
+        )
+
+
 def test_lru_crop_cache_and_bounds(tmp_path: Path):
     """Verify LRU cache hits return identical results and respect cache_size bound."""
     torch.manual_seed(99)

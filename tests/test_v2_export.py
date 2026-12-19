@@ -9,16 +9,27 @@ import torch.nn.functional as F
 
 from little_ocr.v2.export import (
     export_locr,
+    export_modular_q8packs,
     export_q8pack,
     load_locr,
     load_q8pack,
+    main as export_cli_main,
     pack_t2_matrix,
     unpack_t2_matrix,
     verify_little_infer_parity,
 )
 from little_ocr.v2.model import RecogniserV2, V2Config
 from little_ocr.v2.quant import ternary_weight_ste
-from little_ocr.v2.taxonomy import PrototypeEntry, VocabPack
+from little_ocr.v2.runtime import StandaloneRecogniser
+from little_ocr.v2.taxonomy import (
+    MODULAR_PACK_NAMES,
+    PrototypeEntry,
+    VocabPack,
+    big5_level1_chars,
+    build_modular_pack_charsets,
+    gb2312_chars,
+    infer_script_id,
+)
 
 
 def _make_vocab_pack(n_prototypes: int) -> VocabPack:
@@ -122,3 +133,142 @@ def test_verify_little_infer_parity(tmp_path: Path) -> None:
     assert report["max_embedding_diff"] < 1e-4
     assert report["max_logit_diff"] < 1e-3
     assert report["locr_bytes"] < 300_000
+
+
+def test_export_locr_nano_wide_parity_with_little_infer(tmp_path: Path) -> None:
+    torch.manual_seed(101)
+    cfg = V2Config.nano_wide(n_prototypes=50, ternary=True)
+    model = RecogniserV2(cfg)
+    pack = _make_vocab_pack(50)
+
+    locr_path = tmp_path / "nano_wide.locr"
+    q8_path = tmp_path / "nano_wide.q8pack"
+    export_locr(model, locr_path)
+    export_q8pack(model.head.weight, pack, q8_path, cos_scale=cfg.cos_scale)
+
+    report = verify_little_infer_parity(model, locr_path, q8_path)
+    assert report["passed"] is True, f"Parity failed: {report}"
+    assert report["max_t2_weight_diff"] < 1e-5
+    assert report["q8_prototype_min_cosine"] > 0.999
+    assert report["max_embedding_diff"] < 1e-4
+    assert report["max_logit_diff"] < 1e-3
+    assert report["locr_bytes"] < 750_000
+    if report["gemm_dll_found"]:
+        assert report["gemm_t2_max_diff"] is not None and report["gemm_t2_max_diff"] < 1e-4
+        assert report["gemm_q8_max_diff"] is not None and report["gemm_q8_max_diff"] < 1e-2
+
+
+def test_export_modular_q8packs_and_multipack_runtime(tmp_path: Path) -> None:
+    assert len(gb2312_chars(level1_only=True)) == 3755
+    assert len(big5_level1_chars()) == 5401
+
+    assert infer_script_id("あ") == "modern_ja"
+    assert infer_script_id("ー") == "modern_ja"
+    assert infer_script_id("。") == "modern_ja"
+    assert infer_script_id("専") == "modern_ja"  # KANJI_L1
+    assert infer_script_id("专") == "modern_zh_sc"  # GB2312-only simplified
+    assert infer_script_id("丟") == "modern_zh_tc"  # Big5-only traditional
+
+    # Mix kana/punct, shared L1+GB2312 kanji, L1-only, L2-only, GB2312-only, Big5-only (+ duplicate)
+    trained_chars = [
+        "あ", "ア", "ー", "。", "、",
+        "一", "丁", "七",          # shared KANJI_L1 + GB2312
+        "両", "乗", "亜",          # KANJI_L1 not in GB2312/Big5
+        "丗", "丱", "丼",          # KANJI_L2 not in GB2312/Big5
+        "专", "业", "东",          # GB2312 only
+        "丟", "佈", "佔",          # Big5 Level 1 only
+        "あ",                      # duplicate should be deduplicated preserving order
+    ]
+    dedup_chars = tuple(dict.fromkeys(trained_chars))
+    charsets = build_modular_pack_charsets(trained_chars)
+    assert tuple(charsets.keys()) == MODULAR_PACK_NAMES
+    assert charsets["pan_cjk_10k"] == dedup_chars
+    assert charsets["jp_core"] == ("あ", "ア", "ー", "。", "、", "一", "丁", "七", "両", "乗", "亜")
+    assert charsets["jp_extended"] == (
+        "あ", "ア", "ー", "。", "、", "一", "丁", "七", "両", "乗", "亜", "丗", "丱", "丼"
+    )
+    assert charsets["zh_sc"] == ("。", "、", "一", "丁", "七", "专", "业", "东")
+    assert charsets["zh_tc"] == ("。", "、", "一", "丁", "七", "丟", "佈", "佔")
+
+    torch.manual_seed(2026)
+    cfg = V2Config.nano(n_prototypes=len(dedup_chars), ternary=True)
+    model = RecogniserV2(cfg).eval()
+    locr_path = tmp_path / "nano.locr"
+    export_locr(model, locr_path)
+
+    packs_dir = tmp_path / "packs"
+    summary = export_modular_q8packs(
+        model.head.weight,
+        dedup_chars,
+        packs_dir,
+        cos_scale=cfg.cos_scale,
+    )
+    assert set(summary.keys()) == set(MODULAR_PACK_NAMES)
+
+    expected_fixed_scripts = {
+        "jp_core": "modern_ja",
+        "jp_extended": "modern_ja",
+        "zh_sc": "modern_zh_sc",
+        "zh_tc": "modern_zh_tc",
+    }
+    for pack_name in MODULAR_PACK_NAMES:
+        pack_path = packs_dir / f"{pack_name}.q8pack"
+        assert pack_path.is_file()
+        meta = summary[pack_name]
+        assert meta["n_prototypes"] == len(charsets[pack_name])
+        assert meta["file_bytes"] == pack_path.stat().st_size
+
+        hdr, wq, ws = load_q8pack(pack_path)
+        assert hdr["pack_name"] == pack_name
+        assert hdr["n_prototypes"] == len(charsets[pack_name])
+        assert wq.shape == (len(charsets[pack_name]), cfg.embed_dim)
+        assert ws.shape == (len(charsets[pack_name]), cfg.embed_dim // 32)
+        assert [e["char"] for e in hdr["entries"]] == list(charsets[pack_name])
+        assert [e["prototype_id"] for e in hdr["entries"]] == list(range(len(charsets[pack_name])))
+        assert all(e["character_id"] == ord(e["char"]) for e in hdr["entries"])
+        if pack_name in expected_fixed_scripts:
+            assert all(e["script_id"] == expected_fixed_scripts[pack_name] for e in hdr["entries"])
+        else:
+            assert all(e["script_id"] == infer_script_id(e["char"]) for e in hdr["entries"])
+
+    # Load jp_core + zh_sc simultaneously and compare against pan_cjk_10k
+    rec_multi = StandaloneRecogniser(
+        locr_path,
+        [packs_dir / "jp_core.q8pack", packs_dir / "zh_sc.q8pack"],
+        use_little_gemm=True,
+    )
+    rec_full = StandaloneRecogniser(
+        locr_path,
+        packs_dir / "pan_cjk_10k.q8pack",
+        use_little_gemm=True,
+    )
+
+    union_chars = set(charsets["jp_core"]) | set(charsets["zh_sc"])
+    assert rec_multi.n_prototypes == len(charsets["jp_core"]) + len(charsets["zh_sc"])
+    unique_cids = {cid for cid, _, _ in rec_multi._entries}
+    assert len(unique_cids) == len(union_chars)
+    assert unique_cids == {ord(ch) for ch in union_chars}
+
+    rng = np.random.default_rng(7)
+    cell_u8 = rng.integers(0, 256, size=(32, 32), dtype=np.uint8)
+
+    topk_multi = rec_multi.predict_topk(cell_u8, top_k=len(union_chars))
+    topk_full = rec_full.predict_topk(cell_u8, top_k=len(dedup_chars))
+    assert len(topk_multi) == len(union_chars)
+    assert len({row["character_id"] for row in topk_multi}) == len(union_chars)
+
+    full_scores = {row["char"]: row["score"] for row in topk_full}
+    for row in topk_multi:
+        assert np.isfinite(row["score"])
+        assert row["character_id"] == ord(row["char"])
+        assert abs(row["score"] - full_scores[row["char"]]) < 1e-5
+
+    # Verify CLI entrypoint (--run-dir -> <run-dir>/packs)
+    run_dir = tmp_path / "run_demo"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), run_dir / "t2.pt")
+    (run_dir / "pan_cjk.q8pack").write_bytes((packs_dir / "pan_cjk_10k.q8pack").read_bytes())
+    export_cli_main(["--run-dir", str(run_dir), "--packs", "jp_core", "zh_sc"])
+    assert (run_dir / "packs" / "jp_core.q8pack").is_file()
+    assert (run_dir / "packs" / "zh_sc.q8pack").is_file()
+    assert not (run_dir / "packs" / "zh_tc.q8pack").exists()

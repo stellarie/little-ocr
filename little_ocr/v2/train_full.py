@@ -20,13 +20,20 @@ from .datasets import (
     load_kuzushiji_kanji_dir,
 )
 from .eval import evaluate_arms
-from .export import export_locr, export_q8pack
+from .export import export_locr, export_modular_q8packs, export_q8pack
+from .hillclimb import DistillConfig, train_distilled_qat
 from .historical import BalancedScriptSampler, HistoricalSample, split_by_source_doc
 from .model import RecogniserV2, V2Config
 from .render import AugmentConfig, discover_cjk_fonts, render_glyph
 from .runtime import StandaloneRecogniser
 from .shootout import CJK_50_CHARS, filter_cjk_fonts, split_fonts
-from .taxonomy import PrototypeEntry, VocabPack
+from .taxonomy import (
+    PrototypeEntry,
+    VocabPack,
+    big5_level1_chars,
+    build_modular_pack_charsets,
+    gb2312_chars,
+)
 from .train import TrainConfig, train_steps
 
 _FONT_CMAP_CACHE: dict[str, set[int]] = {}
@@ -310,6 +317,10 @@ def _select_training_chars(
         return tuple(chars)
     if _add_candidates(KANJI_L2):
         return tuple(chars)
+    if _add_candidates(gb2312_chars(level1_only=True)):
+        return tuple(chars)
+    if _add_candidates(big5_level1_chars()):
+        return tuple(chars)
     _add_candidates(chr(cp) for cp in range(0x4E00, 0xA000))
     return tuple(chars)
 
@@ -318,9 +329,11 @@ def _make_v2_config(arch: str, n_classes: int, ternary: bool) -> V2Config:
     arch_key = arch.strip().lower()
     if arch_key == "nano":
         return V2Config.nano(n_prototypes=n_classes, ternary=ternary)
+    if arch_key == "nano_wide":
+        return V2Config.nano_wide(n_prototypes=n_classes, ternary=ternary)
     if arch_key == "base":
         return V2Config.base(n_prototypes=n_classes, ternary=ternary)
-    raise ValueError(f"Unsupported arch {arch!r}; expected 'nano' or 'base'")
+    raise ValueError(f"Unsupported arch {arch!r}; expected 'nano', 'nano_wide', or 'base'")
 
 
 def run_train_full(
@@ -349,6 +362,10 @@ def run_train_full(
     jepa_lambda: float = 0.0,
     jepa_mask_ratio: float = 0.25,
     jepa_cross_view: bool = True,
+    qat_distill: bool = False,
+    kl_temp: float = 3.0,
+    ema_decay: float = 0.999,
+    modular_packs: bool = False,
 ) -> dict[str, Any]:
     """Run full Pan-CJK fp32 -> warm-start t2 QAT training, evaluation, and export."""
     t0_total = time.perf_counter()
@@ -540,8 +557,9 @@ def run_train_full(
         lr=qat_lr,
         batch_size=batch_size,
         total_steps=qat_steps,
-        margin_start=0.15,
-        margin_end=0.15,
+        margin_start=0.0 if qat_distill else 0.15,
+        margin_end=0.0 if qat_distill else 0.15,
+        margin_ramp_frac=0.0 if qat_distill else 0.4,
         seed=seed,
         log_every=log_every,
         log_prefix="qat",
@@ -549,6 +567,7 @@ def run_train_full(
         jepa_mask_ratio=jepa_mask_ratio,
         jepa_cross_view=jepa_cross_view,
     )
+    eval_max = 20000 if int(x_train.shape[0]) > 20000 else None
 
     # 1. Train fp32 model
     print(
@@ -572,7 +591,13 @@ def run_train_full(
             flush=True,
         )
     t0_fp32 = time.perf_counter()
-    res_fp32 = train_steps(model_fp32, x_train, y_train, cfg=fp32_cfg)
+    res_fp32 = train_steps(
+        model_fp32,
+        x_train,
+        y_train,
+        cfg=fp32_cfg,
+        eval_train_max_samples=eval_max,
+    )
     fp32_sec = time.perf_counter() - t0_fp32
     fp32_ckpt = out_path / "fp32.pt"
     torch.save(model_fp32.state_dict(), fp32_ckpt)
@@ -583,16 +608,34 @@ def run_train_full(
         flush=True,
     )
 
-    # 2. Plain warm-start t2 QAT from fp32 weights
+    # 2. Warm-start t2 QAT from fp32 weights (plain or distilled + EMA)
     print(
-        f"[train_full] Starting qat phase ({qat_steps} steps, lr={qat_lr})...",
+        f"[train_full] Starting qat phase ({qat_steps} steps, lr={qat_lr}, distill={qat_distill})...",
         flush=True,
     )
     torch.manual_seed(seed)
     model_t2 = RecogniserV2(_make_v2_config(arch_key, n_classes, ternary=True)).to(device)
-    model_t2.load_state_dict(model_fp32.state_dict())
     t0_qat = time.perf_counter()
-    res_t2 = train_steps(model_t2, x_train, y_train, cfg=qat_cfg)
+    if qat_distill:
+        distill_cfg = DistillConfig(kl_temp=kl_temp, ema_decay=ema_decay)
+        res_t2 = train_distilled_qat(
+            model_fp32,
+            model_t2,
+            x_train,
+            y_train,
+            train_cfg=qat_cfg,
+            distill_cfg=distill_cfg,
+            eval_train_max_samples=eval_max,
+        )
+    else:
+        model_t2.load_state_dict(model_fp32.state_dict())
+        res_t2 = train_steps(
+            model_t2,
+            x_train,
+            y_train,
+            cfg=qat_cfg,
+            eval_train_max_samples=eval_max,
+        )
     qat_sec = time.perf_counter() - t0_qat
     t2_ckpt = out_path / "t2.pt"
     torch.save(model_t2.state_dict(), t2_ckpt)
@@ -641,6 +684,18 @@ def run_train_full(
         q8pack_path,
         cos_scale=float(model_t2.head.scale),
     )
+    modular_packs_meta: dict[str, dict[str, Any]] | None = None
+    if modular_packs:
+        charsets = build_modular_pack_charsets(chars)
+        non_empty = [name for name, pack_chars in charsets.items() if pack_chars]
+        if non_empty:
+            modular_packs_meta = export_modular_q8packs(
+                model_t2.head.weight,
+                chars,
+                out_path / "packs",
+                cos_scale=float(model_t2.head.scale),
+                pack_names=non_empty,
+            )
     export_sec = time.perf_counter() - t0_export
 
     # 5. Verify standalone runtime & measure warm latency
@@ -676,6 +731,10 @@ def run_train_full(
             "jepa_lambda": jepa_lambda,
             "jepa_mask_ratio": jepa_mask_ratio,
             "jepa_cross_view": jepa_cross_view,
+            "qat_distill": qat_distill,
+            "kl_temp": kl_temp,
+            "ema_decay": ema_decay,
+            "modular_packs": modular_packs,
         },
         "timing": {
             "data_gen_sec": round(data_sec, 3),
@@ -714,6 +773,13 @@ def run_train_full(
             "memory_footprint_bytes": runtime_mem,
         },
     }
+    if qat_distill:
+        summary["train_metrics"]["t2_teacher_cos"] = round(
+            float(res_t2["teacher_student_cos"]), 4
+        )
+        summary["train_metrics"]["qat_ema_updates"] = int(res_t2["ema_updates"])
+    if modular_packs_meta is not None:
+        summary["exports"]["modular_packs"] = modular_packs_meta
     if val_arms_kuzushiji is not None:
         summary["val_arms_kuzushiji"] = {
             k: round(v, 4) for k, v in val_arms_kuzushiji.items()
@@ -736,7 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Full Pan-CJK multi-font + orientation + historical training & export pipeline"
     )
-    parser.add_argument("--arch", choices=("nano", "base"), default="nano")
+    parser.add_argument("--arch", choices=("nano", "nano_wide", "base"), default="nano")
     parser.add_argument("--classes", type=int, default=800)
     parser.add_argument("--fp32-steps", type=int, default=3000)
     parser.add_argument("--qat-steps", type=int, default=1500)
@@ -767,6 +833,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--jepa-cross-view",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--qat-distill",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--kl-temp", type=float, default=3.0)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument(
+        "--modular-packs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
     )
     return parser
 
@@ -799,6 +877,10 @@ def main(argv: list[str] | None = None) -> None:
         jepa_lambda=args.jepa_lambda,
         jepa_mask_ratio=args.jepa_mask_ratio,
         jepa_cross_view=args.jepa_cross_view,
+        qat_distill=args.qat_distill,
+        kl_temp=args.kl_temp,
+        ema_decay=args.ema_decay,
+        modular_packs=args.modular_packs,
     )
     print(json.dumps(summary, indent=2))
 

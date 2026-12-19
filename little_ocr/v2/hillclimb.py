@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import time
@@ -15,7 +16,18 @@ from .eval import evaluate_arms
 from .model import RecogniserV2, V2Config
 from .render import AugmentConfig, discover_cjk_fonts
 from .shootout import build_dataset, filter_cjk_fonts, select_cjk_chars, split_fonts
-from .train import TrainConfig, compute_telemetry, cosface_margin, cosine_lr, train_steps
+from .train import (
+    TrainConfig,
+    build_hard_pair_lookup,
+    build_param_groups,
+    compute_hard_pair_loss,
+    compute_telemetry,
+    cosface_margin,
+    eval_subset_indices,
+    format_duration,
+    set_param_group_lrs,
+    train_steps,
+)
 
 
 @dataclass(frozen=True)
@@ -112,10 +124,17 @@ def train_distilled_qat(
     y_train: torch.Tensor,
     train_cfg: TrainConfig | None = None,
     distill_cfg: DistillConfig | None = None,
+    sample_pool: torch.Tensor | None = None,
+    hard_pairs: Sequence[tuple[int, int]] | None = None,
+    hard_pair_weight: float = 0.0,
+    hard_pair_margin: float = 2.0,
+    eval_train_max_samples: int | None = None,
 ) -> dict:
     """Warm-start ``student_t2`` from ``teacher_fp32`` and run distilled QAT with EMA."""
     train_cfg = train_cfg or TrainConfig()
     distill_cfg = distill_cfg or DistillConfig()
+    if train_cfg.num_threads is not None:
+        torch.set_num_threads(train_cfg.num_threads)
 
     torch.manual_seed(train_cfg.seed)
     gen = torch.Generator(device="cpu").manual_seed(train_cfg.seed)
@@ -128,13 +147,26 @@ def train_distilled_qat(
     n_samples = x_train.shape[0]
     batch_size = min(train_cfg.batch_size, n_samples)
 
+    param_groups, trainable_params, saved_requires_grad = build_param_groups(
+        student_t2,
+        lr=train_cfg.lr,
+        backbone_lr=train_cfg.backbone_lr,
+        freeze_backbone=train_cfg.freeze_backbone,
+    )
     optimizer = torch.optim.AdamW(
-        student_t2.parameters(),
+        param_groups,
         lr=train_cfg.lr,
         weight_decay=train_cfg.weight_decay,
         betas=train_cfg.betas,
     )
     ema = ModelEMA(student_t2, decay=distill_cfg.ema_decay)
+
+    n_classes = int(student_t2.head.weight.shape[0])
+    pair_lookup = (
+        build_hard_pair_lookup(n_classes, hard_pairs, device)
+        if hard_pair_weight > 0.0 and hard_pairs
+        else None
+    )
 
     student_t2.train()
     history: list[dict[str, float]] = []
@@ -150,76 +182,142 @@ def train_distilled_qat(
     kl_w = float(distill_cfg.kl_weight)
     cos_w = float(distill_cfg.cos_weight)
     ls = float(distill_cfg.label_smoothing)
+    telemetry_every = max(1, int(train_cfg.telemetry_every))
+    t0 = time.perf_counter()
+    ema_loss: float | None = None
+    ema_acc: float | None = None
 
-    for step in range(train_cfg.total_steps):
-        if batch_size == n_samples:
-            bx, by = x_train, y_train
-        else:
-            idx = torch.randint(0, n_samples, (batch_size,), generator=gen).to(device)
-            bx, by = x_train[idx], y_train[idx]
+    try:
+        for step in range(train_cfg.total_steps):
+            if batch_size == n_samples:
+                bx, by = x_train, y_train
+            else:
+                if sample_pool is not None:
+                    pool_idx = torch.randint(0, sample_pool.shape[0], (batch_size,), generator=gen)
+                    idx = sample_pool[pool_idx.to(sample_pool.device)].to(device)
+                else:
+                    idx = torch.randint(0, n_samples, (batch_size,), generator=gen).to(device)
+                bx, by = x_train[idx], y_train[idx]
 
-        lr = cosine_lr(
-            step,
-            train_cfg.total_steps,
-            train_cfg.lr,
-            warmup_frac=train_cfg.warmup_frac,
-            min_lr_frac=train_cfg.min_lr_frac,
-        )
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+            lr = set_param_group_lrs(
+                optimizer,
+                step,
+                train_cfg.total_steps,
+                train_cfg.lr,
+                warmup_frac=train_cfg.warmup_frac,
+                min_lr_frac=train_cfg.min_lr_frac,
+            )
 
-        margin = cosface_margin(
-            step,
-            train_cfg.total_steps,
-            margin_start=train_cfg.margin_start,
-            margin_end=train_cfg.margin_end,
-            ramp_frac=train_cfg.margin_ramp_frac,
-        )
+            margin = cosface_margin(
+                step,
+                train_cfg.total_steps,
+                margin_start=train_cfg.margin_start,
+                margin_end=train_cfg.margin_end,
+                ramp_frac=train_cfg.margin_ramp_frac,
+                delay_frac=train_cfg.margin_delay_frac,
+            )
 
-        with torch.no_grad():
-            logits_t, emb_t = teacher_fp32(bx)
+            with torch.no_grad():
+                logits_t, emb_t = teacher_fp32(bx)
 
-        optimizer.zero_grad(set_to_none=True)
-        logits_s, emb_s = student_t2(bx, targets=by, margin=margin)
+            optimizer.zero_grad(set_to_none=True)
+            logits_s, emb_s = student_t2(bx, targets=by, margin=margin)
 
-        ce_loss = F.cross_entropy(logits_s, by, label_smoothing=ls)
-        log_p_s = F.log_softmax(logits_s / t, dim=-1)
-        p_t = F.softmax(logits_t / t, dim=-1)
-        kl_loss = F.kl_div(log_p_s, p_t, reduction="batchmean") * (t * t)
-        cos_loss = (1.0 - F.cosine_similarity(emb_s, emb_t, dim=-1)).mean()
+            ce_loss = F.cross_entropy(logits_s, by, label_smoothing=ls)
+            log_p_s = F.log_softmax(logits_s / t, dim=-1)
+            p_t = F.softmax(logits_t / t, dim=-1)
+            kl_loss = F.kl_div(log_p_s, p_t, reduction="batchmean") * (t * t)
+            cos_loss = (1.0 - F.cosine_similarity(emb_s, emb_t, dim=-1)).mean()
 
-        loss = (1.0 - kl_w) * ce_loss + kl_w * kl_loss + cos_w * cos_loss
-        loss.backward()
+            loss = (1.0 - kl_w) * ce_loss + kl_w * kl_loss + cos_w * cos_loss
+            if hard_pair_weight > 0.0 and pair_lookup is not None:
+                pair_loss = compute_hard_pair_loss(
+                    logits_s, by, pair_lookup, margin=hard_pair_margin
+                )
+                if pair_loss is not None:
+                    loss = loss + hard_pair_weight * pair_loss
+            loss.backward()
 
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(student_t2.parameters(), train_cfg.grad_clip).item()
-        )
-        optimizer.step()
-        ema.update(student_t2)
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(trainable_params, train_cfg.grad_clip).item()
+            )
+            optimizer.step()
+            ema.update(student_t2)
 
-        step_loss = float(loss.detach().item())
-        if step == 0:
-            initial_loss = step_loss
-        last_step_loss = step_loss
-        last_telemetry = compute_telemetry(student_t2, emb_s, grad_norm)
-        history.append(
-            {
-                "step": float(step),
-                "loss": step_loss,
-                "ce_loss": float(ce_loss.detach().item()),
-                "kl_loss": float(kl_loss.detach().item()),
-                "cos_loss": float(cos_loss.detach().item()),
-                "lr": lr,
-                "margin": margin,
-                **last_telemetry,
-            }
-        )
+            step_loss = float(loss.detach().item())
+            step_ce_loss = float(ce_loss.detach().item())
+            step_kl_loss = float(kl_loss.detach().item())
+            step_cos_loss = float(cos_loss.detach().item())
+            step_acc = float((logits_s.detach().argmax(dim=-1) == by).float().mean().item())
+            ema_loss = step_loss if ema_loss is None else 0.95 * ema_loss + 0.05 * step_loss
+            ema_acc = step_acc if ema_acc is None else 0.95 * ema_acc + 0.05 * step_acc
+            if step == 0:
+                initial_loss = step_loss
+            last_step_loss = step_loss
+            is_log_step = train_cfg.log_every > 0 and (
+                (step + 1) % train_cfg.log_every == 0 or (step + 1) == train_cfg.total_steps
+            )
+            if (
+                step % telemetry_every == 0
+                or is_log_step
+                or step == train_cfg.total_steps - 1
+            ):
+                last_telemetry = compute_telemetry(student_t2, emb_s, grad_norm)
+            history.append(
+                {
+                    "step": float(step),
+                    "loss": step_loss,
+                    "ce_loss": step_ce_loss,
+                    "kl_loss": step_kl_loss,
+                    "cos_loss": step_cos_loss,
+                    "lr": lr,
+                    "margin": margin,
+                    **last_telemetry,
+                }
+            )
+            if is_log_step:
+                done = step + 1
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                sps = (done * batch_size) / elapsed
+                rem_sec = (elapsed / done) * (train_cfg.total_steps - done)
+                ep = (done * batch_size) / max(n_samples, 1)
+                prefix = train_cfg.log_prefix or "distill"
+                z_part = (
+                    f" | z {last_telemetry['t2_zero_rate'] * 100:.1f}%"
+                    if student_t2.cfg.ternary
+                    else ""
+                )
+                print(
+                    f"[{prefix}] step {done}/{train_cfg.total_steps} (ep {ep:.2f}) | "
+                    f"loss {step_loss:.4f} (ema {ema_loss:.4f}) | "
+                    f"ce {step_ce_loss:.4f} | kl {step_kl_loss:.4f} | cos {step_cos_loss:.4f} | "
+                    f"acc {ema_acc * 100:.1f}% | lr {lr:.2e} | m {margin:.3f} | "
+                    f"std {last_telemetry['emb_std']:.4f} | gn {grad_norm:.2f}{z_part} | "
+                    f"{sps:.0f} smp/s | elap {format_duration(elapsed)} | eta {format_duration(rem_sec)}",
+                    flush=True,
+                )
+    finally:
+        for p, orig_req_grad in saved_requires_grad:
+            p.requires_grad_(orig_req_grad)
 
     # Apply EMA shadow weights for clean evaluation.
     ema.apply_to(student_t2)
     student_t2.eval()
-    final_acc, final_loss = _eval_acc_and_loss(student_t2, x_train, y_train)
-    teacher_student_cos = _mean_embedding_cosine(teacher_fp32, student_t2, x_train)
+    eval_idx = eval_subset_indices(n_samples, eval_train_max_samples)
+    if eval_idx is not None and eval_idx.numel() == 0:
+        final_acc = 0.0
+        final_loss = last_step_loss
+        teacher_student_cos = 0.0
+    else:
+        if eval_idx is not None:
+            idx_dev = eval_idx.to(device)
+            x_eval = x_train[idx_dev]
+            y_eval = y_train[idx_dev]
+        else:
+            x_eval = x_train
+            y_eval = y_train
+        final_acc, final_loss = _eval_acc_and_loss(student_t2, x_eval, y_eval)
+        teacher_student_cos = _mean_embedding_cosine(teacher_fp32, student_t2, x_eval)
 
     return {
         "initial_loss": initial_loss,

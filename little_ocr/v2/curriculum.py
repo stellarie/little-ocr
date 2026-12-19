@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -14,19 +15,27 @@ import torch.nn.functional as F
 
 from .datasets import load_glyph_atlas_parquet, load_kmnist_parquet
 from .eval import evaluate_arms
-from .export import export_locr, export_q8pack, load_q8pack
-from .model import RecogniserV2, V2Config
+from .export import export_locr, export_modular_q8packs, export_q8pack, load_q8pack
+from .hillclimb import DistillConfig, train_distilled_qat
+from .model import RecogniserV2
 from .render import AugmentConfig, discover_cjk_fonts, render_glyph
 from .runtime import StandaloneRecogniser
 from .shootout import filter_cjk_fonts, split_fonts
-from .taxonomy import PrototypeEntry, VocabPack
-from .train import TrainConfig, train_steps
+from .taxonomy import PrototypeEntry, VocabPack, build_modular_pack_charsets
+from .train import TrainConfig, build_oversample_pool, train_steps
 from .train_full import (
     _get_font_cmap,
+    _make_v2_config,
     _select_training_chars,
     _split_indices_by_source_doc,
     _u8_to_model_tensors,
     build_multifont_dataset,
+)
+
+HARD_CONFUSION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("」", "亅"),
+    ("ぺ", "べ"),
+    ("ー", "一"),
 )
 
 
@@ -176,27 +185,103 @@ def _eval_fp32_acc_loss(
     }
 
 
+@torch.no_grad()
+def _eval_hard_pair_metrics(
+    model_fp32: RecogniserV2,
+    model_t2: RecogniserV2,
+    x_val: torch.Tensor,
+    y_val: torch.Tensor,
+    target_chars: Sequence[str],
+    pairs: Sequence[tuple[str, str]],
+    batch_size: int = 256,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate per-pair val accuracy and mutual confusion rates for fp32 and t2."""
+    char_to_idx = {ch: i for i, ch in enumerate(target_chars)}
+    active_pairs = [
+        (a, b, char_to_idx[a], char_to_idx[b])
+        for a, b in pairs
+        if a in char_to_idx and b in char_to_idx
+    ]
+    if not active_pairs or int(x_val.shape[0]) == 0:
+        return {}
+
+    target_ids = sorted({idx for _, _, idx_a, idx_b in active_pairs for idx in (idx_a, idx_b)})
+    mask = torch.zeros_like(y_val, dtype=torch.bool)
+    for tid in target_ids:
+        mask |= y_val == tid
+    if not bool(mask.any().item()):
+        return {}
+
+    x_sub = x_val[mask]
+    y_sub = y_val[mask]
+    model_fp32.eval()
+    model_t2.eval()
+
+    preds_fp32_chunks: list[torch.Tensor] = []
+    preds_t2_chunks: list[torch.Tensor] = []
+    n_sub = int(x_sub.shape[0])
+    for start in range(0, n_sub, batch_size):
+        bx = x_sub[start : start + batch_size]
+        logits_fp32, _ = model_fp32(bx)
+        logits_t2, _ = model_t2(bx)
+        preds_fp32_chunks.append(logits_fp32.argmax(dim=-1))
+        preds_t2_chunks.append(logits_t2.argmax(dim=-1))
+
+    preds_fp32 = torch.cat(preds_fp32_chunks, dim=0)
+    preds_t2 = torch.cat(preds_t2_chunks, dim=0)
+
+    out: dict[str, dict[str, Any]] = {}
+    for ch_a, ch_b, idx_a, idx_b in active_pairs:
+        mask_a = y_sub == idx_a
+        mask_b = y_sub == idx_b
+        mask_ab = mask_a | mask_b
+        n_a = int(mask_a.sum().item())
+        n_b = int(mask_b.sum().item())
+        n_ab = n_a + n_b
+        if n_ab == 0:
+            continue
+
+        def _arm_stats(preds: torch.Tensor) -> tuple[float, float, float, float]:
+            acc = float((preds[mask_ab] == y_sub[mask_ab]).float().mean().item())
+            a_as_b = int((preds[mask_a] == idx_b).sum().item()) if n_a > 0 else 0
+            b_as_a = int((preds[mask_b] == idx_a).sum().item()) if n_b > 0 else 0
+            conf = float(a_as_b + b_as_a) / float(n_ab)
+            a_to_b = float(a_as_b) / float(n_a) if n_a > 0 else 0.0
+            b_to_a = float(b_as_a) / float(n_b) if n_b > 0 else 0.0
+            return acc, conf, a_to_b, b_to_a
+
+        fp32_acc, fp32_conf, fp32_a2b, fp32_b2a = _arm_stats(preds_fp32)
+        t2_acc, t2_conf, t2_a2b, t2_b2a = _arm_stats(preds_t2)
+        out[f"{ch_a}/{ch_b}"] = {
+            "n_samples": n_ab,
+            "n_a": n_a,
+            "n_b": n_b,
+            "fp32_acc": round(fp32_acc, 4),
+            "t2_acc": round(t2_acc, 4),
+            "fp32_confusion_rate": round(fp32_conf, 4),
+            "t2_confusion_rate": round(t2_conf, 4),
+            "fp32_a_to_b": round(fp32_a2b, 4),
+            "fp32_b_to_a": round(fp32_b2a, 4),
+            "t2_a_to_b": round(t2_a2b, 4),
+            "t2_b_to_a": round(t2_b2a, 4),
+        }
+    return out
+
+
 def _infer_arch_from_state_dict(sd: dict[str, torch.Tensor]) -> str:
     hidden = int(sd["cls"].shape[-1])
     if hidden == 256:
         return "base"
+    if hidden == 192:
+        return "nano_wide"
     return "nano"
-
-
-def _make_v2_config(arch: str, n_classes: int, ternary: bool) -> V2Config:
-    arch_key = arch.strip().lower()
-    if arch_key == "nano":
-        return V2Config.nano(n_prototypes=n_classes, ternary=ternary)
-    if arch_key == "base":
-        return V2Config.base(n_prototypes=n_classes, ternary=ternary)
-    raise ValueError(f"Unsupported arch {arch!r}; expected 'nano' or 'base'")
 
 
 def run_curriculum_10k(
     base_dir: str | Path,
     target_classes: int = 10000,
     mint_per_char: int = 16,
-    train_per_class: int = 15,
+    train_per_class: int = 30,
     val_per_class: int = 3,
     head_steps: int = 2000,
     joint_steps: int = 15000,
@@ -206,6 +291,18 @@ def run_curriculum_10k(
     jepa_lambda: float = 0.10,
     jepa_every: int = 4,
     jepa_mask_ratio: float = 0.0,
+    jepa_cross_view: bool = True,
+    qat_distill: bool = True,
+    kl_temp: float = 3.0,
+    kl_weight: float = 0.5,
+    cos_weight: float = 0.5,
+    ema_decay: float = 0.999,
+    label_smoothing: float = 0.05,
+    hard_extra_per_char: int = 60,
+    hard_oversample_factor: int = 4,
+    hard_pair_weight: float = 0.5,
+    hard_pair_margin: float = 2.0,
+    modular_packs: bool = True,
     glyph_atlas_dir: str | Path | None = None,
     glyph_atlas_max_per_char: int = 15,
     kmnist_dir: str | Path | None = None,
@@ -249,17 +346,18 @@ def run_curriculum_10k(
     font_cmaps = {f: _get_font_cmap(f) for f in train_fonts}
 
     # Select target_classes Pan-CJK chars preserving base_chars at exact indices 0..n_base-1
-    base_set = set(base_chars)
-    candidates = _select_training_chars(
-        target_classes + n_base, train_fonts, val_fonts, include_kana=True
-    )
     new_chars_list: list[str] = []
-    for ch in candidates:
-        if ch in base_set:
-            continue
-        new_chars_list.append(ch)
-        if n_base + len(new_chars_list) >= target_classes:
-            break
+    if target_classes > n_base:
+        base_set = set(base_chars)
+        candidates = _select_training_chars(
+            target_classes + n_base, train_fonts, val_fonts, include_kana=True
+        )
+        for ch in candidates:
+            if ch in base_set:
+                continue
+            new_chars_list.append(ch)
+            if n_base + len(new_chars_list) >= target_classes:
+                break
     new_chars: tuple[str, ...] = tuple(new_chars_list)
     target_chars: tuple[str, ...] = base_chars + new_chars
     n_target = len(target_chars)
@@ -358,6 +456,46 @@ def run_curriculum_10k(
             x_train = torch.cat([x_train, xkm_tr], dim=0)
             y_train = torch.cat([y_train, ykm_tr], dim=0)
 
+    hard_chars_present = tuple(
+        dict.fromkeys(
+            ch for pair in HARD_CONFUSION_PAIRS for ch in pair if ch in char_to_idx
+        )
+    )
+    hard_class_ids = [char_to_idx[ch] for ch in hard_chars_present]
+    hard_pair_ids = [
+        (char_to_idx[a], char_to_idx[b])
+        for a, b in HARD_CONFUSION_PAIRS
+        if a in char_to_idx and b in char_to_idx
+    ]
+    hard_extra_samples = 0
+    if hard_extra_per_char > 0 and hard_chars_present:
+        hard_aug_cfg = AugmentConfig(
+            stroke_ops=("none", "dilate"),
+            max_rotation_deg=4.0,
+            blur_p=0.1,
+            noise_std=3.0,
+            outline_p=0.0,
+        )
+        xh, yh_local = build_multifont_dataset(
+            chars=hard_chars_present,
+            fonts=train_fonts,
+            samples_per_class=hard_extra_per_char,
+            seed=seed + 500,
+            aug_cfg=hard_aug_cfg,
+            vertical_p=0.35,
+        )
+        remap = torch.tensor(hard_class_ids, dtype=torch.long)
+        yh = remap[yh_local]
+        x_train = torch.cat([x_train, xh], dim=0)
+        y_train = torch.cat([y_train, yh], dim=0)
+        hard_extra_samples = int(xh.shape[0])
+
+    sample_pool = build_oversample_pool(
+        y_train,
+        hard_class_ids,
+        oversample_factor=hard_oversample_factor,
+    )
+
     data_sec = time.perf_counter() - t0_data
     x_train = x_train.to(device)
     y_train = y_train.to(device)
@@ -386,6 +524,7 @@ def run_curriculum_10k(
     )
 
     # 4. Stage 1: Head warmup (backbone frozen)
+    eval_max = 20000 if int(x_train.shape[0]) > 20000 else None
     t0_head = time.perf_counter()
     head_cfg = TrainConfig(
         freeze_backbone=True,
@@ -400,7 +539,13 @@ def run_curriculum_10k(
         log_every=log_every,
         log_prefix="head",
     )
-    res_head = train_steps(model_fp32, x_train, y_train, cfg=head_cfg)
+    res_head = train_steps(
+        model_fp32,
+        x_train,
+        y_train,
+        cfg=head_cfg,
+        eval_train_max_samples=eval_max,
+    )
     head_sec = time.perf_counter() - t0_head
 
     # 5. Stage 2: Joint fine-tuning (differential LR + delayed margin + optional JEPA)
@@ -415,6 +560,7 @@ def run_curriculum_10k(
         jepa_lambda=jepa_lambda,
         jepa_every=jepa_every,
         jepa_mask_ratio=jepa_mask_ratio,
+        jepa_cross_view=jepa_cross_view,
         batch_size=batch_size,
         total_steps=joint_steps,
         num_threads=num_threads,
@@ -422,17 +568,26 @@ def run_curriculum_10k(
         log_every=log_every,
         log_prefix="joint",
     )
-    res_joint = train_steps(model_fp32, x_train, y_train, cfg=joint_cfg)
+    res_joint = train_steps(
+        model_fp32,
+        x_train,
+        y_train,
+        cfg=joint_cfg,
+        sample_pool=sample_pool,
+        hard_pairs=hard_pair_ids,
+        hard_pair_weight=hard_pair_weight,
+        hard_pair_margin=hard_pair_margin,
+        eval_train_max_samples=eval_max,
+    )
     joint_sec = time.perf_counter() - t0_joint
 
     fp32_ckpt = out_path / "fp32.pt"
     torch.save(model_fp32.state_dict(), fp32_ckpt)
 
-    # 6. Stage 3: Warm-start t2 QAT
+    # 6. Stage 3: Warm-start t2 QAT (distilled + EMA by default)
     t0_qat = time.perf_counter()
     torch.manual_seed(seed + 2)
     model_t2 = RecogniserV2(_make_v2_config(arch_key, n_target, ternary=True)).to(device)
-    model_t2.load_state_dict(model_fp32.state_dict())
     qat_cfg = TrainConfig(
         lr=5e-4,
         backbone_lr=5e-4,
@@ -447,7 +602,40 @@ def run_curriculum_10k(
         log_every=log_every,
         log_prefix="qat",
     )
-    res_qat = train_steps(model_t2, x_train, y_train, cfg=qat_cfg)
+    if qat_distill:
+        distill_cfg = DistillConfig(
+            label_smoothing=label_smoothing,
+            kl_weight=kl_weight,
+            kl_temp=kl_temp,
+            cos_weight=cos_weight,
+            ema_decay=ema_decay,
+        )
+        res_qat = train_distilled_qat(
+            model_fp32,
+            model_t2,
+            x_train,
+            y_train,
+            train_cfg=qat_cfg,
+            distill_cfg=distill_cfg,
+            sample_pool=sample_pool,
+            hard_pairs=hard_pair_ids,
+            hard_pair_weight=hard_pair_weight,
+            hard_pair_margin=hard_pair_margin,
+            eval_train_max_samples=eval_max,
+        )
+    else:
+        model_t2.load_state_dict(model_fp32.state_dict())
+        res_qat = train_steps(
+            model_t2,
+            x_train,
+            y_train,
+            cfg=qat_cfg,
+            sample_pool=sample_pool,
+            hard_pairs=hard_pair_ids,
+            hard_pair_weight=hard_pair_weight,
+            hard_pair_margin=hard_pair_margin,
+            eval_train_max_samples=eval_max,
+        )
     qat_sec = time.perf_counter() - t0_qat
 
     t2_ckpt = out_path / "t2.pt"
@@ -461,8 +649,16 @@ def run_curriculum_10k(
         if bool(new_mask.any())
         else {k: 0.0 for k in val_arms_all}
     )
+    hard_pairs_val = _eval_hard_pair_metrics(
+        model_fp32,
+        model_t2,
+        x_val,
+        y_val,
+        target_chars,
+        HARD_CONFUSION_PAIRS,
+    )
 
-    # 8. Export .locr + .q8pack
+    # 8. Export .locr + .q8pack (+ modular packs)
     t0_export = time.perf_counter()
     locr_path = out_path / f"little_ocr_v2_{arch_key}.locr"
     q8pack_path = out_path / "pan_cjk.q8pack"
@@ -486,6 +682,18 @@ def run_curriculum_10k(
         q8pack_path,
         cos_scale=float(model_t2.head.scale),
     )
+    modular_packs_meta: dict[str, dict[str, Any]] | None = None
+    if modular_packs:
+        charsets = build_modular_pack_charsets(target_chars)
+        non_empty = [name for name, pack_chars in charsets.items() if pack_chars]
+        if non_empty:
+            modular_packs_meta = export_modular_q8packs(
+                model_t2.head.weight,
+                target_chars,
+                out_path / "packs",
+                cos_scale=float(model_t2.head.scale),
+                pack_names=non_empty,
+            )
     export_sec = time.perf_counter() - t0_export
 
     # 9. Standalone runtime verification
@@ -516,13 +724,39 @@ def run_curriculum_10k(
             "head_train_acc": round(res_head["final_acc"], 4),
             "joint_final_loss": round(res_joint["final_loss"], 4),
             "joint_train_acc": round(res_joint["final_acc"], 4),
+            "qat_distill": qat_distill,
             "qat_final_loss": round(res_qat["final_loss"], 4),
             "qat_train_acc": round(res_qat["final_acc"], 4),
             "t2_zero_rate": round(res_qat["telemetry"]["t2_zero_rate"], 4),
+            **(
+                {
+                    "qat_teacher_student_cos": round(
+                        float(res_qat["teacher_student_cos"]), 4
+                    ),
+                    "qat_ema_updates": int(res_qat["ema_updates"]),
+                }
+                if qat_distill
+                else {}
+            ),
         },
         "val_arms_all": {k: round(v, 4) for k, v in val_arms_all.items()},
         "val_arms_old": {k: round(v, 4) for k, v in val_arms_old.items()},
         "val_arms_new": {k: round(v, 4) for k, v in val_arms_new.items()},
+        "hard_pairs_val": hard_pairs_val,
+        "hard_focus": {
+            "hard_chars_present": list(hard_chars_present),
+            "active_pairs": [[target_chars[a], target_chars[b]] for a, b in hard_pair_ids],
+            "extra_per_char": hard_extra_per_char,
+            "extra_samples": hard_extra_samples,
+            "oversample_factor": hard_oversample_factor,
+            "pool_size": (
+                int(sample_pool.shape[0])
+                if sample_pool is not None
+                else int(x_train.shape[0])
+            ),
+            "hard_pair_weight": hard_pair_weight,
+            "hard_pair_margin": hard_pair_margin,
+        },
         "timing": {
             "mint_sec": round(mint_sec, 3),
             "data_gen_sec": round(data_sec, 3),
@@ -540,6 +774,7 @@ def run_curriculum_10k(
             "q8pack_path": str(q8pack_path),
             "q8pack_bytes": int(q8pack_bytes),
             "total_bytes": int(locr_bytes + q8pack_bytes),
+            **({"modular_packs": modular_packs_meta} if modular_packs_meta is not None else {}),
         },
         "runtime_check": {
             "backend": runtime_bench["backend"],
@@ -563,16 +798,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-dir", type=Path, required=True)
     parser.add_argument("--target-classes", type=int, default=10000)
     parser.add_argument("--mint-per-char", type=int, default=16)
-    parser.add_argument("--train-per-class", type=int, default=15)
+    parser.add_argument("--train-per-class", type=int, default=30)
     parser.add_argument("--val-per-class", type=int, default=3)
     parser.add_argument("--head-steps", type=int, default=2000)
     parser.add_argument("--joint-steps", type=int, default=15000)
     parser.add_argument("--qat-steps", type=int, default=10000)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--num-threads", type=int, default=12)
+    parser.add_argument("--vertical-p", type=float, default=0.25)
     parser.add_argument("--jepa-lambda", type=float, default=0.10)
     parser.add_argument("--jepa-every", type=int, default=4)
     parser.add_argument("--jepa-mask-ratio", type=float, default=0.0)
+    parser.add_argument(
+        "--jepa-cross-view",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--qat-distill",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--kl-temp", type=float, default=3.0)
+    parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--cos-weight", type=float, default=0.5)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--hard-extra-per-char", type=int, default=60)
+    parser.add_argument("--hard-oversample-factor", type=int, default=4)
+    parser.add_argument("--hard-pair-weight", type=float, default=0.5)
+    parser.add_argument("--hard-pair-margin", type=float, default=2.0)
+    parser.add_argument(
+        "--modular-packs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-max-per-char", type=int, default=15)
     parser.add_argument("--kmnist-dir", type=Path, default=None)
@@ -600,6 +860,18 @@ def main(argv: list[str] | None = None) -> None:
         jepa_lambda=args.jepa_lambda,
         jepa_every=args.jepa_every,
         jepa_mask_ratio=args.jepa_mask_ratio,
+        jepa_cross_view=args.jepa_cross_view,
+        qat_distill=args.qat_distill,
+        kl_temp=args.kl_temp,
+        kl_weight=args.kl_weight,
+        cos_weight=args.cos_weight,
+        ema_decay=args.ema_decay,
+        label_smoothing=args.label_smoothing,
+        hard_extra_per_char=args.hard_extra_per_char,
+        hard_oversample_factor=args.hard_oversample_factor,
+        hard_pair_weight=args.hard_pair_weight,
+        hard_pair_margin=args.hard_pair_margin,
+        modular_packs=args.modular_packs,
         glyph_atlas_dir=args.glyph_atlas_dir,
         glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
         kmnist_dir=args.kmnist_dir,
@@ -607,6 +879,7 @@ def main(argv: list[str] | None = None) -> None:
         out_dir=args.out_dir,
         log_every=args.log_every,
         seed=args.seed,
+        vertical_p=args.vertical_p,
     )
     print(json.dumps(summary, indent=2))
 

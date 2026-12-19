@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
+
+from ..classes import HIRAGANA, KANJI_L1, KANJI_L2, KATAKANA
 
 KNOWN_SCRIPTS: tuple[str, ...] = (
     "modern_ja",
@@ -17,6 +20,93 @@ KNOWN_SCRIPTS: tuple[str, ...] = (
     "bronze",
     "oracle",
 )
+
+MODULAR_PACK_NAMES: tuple[str, ...] = (
+    "jp_core",
+    "jp_extended",
+    "zh_sc",
+    "zh_tc",
+    "pan_cjk_10k",
+)
+
+_CJK_COMMON_PUNCT: tuple[str, ...] = tuple("。、「」『』！？・…（）〜")
+_JA_PUNCT: tuple[str, ...] = (*_CJK_COMMON_PUNCT, "ー")
+_KANJI_L1_SET: frozenset[str] = frozenset(KANJI_L1)
+_KANJI_L2_SET: frozenset[str] = frozenset(KANJI_L2)
+_HIRAGANA_SET: frozenset[str] = frozenset(HIRAGANA)
+_KATAKANA_SET: frozenset[str] = frozenset(KATAKANA)
+_JA_PUNCT_SET: frozenset[str] = frozenset(_JA_PUNCT)
+_CJK_COMMON_PUNCT_SET: frozenset[str] = frozenset(_CJK_COMMON_PUNCT)
+_JA_ALL_SET: frozenset[str] = (
+    _HIRAGANA_SET | _KATAKANA_SET | _JA_PUNCT_SET | _KANJI_L1_SET | _KANJI_L2_SET
+)
+_JP_CORE_SET: frozenset[str] = _HIRAGANA_SET | _KATAKANA_SET | _JA_PUNCT_SET | _KANJI_L1_SET
+_JP_EXTENDED_SET: frozenset[str] = _JP_CORE_SET | _KANJI_L2_SET
+
+
+@lru_cache(maxsize=2)
+def gb2312_chars(level1_only: bool = False) -> tuple[str, ...]:
+    """Decode valid GB2312 CJK Unified Ideographs (0x4E00..0x9FFF)."""
+    max_b1 = 0xD7 if level1_only else 0xF7
+    out: list[str] = []
+    for b1 in range(0xB0, max_b1 + 1):
+        for b2 in range(0xA1, 0xFF):
+            try:
+                ch = bytes((b1, b2)).decode("gb2312")
+            except UnicodeDecodeError:
+                continue
+            if len(ch) == 1 and 0x4E00 <= ord(ch) <= 0x9FFF:
+                out.append(ch)
+    return tuple(out)
+
+
+@lru_cache(maxsize=1)
+def big5_level1_chars() -> tuple[str, ...]:
+    """Decode valid Big5 Level 1 CJK Unified Ideographs (5,401 chars)."""
+    out: list[str] = []
+    for b1 in range(0xA4, 0xC7):
+        for b2 in (*range(0x40, 0x7F), *range(0xA1, 0xFF)):
+            if b1 == 0xC6 and b2 >= 0x7F:
+                continue
+            try:
+                ch = bytes((b1, b2)).decode("big5")
+            except UnicodeDecodeError:
+                continue
+            if len(ch) == 1 and 0x4E00 <= ord(ch) <= 0x9FFF:
+                out.append(ch)
+    return tuple(out)
+
+
+def infer_script_id(ch: str) -> str:
+    """Infer primary script_id for a character (Japanese first, then SC, then TC)."""
+    if ch in _JA_ALL_SET or (len(ch) == 1 and 0x3040 <= ord(ch) <= 0x30FF):
+        return "modern_ja"
+    try:
+        ch.encode("gb2312")
+        return "modern_zh_sc"
+    except UnicodeEncodeError:
+        pass
+    try:
+        ch.encode("big5")
+        return "modern_zh_tc"
+    except UnicodeEncodeError:
+        pass
+    return "modern_ja"
+
+
+def build_modular_pack_charsets(trained_chars: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    """Partition deduplicated ``trained_chars`` into modular vocabulary pack charsets."""
+    ordered = tuple(dict.fromkeys(str(ch) for ch in trained_chars))
+    zh_sc_set = _CJK_COMMON_PUNCT_SET | frozenset(gb2312_chars(level1_only=False))
+    zh_tc_set = _CJK_COMMON_PUNCT_SET | frozenset(big5_level1_chars())
+
+    return {
+        "jp_core": tuple(ch for ch in ordered if ch in _JP_CORE_SET),
+        "jp_extended": tuple(ch for ch in ordered if ch in _JP_EXTENDED_SET),
+        "zh_sc": tuple(ch for ch in ordered if ch in zh_sc_set),
+        "zh_tc": tuple(ch for ch in ordered if ch in zh_tc_set),
+        "pan_cjk_10k": ordered,
+    }
 
 
 @dataclass(frozen=True)

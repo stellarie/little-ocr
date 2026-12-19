@@ -5,14 +5,19 @@ import math
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from little_ocr.v2.eval import PromotionGates, check_promotion, evaluate_arms
 from little_ocr.v2.model import RecogniserV2, V2Config
 from little_ocr.v2.train import (
     TrainConfig,
+    build_hard_pair_lookup,
+    build_oversample_pool,
+    compute_hard_pair_loss,
     compute_telemetry,
     cosface_margin,
     cosine_lr,
+    eval_subset_indices,
     train_steps,
 )
 
@@ -214,8 +219,9 @@ def test_sparse_jepa_with_predictor_no_mask():
     res = train_steps(model, x, y, cfg)
     assert res["final_loss"] < res["initial_loss"]
     assert all(math.isfinite(row["jepa_loss"]) for row in res["history"])
-    assert res["history"][0]["jepa_loss"] > 0.0
-    assert res["history"][1]["jepa_loss"] == 0.0
+    assert res["history"][0]["jepa_loss"] == 0.0
+    assert res["history"][12]["jepa_loss"] > 0.0
+    assert res["history"][13]["jepa_loss"] == 0.0
     assert res["telemetry"]["emb_std"] >= 0.05
 
 
@@ -260,3 +266,139 @@ def test_evaluate_arms_returns_finite_losses():
         assert key in metrics
         assert math.isfinite(metrics[key])
         assert metrics[key] > 0.0
+
+
+def test_build_oversample_pool():
+    y = torch.tensor([0, 1, 2, 1, 3], dtype=torch.long)
+    assert build_oversample_pool(y, {1, 3}, oversample_factor=1) is None
+    assert build_oversample_pool(y, set(), oversample_factor=3) is None
+    assert build_oversample_pool(y, {99}, oversample_factor=3) is None
+
+    pool = build_oversample_pool(y, [1, 3], oversample_factor=3)
+    assert pool is not None
+    assert pool.dtype == torch.long
+    assert pool.ndim == 1
+    assert pool.tolist() == [0, 1, 2, 3, 4, 1, 3, 4, 1, 3, 4]
+
+
+def test_compute_hard_pair_loss():
+    device = torch.device("cpu")
+    assert build_hard_pair_lookup(4, None, device) is None
+    assert build_hard_pair_lookup(4, [(1, 1), (0, 5), (-1, 2)], device) is None
+
+    lookup = build_hard_pair_lookup(4, [(1, 3)], device)
+    assert lookup is not None
+    assert lookup.tolist() == [-1, 3, -1, 1]
+
+    logits = torch.tensor(
+        [
+            [2.0, 0.5, 0.1, 1.5],
+            [0.0, 1.0, 2.0, 0.0],
+            [0.2, 1.8, 0.1, 0.8],
+        ]
+    )
+    targets = torch.tensor([1, 2, 3], dtype=torch.long)
+
+    assert compute_hard_pair_loss(logits, targets, None) is None
+    assert compute_hard_pair_loss(logits[:1], torch.tensor([0]), lookup) is None
+
+    loss = compute_hard_pair_loss(logits, targets, lookup, margin=2.0)
+    assert loss is not None
+    expected = torch.stack(
+        [
+            F.softplus(torch.tensor(1.5 - 0.5 + 2.0)),
+            F.softplus(torch.tensor(1.8 - 0.8 + 2.0)),
+        ]
+    ).mean()
+    assert torch.allclose(loss, expected)
+
+
+def test_train_steps_with_sample_pool_and_hard_pairs():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=4, seed=37)
+    pool = build_oversample_pool(y, hard_class_ids={0, 1}, oversample_factor=3)
+    assert pool is not None
+    hard_pairs = [(0, 1), (2, 3)]
+    cfg = TrainConfig(total_steps=50, batch_size=16, lr=3e-3, seed=42)
+
+    torch.manual_seed(11)
+    model_a = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_a = train_steps(
+        model_a,
+        x,
+        y,
+        cfg,
+        sample_pool=pool,
+        hard_pairs=hard_pairs,
+        hard_pair_weight=0.25,
+        hard_pair_margin=2.0,
+    )
+
+    torch.manual_seed(11)
+    model_b = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_b = train_steps(
+        model_b,
+        x,
+        y,
+        cfg,
+        sample_pool=pool,
+        hard_pairs=hard_pairs,
+        hard_pair_weight=0.25,
+        hard_pair_margin=2.0,
+    )
+
+    torch.manual_seed(11)
+    model_no_pair = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_no_pair = train_steps(
+        model_no_pair,
+        x,
+        y,
+        cfg,
+        sample_pool=pool,
+        hard_pairs=hard_pairs,
+        hard_pair_weight=0.0,
+    )
+
+    assert res_a["final_loss"] == res_b["final_loss"]
+    assert res_a["final_loss"] < res_a["initial_loss"]
+    assert res_a["final_loss"] != res_no_pair["final_loss"]
+    assert math.isfinite(res_a["telemetry"]["emb_std"])
+
+
+def test_train_steps_eval_train_max_samples():
+    x, y = _synthetic_glyphs(n_classes=8, per_class=4, seed=41)
+    assert eval_subset_indices(32, None) is None
+    assert eval_subset_indices(32, 32) is None
+    assert eval_subset_indices(32, 64) is None
+    empty_idx = eval_subset_indices(32, 0)
+    assert empty_idx is not None and empty_idx.numel() == 0
+    sub_idx = eval_subset_indices(32, 8)
+    assert sub_idx is not None
+    assert torch.equal(sub_idx, torch.linspace(0, 31, steps=8).long())
+
+    cfg = TrainConfig(total_steps=10, batch_size=16, lr=3e-3, seed=42)
+
+    torch.manual_seed(17)
+    model_sub_a = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_sub_a = train_steps(model_sub_a, x, y, cfg, eval_train_max_samples=8)
+
+    torch.manual_seed(17)
+    model_sub_b = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_sub_b = train_steps(model_sub_b, x, y, cfg, eval_train_max_samples=8)
+
+    assert res_sub_a["final_loss"] == res_sub_b["final_loss"]
+    assert res_sub_a["final_acc"] == res_sub_b["final_acc"]
+    assert 0.0 <= res_sub_a["final_acc"] <= 1.0
+    assert math.isfinite(res_sub_a["final_loss"]) and res_sub_a["final_loss"] > 0.0
+
+    with torch.no_grad():
+        logits_sub, _ = model_sub_a(x[sub_idx])
+        expected_loss = float(F.cross_entropy(logits_sub, y[sub_idx]).item())
+        expected_acc = float((logits_sub.argmax(dim=-1) == y[sub_idx]).float().mean().item())
+    assert res_sub_a["final_loss"] == pytest.approx(expected_loss)
+    assert res_sub_a["final_acc"] == pytest.approx(expected_acc)
+
+    torch.manual_seed(17)
+    model_skip = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    res_skip = train_steps(model_skip, x, y, cfg, eval_train_max_samples=0)
+    assert res_skip["final_acc"] == 0.0
+    assert res_skip["final_loss"] == pytest.approx(res_skip["last_step_loss"])

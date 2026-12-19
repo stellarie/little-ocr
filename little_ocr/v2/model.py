@@ -49,6 +49,26 @@ class V2Config:
         return cls(**defaults)
 
     @classmethod
+    def nano_wide(cls, n_prototypes: int = 10000, ternary: bool = False, **kwargs) -> "V2Config":
+        defaults = dict(
+            img_size=32,
+            patch_size=6,
+            stride=4,
+            padding=1,
+            hidden=192,
+            n_heads=6,
+            n_layers=4,
+            ffn=384,
+            embed_dim=128,
+            n_prototypes=n_prototypes,
+            cos_scale=24.0,
+            ternary=ternary,
+            final_cls_only=True,
+        )
+        defaults.update(kwargs)
+        return cls(**defaults)
+
+    @classmethod
     def base(cls, n_prototypes: int = 10000, ternary: bool = False, **kwargs) -> "V2Config":
         defaults = dict(
             img_size=32,

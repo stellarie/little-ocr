@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from little_ocr.v2 import (
@@ -15,7 +16,7 @@ from little_ocr.v2 import (
 )
 
 
-@pytest.mark.parametrize("preset", ["nano", "base"])
+@pytest.mark.parametrize("preset", ["nano", "nano_wide", "base"])
 @pytest.mark.parametrize("ternary", [False, True])
 def test_forward_backward_shapes(preset: str, ternary: bool):
     torch.manual_seed(42)
@@ -36,7 +37,7 @@ def test_forward_backward_shapes(preset: str, ternary: bool):
         assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {name}"
 
 
-@pytest.mark.parametrize("preset", ["nano", "base"])
+@pytest.mark.parametrize("preset", ["nano", "nano_wide", "base"])
 @pytest.mark.parametrize("ternary", [False, True])
 def test_final_cls_only_equivalence(preset: str, ternary: bool):
     torch.manual_seed(7)
@@ -118,3 +119,20 @@ def test_estimate_bytes_nano_under_2mb():
         est["t2_backbone_bytes"] + est["fp32_backbone_bytes"] + est["q8_prototype_bytes"]
     )
     assert est["total_quantized_bytes"] < 2_000_000
+
+
+def test_estimate_bytes_nano_wide():
+    cfg = V2Config.nano_wide(n_prototypes=10000, ternary=True)
+    model = RecogniserV2(cfg)
+    est = model.estimate_bytes()
+
+    assert cfg.hidden == 192
+    assert cfg.n_heads == 6
+    assert cfg.ffn == 384
+    assert isinstance(model.embed_proj, nn.Linear)
+    assert est["t2_backbone_bytes"] < 600_000
+    assert est["q8_prototype_bytes"] == 10000 * 136
+    assert est["total_quantized_bytes"] == (
+        est["t2_backbone_bytes"] + est["fp32_backbone_bytes"] + est["q8_prototype_bytes"]
+    )
+    assert est["total_quantized_bytes"] < 2_500_000

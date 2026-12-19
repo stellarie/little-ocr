@@ -14,9 +14,11 @@ from little_ocr.v2.datasets import KMNIST_CHARS
 from little_ocr.v2.render import discover_cjk_fonts
 from little_ocr.v2.runtime import StandaloneRecogniser
 from little_ocr.v2.shootout import CJK_50_CHARS, filter_cjk_fonts, split_fonts
+from little_ocr.v2.taxonomy import MODULAR_PACK_NAMES, big5_level1_chars, gb2312_chars
 from little_ocr.v2.train_full import (
     REQUIRED_KANA_PUNCT_82,
     _get_font_cmap,
+    _make_v2_config,
     _select_training_chars,
     build_parser,
     main,
@@ -324,3 +326,69 @@ def test_train_full_cli_jepa_flags_and_summary(tmp_path: Path) -> None:
     assert summary["train_cfg"]["jepa_cross_view"] is False
     assert (out_dir / "little_ocr_v2_nano.locr").is_file()
     assert (out_dir / "pan_cjk.q8pack").is_file()
+
+
+def test_select_training_chars_9500_includes_gb2312_and_big5_and_nano_wide_cfg(
+    tmp_path: Path,
+) -> None:
+    cfg_nw = _make_v2_config("nano_wide", 10000, ternary=False)
+    assert cfg_nw.hidden == 192
+    assert cfg_nw.n_heads == 6
+    assert cfg_nw.ffn == 384
+    assert cfg_nw.embed_dim == 128
+    assert cfg_nw.n_prototypes == 10000
+
+    cjk_fonts = filter_cjk_fonts(discover_cjk_fonts())
+    train_fonts, val_fonts = split_fonts(cjk_fonts)
+    chars_9500 = _select_training_chars(9500, train_fonts, val_fonts, include_kana=True)
+    assert len(chars_9500) == 9500
+    vocab_set = set(chars_9500)
+
+    train_cmaps = [_get_font_cmap(f) for f in train_fonts]
+    val_cmaps = [_get_font_cmap(f) for f in val_fonts]
+    min_train = min(2, len(train_fonts))
+
+    def _supported(ch: str) -> bool:
+        cp = ord(ch)
+        return (
+            sum(1 for cmap in train_cmaps if cp in cmap) >= min_train
+            and sum(1 for cmap in val_cmaps if cp in cmap) >= 1
+        )
+
+    gb_supported = [ch for ch in gb2312_chars(level1_only=True) if _supported(ch)]
+    big5_supported = [ch for ch in big5_level1_chars() if _supported(ch)]
+    assert len(gb_supported) > 3500
+    assert len(big5_supported) > 5000
+    assert all(ch in vocab_set for ch in gb_supported)
+    assert all(ch in vocab_set for ch in big5_supported)
+
+    parser = build_parser()
+    parsed = parser.parse_args(["--arch", "nano_wide", "--qat-distill", "--modular-packs"])
+    assert parsed.arch == "nano_wide"
+    assert parsed.qat_distill is True
+    assert parsed.modular_packs is True
+
+    out_dir = tmp_path / "v2_nano_wide_distill"
+    summary = run_train_full(
+        arch="nano_wide",
+        n_classes=12,
+        fp32_steps=4,
+        qat_steps=4,
+        train_per_class=2,
+        val_per_class=1,
+        qat_distill=True,
+        kl_temp=3.0,
+        ema_decay=0.999,
+        modular_packs=True,
+        out_dir=out_dir,
+        bench_iters=2,
+    )
+    assert summary["arch"] == "nano_wide"
+    assert summary["train_cfg"]["qat_distill"] is True
+    assert "t2_teacher_cos" in summary["train_metrics"]
+    assert (out_dir / "little_ocr_v2_nano_wide.locr").is_file()
+    packs_meta = summary["exports"]["modular_packs"]
+    assert "jp_core" in packs_meta and "pan_cjk_10k" in packs_meta
+    for name in packs_meta:
+        assert name in MODULAR_PACK_NAMES
+        assert (out_dir / "packs" / f"{name}.q8pack").is_file()

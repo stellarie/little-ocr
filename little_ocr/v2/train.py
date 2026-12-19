@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -113,11 +114,158 @@ def compute_telemetry(
     }
 
 
+def format_duration(sec: float) -> str:
+    """Format elapsed or remaining seconds concisely for training logs."""
+    if sec >= 3600:
+        return f"{int(sec // 3600)}h{int((sec % 3600) // 60):02d}m"
+    if sec >= 60:
+        return f"{int(sec // 60)}m{int(sec % 60):02d}s"
+    return f"{sec:.0f}s"
+
+
+def build_oversample_pool(
+    y_train: torch.Tensor,
+    hard_class_ids: Sequence[int] | set[int],
+    oversample_factor: int = 1,
+) -> torch.Tensor | None:
+    """Return a 1D index pool repeating hard-class samples, or None if inactive."""
+    if oversample_factor <= 1 or not hard_class_ids:
+        return None
+    hard_set = {int(c) for c in hard_class_ids}
+    labels = y_train.detach().cpu().tolist()
+    hard_indices = [i for i, lbl in enumerate(labels) if int(lbl) in hard_set]
+    if not hard_indices:
+        return None
+    pool = list(range(len(labels))) + hard_indices * (oversample_factor - 1)
+    return torch.tensor(pool, dtype=torch.long)
+
+
+def build_hard_pair_lookup(
+    n_classes: int,
+    hard_pairs: Sequence[tuple[int, int]] | None,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Build a symmetric class->partner lookup tensor (-1 for unpaired classes)."""
+    if n_classes <= 0 or not hard_pairs:
+        return None
+    valid_pairs: list[tuple[int, int]] = []
+    for a, b in hard_pairs:
+        ia, ib = int(a), int(b)
+        if 0 <= ia < n_classes and 0 <= ib < n_classes and ia != ib:
+            valid_pairs.append((ia, ib))
+    if not valid_pairs:
+        return None
+    lookup = torch.full((n_classes,), -1, dtype=torch.long, device=device)
+    for ia, ib in valid_pairs:
+        lookup[ia] = ib
+        lookup[ib] = ia
+    return lookup
+
+
+def compute_hard_pair_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    pair_lookup: torch.Tensor | None,
+    margin: float = 2.0,
+) -> torch.Tensor | None:
+    """Compute softplus margin loss separating paired hard classes in a batch."""
+    if pair_lookup is None or targets.numel() == 0:
+        return None
+    partners = pair_lookup[targets]
+    mask = partners >= 0
+    if not bool(mask.any().item()):
+        return None
+    return F.softplus(logits[mask, partners[mask]] - logits[mask, targets[mask]] + margin).mean()
+
+
+def build_param_groups(
+    model: RecogniserV2,
+    lr: float,
+    backbone_lr: float | None = None,
+    freeze_backbone: bool = False,
+    extra_params: Sequence[torch.nn.Parameter] | None = None,
+) -> tuple[list[dict], list[torch.nn.Parameter], list[tuple[torch.nn.Parameter, bool]]]:
+    """Build optimizer param groups with optional backbone freeze or differential LR."""
+    head_param_ids = {id(p) for p in model.head.parameters()}
+    saved_requires_grad: list[tuple[torch.nn.Parameter, bool]] = []
+    extras = list(extra_params) if extra_params else []
+
+    if freeze_backbone:
+        for p in model.parameters():
+            if id(p) not in head_param_ids:
+                saved_requires_grad.append((p, p.requires_grad))
+                p.requires_grad_(False)
+        head_params = list(model.head.parameters()) + extras
+        param_groups = [{"params": head_params, "lr": lr, "_peak_lr": lr}]
+        return param_groups, head_params, saved_requires_grad
+
+    if backbone_lr is not None:
+        backbone_params = [p for p in model.parameters() if id(p) not in head_param_ids]
+        head_params = list(model.head.parameters()) + extras
+        param_groups = [
+            {"params": backbone_params, "lr": backbone_lr, "_peak_lr": backbone_lr},
+            {"params": head_params, "lr": lr, "_peak_lr": lr},
+        ]
+        return param_groups, backbone_params + head_params, saved_requires_grad
+
+    all_params = list(model.parameters()) + extras
+    param_groups = [{"params": all_params, "lr": lr, "_peak_lr": lr}]
+    return param_groups, all_params, saved_requires_grad
+
+
+def set_param_group_lrs(
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    total_steps: int,
+    base_lr: float,
+    warmup_frac: float = 0.05,
+    min_lr_frac: float = 0.10,
+) -> float:
+    """Update optimizer param group LRs with cosine warmup/decay and return base LR."""
+    lr = cosine_lr(
+        step,
+        total_steps,
+        base_lr,
+        warmup_frac=warmup_frac,
+        min_lr_frac=min_lr_frac,
+    )
+    for group in optimizer.param_groups:
+        peak_lr = float(group.get("_peak_lr", base_lr))
+        group["lr"] = (
+            lr
+            if peak_lr == base_lr
+            else cosine_lr(
+                step,
+                total_steps,
+                peak_lr,
+                warmup_frac=warmup_frac,
+                min_lr_frac=min_lr_frac,
+            )
+        )
+    return lr
+
+
+def eval_subset_indices(
+    n_samples: int, max_samples: int | None
+) -> torch.Tensor | None:
+    """Return deterministic subset indices for eval, None for full set, or empty tensor to skip."""
+    if max_samples is None or max_samples >= n_samples:
+        return None
+    if max_samples <= 0:
+        return torch.empty((0,), dtype=torch.long)
+    return torch.linspace(0, n_samples - 1, steps=max_samples).long()
+
+
 def train_steps(
     model: RecogniserV2,
     samples_x: torch.Tensor,
     samples_y: torch.Tensor,
     cfg: TrainConfig | None = None,
+    sample_pool: torch.Tensor | None = None,
+    hard_pairs: Sequence[tuple[int, int]] | None = None,
+    hard_pair_weight: float = 0.0,
+    hard_pair_margin: float = 2.0,
+    eval_train_max_samples: int | None = None,
 ) -> dict:
     """Deterministic PyTorch training loop with AdamW, cosine LR, and CosFace ramp."""
     cfg = cfg or TrainConfig()
@@ -138,40 +286,27 @@ def train_steps(
         with torch.no_grad():
             torch.nn.init.eye_(predictor.weight)
 
-    head_param_ids = {id(p) for p in model.head.parameters()}
-    saved_requires_grad: list[tuple[torch.nn.Parameter, bool]] = []
-    if cfg.freeze_backbone:
-        for p in model.parameters():
-            if id(p) not in head_param_ids:
-                saved_requires_grad.append((p, p.requires_grad))
-                p.requires_grad_(False)
-        head_params = list(model.head.parameters())
-        if predictor is not None:
-            head_params.extend(predictor.parameters())
-        param_groups: list[dict] = [{"params": head_params, "lr": cfg.lr, "_peak_lr": cfg.lr}]
-        trainable_params = head_params
-    elif cfg.backbone_lr is not None:
-        backbone_params = [p for p in model.parameters() if id(p) not in head_param_ids]
-        head_params = list(model.head.parameters())
-        if predictor is not None:
-            head_params.extend(predictor.parameters())
-        param_groups = [
-            {"params": backbone_params, "lr": cfg.backbone_lr, "_peak_lr": cfg.backbone_lr},
-            {"params": head_params, "lr": cfg.lr, "_peak_lr": cfg.lr},
-        ]
-        trainable_params = backbone_params + head_params
-    else:
-        all_params = list(model.parameters())
-        if predictor is not None:
-            all_params.extend(predictor.parameters())
-        param_groups = [{"params": all_params, "lr": cfg.lr, "_peak_lr": cfg.lr}]
-        trainable_params = all_params
+    extra_params = list(predictor.parameters()) if predictor is not None else None
+    param_groups, trainable_params, saved_requires_grad = build_param_groups(
+        model,
+        lr=cfg.lr,
+        backbone_lr=cfg.backbone_lr,
+        freeze_backbone=cfg.freeze_backbone,
+        extra_params=extra_params,
+    )
 
     optimizer = torch.optim.AdamW(
         param_groups,
         lr=cfg.lr,
         weight_decay=cfg.weight_decay,
         betas=cfg.betas,
+    )
+
+    n_classes = int(model.head.weight.shape[0])
+    pair_lookup = (
+        build_hard_pair_lookup(n_classes, hard_pairs, device)
+        if hard_pair_weight > 0.0 and hard_pairs
+        else None
     )
 
     model.train()
@@ -196,42 +331,42 @@ def train_steps(
             class_to_indices.setdefault(int(label), []).append(sample_idx)
 
     jepa_every = max(1, int(cfg.jepa_every))
+    jepa_start = int(0.15 * cfg.total_steps)
+    jepa_ramp_steps = max(1, int(0.15 * cfg.total_steps))
     telemetry_every = max(1, int(cfg.telemetry_every))
 
     try:
         for step in range(cfg.total_steps):
-            run_jepa_step = use_jepa and (
-                step % jepa_every == 0 or step == cfg.total_steps - 1
+            if not use_jepa or step < jepa_start:
+                jepa_scale = 0.0
+            else:
+                jepa_scale = min(1.0, (step - jepa_start + 1) / jepa_ramp_steps)
+            run_jepa_step = (
+                use_jepa
+                and jepa_scale > 0.0
+                and (step % jepa_every == 0 or step == cfg.total_steps - 1)
             )
             if batch_size == n_samples:
                 idx_cpu: list[int] | None = list(range(n_samples)) if run_jepa_step else None
                 bx, by = samples_x, samples_y
             else:
-                idx_t = torch.randint(0, n_samples, (batch_size,), generator=gen)
+                if sample_pool is not None:
+                    pool_idx = torch.randint(0, sample_pool.shape[0], (batch_size,), generator=gen)
+                    idx_t = sample_pool[pool_idx.to(sample_pool.device)]
+                else:
+                    idx_t = torch.randint(0, n_samples, (batch_size,), generator=gen)
                 idx_cpu = idx_t.tolist() if run_jepa_step else None
                 idx = idx_t.to(device)
                 bx, by = samples_x[idx], samples_y[idx]
 
-            lr = cosine_lr(
+            lr = set_param_group_lrs(
+                optimizer,
                 step,
                 cfg.total_steps,
                 cfg.lr,
                 warmup_frac=cfg.warmup_frac,
                 min_lr_frac=cfg.min_lr_frac,
             )
-            for group in optimizer.param_groups:
-                peak_lr = float(group.get("_peak_lr", cfg.lr))
-                group["lr"] = (
-                    lr
-                    if peak_lr == cfg.lr
-                    else cosine_lr(
-                        step,
-                        cfg.total_steps,
-                        peak_lr,
-                        warmup_frac=cfg.warmup_frac,
-                        min_lr_frac=cfg.min_lr_frac,
-                    )
-                )
 
             margin = cosface_margin(
                 step,
@@ -278,12 +413,6 @@ def train_steps(
                 with torch.no_grad():
                     z_target = model.encode(bx_target)
                 jepa_loss = (1.0 - (z_pred * z_target).sum(dim=-1)).mean()
-                jepa_start = int(0.15 * cfg.total_steps)
-                ramp_steps = max(1, int(0.15 * cfg.total_steps))
-                if step < jepa_start:
-                    jepa_scale = 0.0
-                else:
-                    jepa_scale = min(1.0, (step - jepa_start + 1) / ramp_steps)
                 var_loss = F.relu(0.08 - emb.std(dim=0, unbiased=False)).mean()
                 loss = (
                     ce_loss
@@ -299,6 +428,12 @@ def train_steps(
             else:
                 loss = ce_loss
                 step_jepa_loss = 0.0
+            if hard_pair_weight > 0.0 and pair_lookup is not None:
+                pair_loss = compute_hard_pair_loss(
+                    logits, by, pair_lookup, margin=hard_pair_margin
+                )
+                if pair_loss is not None:
+                    loss = loss + hard_pair_weight * pair_loss
             if not torch.isfinite(loss):
                 raise RuntimeError(
                     f"Non-finite training loss at step {step}: {float(loss.item())}"
@@ -344,13 +479,6 @@ def train_steps(
                 rem_sec = (elapsed / done) * (cfg.total_steps - done)
                 ep = (done * batch_size) / max(n_samples, 1)
 
-                def _fmt_sec(sec: float) -> str:
-                    if sec >= 3600:
-                        return f"{int(sec // 3600)}h{int((sec % 3600) // 60):02d}m"
-                    if sec >= 60:
-                        return f"{int(sec // 60)}m{int(sec % 60):02d}s"
-                    return f"{sec:.0f}s"
-
                 prefix = cfg.log_prefix or "train"
                 jepa_display = ema_jepa if ema_jepa is not None else step_jepa_loss
                 jepa_part = f" | jepa {jepa_display:.4f}" if use_jepa else ""
@@ -364,7 +492,7 @@ def train_steps(
                     f"loss {step_loss:.4f} (ema {ema_loss:.4f}){jepa_part} | "
                     f"acc {ema_acc * 100:.1f}% | lr {lr:.2e} | m {margin:.3f} | "
                     f"std {last_telemetry['emb_std']:.4f} | gn {grad_norm:.2f}{z_part} | "
-                    f"{sps:.0f} smp/s | elap {_fmt_sec(elapsed)} | eta {_fmt_sec(rem_sec)}",
+                    f"{sps:.0f} smp/s | elap {format_duration(elapsed)} | eta {format_duration(rem_sec)}",
                     flush=True,
                 )
     finally:
@@ -372,19 +500,32 @@ def train_steps(
             p.requires_grad_(orig_req_grad)
 
     model.eval()
-    eval_bs = 256
-    total_loss = 0.0
-    total_correct = 0
-    with torch.no_grad():
-        for start in range(0, n_samples, eval_bs):
-            end = min(start + eval_bs, n_samples)
-            bx = samples_x[start:end]
-            by = samples_y[start:end]
-            logits, _ = model(bx)
-            total_loss += float(F.cross_entropy(logits, by, reduction="sum").item())
-            total_correct += int((logits.argmax(dim=-1) == by).sum().item())
-    final_loss = total_loss / max(n_samples, 1)
-    final_acc = total_correct / max(n_samples, 1)
+    eval_idx = eval_subset_indices(n_samples, eval_train_max_samples)
+    if eval_idx is not None and eval_idx.numel() == 0:
+        final_loss = last_step_loss
+        final_acc = 0.0
+    else:
+        if eval_idx is not None:
+            idx_dev = eval_idx.to(device)
+            x_eval = samples_x[idx_dev]
+            y_eval = samples_y[idx_dev]
+        else:
+            x_eval = samples_x
+            y_eval = samples_y
+        n_eval = int(x_eval.shape[0])
+        eval_bs = 256
+        total_loss = 0.0
+        total_correct = 0
+        with torch.no_grad():
+            for start in range(0, n_eval, eval_bs):
+                end = min(start + eval_bs, n_eval)
+                bx = x_eval[start:end]
+                by = y_eval[start:end]
+                logits, _ = model(bx)
+                total_loss += float(F.cross_entropy(logits, by, reduction="sum").item())
+                total_correct += int((logits.argmax(dim=-1) == by).sum().item())
+        final_loss = total_loss / max(n_eval, 1)
+        final_acc = total_correct / max(n_eval, 1)
 
     return {
         "initial_loss": initial_loss,

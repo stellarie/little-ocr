@@ -8,14 +8,18 @@ import numpy as np
 import torch
 
 from little_ocr.v2.curriculum import (
+    HARD_CONFUSION_PAIRS,
+    build_parser,
     expand_head_with_minted,
     mint_new_prototypes,
     run_curriculum_10k,
 )
+from little_ocr.v2.export import export_q8pack
 from little_ocr.v2.model import RecogniserV2, V2Config
 from little_ocr.v2.render import discover_cjk_fonts
 from little_ocr.v2.runtime import StandaloneRecogniser
 from little_ocr.v2.shootout import CJK_50_CHARS, filter_cjk_fonts, split_fonts
+from little_ocr.v2.taxonomy import MODULAR_PACK_NAMES, PrototypeEntry, VocabPack, infer_script_id
 from little_ocr.v2.train_full import _get_font_cmap, run_train_full
 
 
@@ -117,6 +121,11 @@ def test_curriculum_10k_smoke_8_to_12(tmp_path: Path) -> None:
         for metric in ("fp32_acc", "t2_acc", "q8_acc", "fp32_loss", "t2_loss", "q8_loss"):
             assert metric in arms and math.isfinite(arms[metric])
 
+    tm = summary["train_metrics"]
+    assert tm["qat_distill"] is True
+    assert math.isfinite(tm["qat_teacher_student_cos"])
+    assert tm["qat_ema_updates"] == 3
+
     locr_path = out_dir / "little_ocr_v2_nano.locr"
     q8pack_path = out_dir / "pan_cjk.q8pack"
     assert locr_path.is_file() and locr_path.stat().st_size > 0
@@ -131,3 +140,89 @@ def test_curriculum_10k_smoke_8_to_12(tmp_path: Path) -> None:
     assert len(preds) == 3
     for pred in preds:
         assert math.isfinite(pred["score"])
+
+
+def test_curriculum_nano_wide_hard_pairs_and_modular_packs(tmp_path: Path) -> None:
+    parser = build_parser()
+    defaults = parser.parse_args(["--base-dir", str(tmp_path)])
+    assert defaults.train_per_class == 30
+    assert defaults.vertical_p == 0.25
+    assert defaults.jepa_cross_view is True
+    assert defaults.qat_distill is True
+    assert defaults.kl_temp == 3.0
+    assert defaults.ema_decay == 0.999
+    assert defaults.hard_extra_per_char == 60
+    assert defaults.hard_oversample_factor == 4
+    assert defaults.hard_pair_weight == 0.5
+    assert defaults.hard_pair_margin == 2.0
+    assert defaults.modular_packs is True
+
+    base_chars = ("」", "亅", "ぺ", "べ", "ー", "一", "中", "国")
+    base_dir = tmp_path / "base_nano_wide"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(7)
+    base_model = RecogniserV2(V2Config.nano_wide(n_prototypes=len(base_chars), ternary=False))
+    torch.save(base_model.state_dict(), base_dir / "fp32.pt")
+    base_pack = VocabPack(
+        name="pan_cjk",
+        entries=[
+            PrototypeEntry(
+                prototype_id=i,
+                character_id=ord(ch),
+                char=ch,
+                script_id=infer_script_id(ch),
+                pack_name="pan_cjk",
+            )
+            for i, ch in enumerate(base_chars)
+        ],
+    )
+    export_q8pack(base_model.head.weight, base_pack, base_dir / "pan_cjk.q8pack")
+
+    out_dir = tmp_path / "curriculum_nano_wide"
+    summary = run_curriculum_10k(
+        base_dir=base_dir,
+        target_classes=12,
+        mint_per_char=2,
+        train_per_class=2,
+        val_per_class=2,
+        head_steps=3,
+        joint_steps=3,
+        qat_steps=3,
+        batch_size=8,
+        num_threads=4,
+        hard_extra_per_char=3,
+        hard_oversample_factor=4,
+        hard_pair_weight=0.5,
+        hard_pair_margin=2.0,
+        modular_packs=True,
+        out_dir=out_dir,
+        log_every=0,
+        seed=42,
+        bench_iters=2,
+    )
+
+    assert summary["arch"] == "nano_wide"
+    assert summary["n_base_classes"] == 8
+    assert summary["n_classes"] == 12
+    assert summary["hard_focus"]["extra_samples"] == 6 * 3
+    assert summary["train_samples"] == 12 * 2 + 6 * 3
+    # 6 hard classes each have (2 + 3) = 5 samples -> 30 hard samples repeated (4 - 1) = 3x extra
+    assert summary["hard_focus"]["pool_size"] == summary["train_samples"] + 30 * 3
+    assert len(summary["hard_focus"]["active_pairs"]) == len(HARD_CONFUSION_PAIRS)
+
+    hard_val = summary["hard_pairs_val"]
+    for a, b in HARD_CONFUSION_PAIRS:
+        key = f"{a}/{b}"
+        assert key in hard_val
+        entry = hard_val[key]
+        assert entry["n_samples"] == 4
+        for metric in ("fp32_acc", "t2_acc", "fp32_confusion_rate", "t2_confusion_rate"):
+            assert math.isfinite(entry[metric])
+
+    locr_path = out_dir / "little_ocr_v2_nano_wide.locr"
+    assert locr_path.is_file() and locr_path.stat().st_size > 0
+    packs_meta = summary["exports"]["modular_packs"]
+    assert set(packs_meta.keys()) == set(MODULAR_PACK_NAMES)
+    for pack_name in MODULAR_PACK_NAMES:
+        pack_file = out_dir / "packs" / f"{pack_name}.q8pack"
+        assert pack_file.is_file() and pack_file.stat().st_size > 0
