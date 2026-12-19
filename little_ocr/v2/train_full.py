@@ -589,6 +589,7 @@ def run_train_full(
         lr=lr,
         batch_size=batch_size,
         total_steps=fp32_steps,
+        margin_delay_frac=0.15,
         seed=seed,
         log_every=log_every,
         log_prefix="fp32",

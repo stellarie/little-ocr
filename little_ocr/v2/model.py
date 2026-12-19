@@ -243,7 +243,7 @@ class RecogniserV2(nn.Module):
             nn.init.normal_(blk.mlp.gate_up.weight, std=std)
             nn.init.normal_(blk.mlp.down.weight, std=resid_std)
         if isinstance(self.embed_proj, nn.Linear):
-            nn.init.normal_(self.embed_proj.weight, std=std)
+            nn.init.orthogonal_(self.embed_proj.weight)
         nn.init.normal_(self.head.weight, std=std)
 
     def patchify(self, x: torch.Tensor) -> torch.Tensor:
