@@ -13,7 +13,7 @@ from little_ocr.det.export import load_ldet
 from little_ocr.det.loss import DetLoss
 from little_ocr.det.model import LittleDet
 from little_ocr.det.synth import SynthConfig, SynthDetDataset
-from little_ocr.det.train import DetTrainConfig, train_detector
+from little_ocr.det.train import DetTrainConfig, compare_q8_vs_t2, train_detector
 
 
 def test_det_loss_finite_and_backward() -> None:
@@ -97,6 +97,9 @@ def test_train_detector_smoke_q8_and_t2(tmp_path: Path, quant_mode: str) -> None
         seed=7,
         val_samples=4,
         out_dir=str(out_dir),
+        log_every=1,
+        eval_every=1,
+        bench_iters=0,
     )
 
     summary = train_detector(cfg)
@@ -117,3 +120,92 @@ def test_train_detector_smoke_q8_and_t2(tmp_path: Path, quant_mode: str) -> None
     assert loaded["config"]["quant_mode"] == quant_mode
     assert loaded["fp32_metrics"] is not None
     assert loaded["quant_metrics"] is not None
+
+    metrics_path = out_dir / "metrics.jsonl"
+    assert metrics_path.is_file()
+    records = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    events = {r["event"] for r in records}
+    assert {"train_step", "val_eval", "export_verify"} <= events
+
+    train_records = [r for r in records if r["event"] == "train_step"]
+    assert len(train_records) == 4
+    expected_train_keys = {
+        "event",
+        "phase",
+        "step",
+        "total_steps",
+        "lr",
+        "loss",
+        "loss_mask",
+        "loss_kernel",
+        "loss_orient",
+        "grad_norm",
+        "step_ms",
+        "samples_per_sec",
+        "elapsed_s",
+        "eta_s",
+    }
+    for rec in train_records:
+        assert expected_train_keys <= set(rec.keys())
+
+    val_records = [r for r in records if r["event"] == "val_eval"]
+    assert len(val_records) >= 2
+    for rec in val_records:
+        assert {"event", "phase", "step", "metrics"} <= set(rec.keys())
+
+    export_records = [r for r in records if r["event"] == "export_verify"]
+    assert len(export_records) == 1
+    exp = export_records[0]
+    assert exp["quant_mode"] == quant_mode
+    assert exp["ldet_bytes"] > 0
+    assert exp["parity_max_abs_diff"] >= 0.0
+    assert "unpacked_weights_bytes" in exp["memory_bytes"]
+    assert exp["benchmark"] == {}
+
+
+def test_compare_q8_vs_t2_smoke(tmp_path: Path) -> None:
+    out_dir = tmp_path / "shootout"
+    cfg = DetTrainConfig(
+        out_stride=2,
+        fp32_steps=2,
+        qat_steps=2,
+        batch_size=2,
+        width=128,
+        height=64,
+        seed=11,
+        val_samples=4,
+        out_dir=str(out_dir),
+        log_every=1,
+        eval_every=2,
+        bench_iters=0,
+    )
+
+    result = compare_q8_vs_t2(cfg)
+
+    shootout_path = out_dir / "shootout_summary.json"
+    assert shootout_path.is_file()
+    shootout = json.loads(shootout_path.read_text(encoding="utf-8"))
+
+    assert (out_dir / "q8" / "det_q8.ldet").is_file()
+    assert (out_dir / "t2" / "det_t2.ldet").is_file()
+    assert shootout["winner"] in ("q8", "t2")
+    assert "FP32" in shootout["table"]
+    assert "q8" in shootout["table"]
+    assert "t2" in shootout["table"]
+
+    for variant in ("q8", "t2"):
+        v = shootout[variant]
+        assert set(v["deltas_vs_fp32"].keys()) == {
+            "delta_mask_dice",
+            "delta_kernel_dice",
+            "delta_orient_mae_deg",
+        }
+        assert v["verify"]["ldet_bytes"] > 0
+        assert v["verify"]["parity_max_abs_diff"] >= 0.0
+        assert "unpacked_weights_bytes" in v["verify"]["memory_bytes"]
+
+    assert result["shootout"]["winner"] == shootout["winner"]
