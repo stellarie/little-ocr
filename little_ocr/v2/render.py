@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -49,6 +50,11 @@ class AugmentConfig:
     blur_p: float = 0.25
     noise_std: float = 6.0
     outline_p: float = 0.15
+    lowres_p: float = 0.25
+    lowres_min_px: int = 14
+    lowres_max_px: int = 18
+    jpeg_p: float = 0.20
+    jpeg_quality_range: tuple[int, int] = (45, 85)
     em_framing: bool = True
     jitter_px: float = 1.0
     vn_profile_probs: dict[str, float] | None = field(
@@ -275,6 +281,42 @@ def _composite_vn(
     return np.asarray(downsampled, dtype=np.uint8)
 
 
+def _apply_post_degradations(
+    arr: np.ndarray,
+    size: int,
+    cfg: AugmentConfig,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Apply optional 14-18 px low-res downscale/upscale and in-memory JPEG round-trip."""
+    out = arr
+    if cfg.lowres_p > 0.0 and float(rng.random()) < cfg.lowres_p:
+        lo = max(1, min(int(cfg.lowres_min_px), int(cfg.lowres_max_px)))
+        hi = max(lo, max(int(cfg.lowres_min_px), int(cfg.lowres_max_px)))
+        small = int(rng.integers(lo, hi + 1))
+        down_resample = (
+            Image.Resampling.BOX if float(rng.random()) < 0.5 else Image.Resampling.BILINEAR
+        )
+        up_resample = (
+            Image.Resampling.BICUBIC if float(rng.random()) < 0.5 else Image.Resampling.BILINEAR
+        )
+        img = Image.fromarray(out, mode="L")
+        img = img.resize((small, small), down_resample).resize((size, size), up_resample)
+        out = np.asarray(img, dtype=np.uint8)
+
+    if cfg.jpeg_p > 0.0 and float(rng.random()) < cfg.jpeg_p:
+        q_lo, q_hi = cfg.jpeg_quality_range
+        q_min = max(1, min(int(q_lo), int(q_hi)))
+        q_max = min(95, max(q_min, int(q_hi)))
+        quality = int(rng.integers(q_min, q_max + 1))
+        buf = io.BytesIO()
+        Image.fromarray(out, mode="L").save(buf, format="JPEG", quality=quality)
+        buf.seek(0)
+        with Image.open(buf) as decoded:
+            out = np.asarray(decoded.convert("L"), dtype=np.uint8)
+
+    return out
+
+
 def render_glyph(
     char: str,
     font_path: str | Path | None,
@@ -313,7 +355,8 @@ def render_glyph(
     if cfg.vn_profile_probs:
         profile = _sample_vn_profile(cfg.vn_profile_probs, rng)
         if profile == "vn_composite":
-            return _composite_vn(canvas, size=size, scale=scale, rng=rng)
+            out = _composite_vn(canvas, size=size, scale=scale, rng=rng)
+            return _apply_post_degradations(out, size=size, cfg=cfg, rng=rng)
         if profile in ("clean_bow", "clean_wob"):
             downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
             arr = np.asarray(downsampled, dtype=np.float32)
@@ -328,7 +371,8 @@ def render_glyph(
             arr = 255.0 - arr
         if cfg.noise_std > 0.0:
             arr = arr + rng.normal(0.0, cfg.noise_std, size=arr.shape).astype(np.float32)
-        return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+        out = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+        return _apply_post_degradations(out, size=size, cfg=cfg, rng=rng)
 
     # Legacy independent-op mode when vn_profile_probs is None or empty.
     canvas = _apply_mild_ops(canvas, cfg, rng)
@@ -341,7 +385,8 @@ def render_glyph(
     if cfg.noise_std > 0.0:
         arr = arr + rng.normal(0.0, cfg.noise_std, size=arr.shape).astype(np.float32)
 
-    return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+    out = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+    return _apply_post_degradations(out, size=size, cfg=cfg, rng=rng)
 
 
 def _scan_font_dir(directory: Path) -> list[str]:

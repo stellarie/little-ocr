@@ -55,6 +55,7 @@ _CJK_FONT_HINTS: tuple[str, ...] = (
     "noto",
     "sourcehan",
     "biz-ud",
+    "bizud",
     "uddigi",
     "hg",
     "ipa",

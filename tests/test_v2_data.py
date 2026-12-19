@@ -17,6 +17,7 @@ from little_ocr.v2.render import (
     map_vertical_punct,
     render_glyph,
 )
+from little_ocr.v2.shootout import filter_cjk_fonts, split_fonts
 from little_ocr.v2.taxonomy import PrototypeEntry, TaxonomyRegistry, VocabPack
 
 
@@ -85,6 +86,8 @@ def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
         blur_p=0.0,
         noise_std=0.0,
         outline_p=0.0,
+        lowres_p=0.0,
+        jpeg_p=0.0,
         vn_profile_probs=None,
     )
     cfg_light_erode = AugmentConfig(
@@ -94,6 +97,8 @@ def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
         blur_p=0.0,
         noise_std=0.0,
         outline_p=0.0,
+        lowres_p=0.0,
+        jpeg_p=0.0,
         vn_profile_probs=None,
     )
     cfg_dark_dilate = AugmentConfig(
@@ -103,6 +108,8 @@ def test_render_glyph_shape_dtype_and_independent_polarity_stroke() -> None:
         blur_p=0.0,
         noise_std=0.0,
         outline_p=0.0,
+        lowres_p=0.0,
+        jpeg_p=0.0,
         vn_profile_probs=None,
     )
 
@@ -266,3 +273,63 @@ def test_discover_cjk_fonts_custom_and_repo_data_fonts(tmp_path: Path) -> None:
         if repo_files:
             default_found = set(discover_cjk_fonts())
             assert repo_files.issubset(default_found)
+
+
+def test_lowres_and_jpeg_augmentations_deterministic_and_clean_profiles_untouched() -> None:
+    font_path = _pick_cjk_font()
+    base_kwargs = dict(
+        invert_p=0.0,
+        stroke_ops=("none",),
+        max_rotation_deg=0.0,
+        blur_p=0.0,
+        noise_std=0.0,
+        outline_p=0.0,
+        jitter_px=0.0,
+        vn_profile_probs={"mild_wob": 1.0},
+    )
+    cfg_none = AugmentConfig(lowres_p=0.0, jpeg_p=0.0, **base_kwargs)
+    cfg_lowres = AugmentConfig(
+        lowres_p=1.0, lowres_min_px=14, lowres_max_px=18, jpeg_p=0.0, **base_kwargs
+    )
+    cfg_jpeg = AugmentConfig(
+        lowres_p=0.0, jpeg_p=1.0, jpeg_quality_range=(45, 55), **base_kwargs
+    )
+
+    img_none = render_glyph("電", font_path=font_path, size=32, cfg=cfg_none, rng=np.random.default_rng(11))
+    img_lowres_1 = render_glyph("電", font_path=font_path, size=32, cfg=cfg_lowres, rng=np.random.default_rng(11))
+    img_lowres_2 = render_glyph("電", font_path=font_path, size=32, cfg=cfg_lowres, rng=np.random.default_rng(11))
+    img_jpeg_1 = render_glyph("電", font_path=font_path, size=32, cfg=cfg_jpeg, rng=np.random.default_rng(11))
+    img_jpeg_2 = render_glyph("電", font_path=font_path, size=32, cfg=cfg_jpeg, rng=np.random.default_rng(11))
+
+    assert img_lowres_1.shape == (32, 32) and img_lowres_1.dtype == np.uint8
+    assert img_jpeg_1.shape == (32, 32) and img_jpeg_1.dtype == np.uint8
+    assert np.array_equal(img_lowres_1, img_lowres_2)
+    assert np.array_equal(img_jpeg_1, img_jpeg_2)
+    assert not np.array_equal(img_none, img_lowres_1)
+    assert not np.array_equal(img_none, img_jpeg_1)
+
+    # Clean profiles must remain untouched even when lowres_p=1.0 and jpeg_p=1.0.
+    cfg_clean_off = AugmentConfig(
+        jitter_px=0.0, lowres_p=0.0, jpeg_p=0.0, vn_profile_probs={"clean_bow": 1.0}
+    )
+    cfg_clean_on = AugmentConfig(
+        jitter_px=0.0, lowres_p=1.0, jpeg_p=1.0, vn_profile_probs={"clean_bow": 1.0}
+    )
+    clean_off = render_glyph("電", font_path=font_path, size=32, cfg=cfg_clean_off, rng=np.random.default_rng(11))
+    clean_on = render_glyph("電", font_path=font_path, size=32, cfg=cfg_clean_on, rng=np.random.default_rng(11))
+    assert np.array_equal(clean_off, clean_on)
+
+
+def test_mincho_serif_fonts_present_in_train_and_val_splits() -> None:
+    mincho_tokens = ("mincho", "serif", "kaisei", "simsun", "yumin", "mingliu", "batang")
+    cjk_fonts = filter_cjk_fonts(discover_cjk_fonts())
+    train_fonts, val_fonts = split_fonts(cjk_fonts)
+
+    train_mincho = [
+        Path(f).name for f in train_fonts if any(tok in Path(f).name.lower() for tok in mincho_tokens)
+    ]
+    val_mincho = [
+        Path(f).name for f in val_fonts if any(tok in Path(f).name.lower() for tok in mincho_tokens)
+    ]
+    assert len(train_mincho) >= 3, f"Expected >=3 Mincho/serif fonts in train_fonts, got {train_mincho}"
+    assert len(val_mincho) >= 1, f"Expected >=1 Mincho/serif font in val_fonts, got {val_mincho}"
