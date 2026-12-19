@@ -243,3 +243,26 @@ def test_vn_composite_profile_bright_foreground_on_dark_background() -> None:
     assert img.dtype == np.uint8
     assert float(img.mean()) < 140.0
     assert int(img.max()) - int(img.min()) > 100
+
+
+def test_discover_cjk_fonts_custom_and_repo_data_fonts(tmp_path: Path) -> None:
+    custom_dir = tmp_path / "my_fonts"
+    custom_dir.mkdir()
+    fake_ttf = custom_dir / "SampleCJK.ttf"
+    fake_ttf.write_bytes(b"")
+    ignored = custom_dir / "readme.txt"
+    ignored.write_text("not a font", encoding="utf-8")
+
+    custom_found = discover_cjk_fonts(font_dirs=[custom_dir])
+    assert custom_found == [str(fake_ttf)]
+
+    repo_fonts_dir = Path(__file__).resolve().parents[1] / "data" / "fonts"
+    if repo_fonts_dir.is_dir():
+        repo_files = {
+            str(p)
+            for p in repo_fonts_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".ttf", ".otf", ".ttc")
+        }
+        if repo_files:
+            default_found = set(discover_cjk_fonts())
+            assert repo_files.issubset(default_found)

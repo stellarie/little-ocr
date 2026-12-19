@@ -348,6 +348,8 @@ def run_train_full(
     kuzushiji_dir: str | Path | None = None,
     glyph_atlas_dir: str | Path | None = None,
     glyph_atlas_max_per_char: int = 30,
+    kuzushiji_parquet_dir: str | Path | None = None,
+    kuzushiji_parquet_max_per_char: int = 15,
     kmnist_dir: str | Path | None = None,
     kmnist_max_per_char: int = 200,
     out_dir: str | Path = "runs/v2_full",
@@ -480,6 +482,44 @@ def run_train_full(
                     char_to_idx,
                 )
 
+    kuzushiji_parquet_info: dict[str, Any] = {
+        "enabled": False,
+        "dir": str(kuzushiji_parquet_dir) if kuzushiji_parquet_dir is not None else None,
+        "max_per_char": kuzushiji_parquet_max_per_char,
+        "matched_train": 0,
+        "matched_val": 0,
+    }
+    x_kp_val: torch.Tensor | None = None
+    y_kp_val: torch.Tensor | None = None
+
+    if kuzushiji_parquet_dir is not None and Path(kuzushiji_parquet_dir).exists():
+        kp_imgs, kp_chars, kp_docs, _ = load_glyph_atlas_parquet(
+            kuzushiji_parquet_dir,
+            target_chars=set(char_to_idx.keys()),
+            max_per_char=kuzushiji_parquet_max_per_char,
+            size=32,
+        )
+        if len(kp_chars) > 0:
+            tr_idx, va_idx = _split_indices_by_source_doc(kp_docs, val_ratio=0.15, seed=seed)
+            kuzushiji_parquet_info["enabled"] = True
+            kuzushiji_parquet_info["matched_train"] = len(tr_idx)
+            kuzushiji_parquet_info["matched_val"] = len(va_idx)
+
+            if tr_idx:
+                xkp_tr, ykp_tr = _u8_to_model_tensors(
+                    kp_imgs[tr_idx],
+                    [kp_chars[i] for i in tr_idx],
+                    char_to_idx,
+                )
+                x_train = torch.cat([x_train, xkp_tr], dim=0)
+                y_train = torch.cat([y_train, ykp_tr], dim=0)
+            if va_idx:
+                x_kp_val, y_kp_val = _u8_to_model_tensors(
+                    kp_imgs[va_idx],
+                    [kp_chars[i] for i in va_idx],
+                    char_to_idx,
+                )
+
     kmnist_info: dict[str, Any] = {
         "enabled": False,
         "dir": str(kmnist_dir) if kmnist_dir is not None else None,
@@ -538,6 +578,9 @@ def run_train_full(
     if x_ga_val is not None and y_ga_val is not None:
         x_ga_val = x_ga_val.to(device)
         y_ga_val = y_ga_val.to(device)
+    if x_kp_val is not None and y_kp_val is not None:
+        x_kp_val = x_kp_val.to(device)
+        y_kp_val = y_kp_val.to(device)
     if x_kmnist_val is not None and y_kmnist_val is not None:
         x_kmnist_val = x_kmnist_val.to(device)
         y_kmnist_val = y_kmnist_val.to(device)
@@ -655,6 +698,9 @@ def run_train_full(
     val_arms_glyph_atlas: dict[str, float] | None = None
     if x_ga_val is not None and y_ga_val is not None:
         val_arms_glyph_atlas = evaluate_arms(model_fp32, model_t2, x_ga_val, y_ga_val)
+    val_arms_kuzushiji_parquet: dict[str, float] | None = None
+    if x_kp_val is not None and y_kp_val is not None:
+        val_arms_kuzushiji_parquet = evaluate_arms(model_fp32, model_t2, x_kp_val, y_kp_val)
     val_arms_kmnist: dict[str, float] | None = None
     if x_kmnist_val is not None and y_kmnist_val is not None:
         val_arms_kmnist = evaluate_arms(model_fp32, model_t2, x_kmnist_val, y_kmnist_val)
@@ -720,6 +766,7 @@ def run_train_full(
         "val_fonts": [Path(f).name for f in val_fonts],
         "kuzushiji": kuzu_info,
         "glyph_atlas": glyph_atlas_info,
+        "kuzushiji_parquet": kuzushiji_parquet_info,
         "kmnist": kmnist_info,
         "train_cfg": {
             "fp32_steps": fp32_steps,
@@ -788,6 +835,10 @@ def run_train_full(
         summary["val_arms_glyph_atlas"] = {
             k: round(v, 4) for k, v in val_arms_glyph_atlas.items()
         }
+    if val_arms_kuzushiji_parquet is not None:
+        summary["val_arms_kuzushiji_parquet"] = {
+            k: round(v, 4) for k, v in val_arms_kuzushiji_parquet.items()
+        }
     if val_arms_kmnist is not None:
         summary["val_arms_kmnist"] = {
             k: round(v, 4) for k, v in val_arms_kmnist.items()
@@ -817,6 +868,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kuzushiji-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-max-per-char", type=int, default=30)
+    parser.add_argument("--kuzushiji-parquet-dir", type=Path, default=None)
+    parser.add_argument("--kuzushiji-parquet-max-per-char", type=int, default=15)
     parser.add_argument("--kmnist-dir", type=Path, default=None)
     parser.add_argument("--kmnist-max-per-char", type=int, default=200)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/v2_full"))
@@ -864,6 +917,8 @@ def main(argv: list[str] | None = None) -> None:
         kuzushiji_dir=args.kuzushiji_dir,
         glyph_atlas_dir=args.glyph_atlas_dir,
         glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
+        kuzushiji_parquet_dir=args.kuzushiji_parquet_dir,
+        kuzushiji_parquet_max_per_char=args.kuzushiji_parquet_max_per_char,
         kmnist_dir=args.kmnist_dir,
         kmnist_max_per_char=args.kmnist_max_per_char,
         out_dir=args.out_dir,

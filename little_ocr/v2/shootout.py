@@ -61,6 +61,19 @@ _CJK_FONT_HINTS: tuple[str, ...] = (
     "takao",
     "vlgothic",
     "wqy",
+    "shippori",
+    "kaisei",
+    "hina",
+    "zenmaru",
+    "zenkurenaido",
+    "lxgw",
+    "klee",
+    "yomogi",
+    "yuji",
+    "longcang",
+    "mashanzheng",
+    "zhimangxing",
+    "liujianmaocao",
 )
 
 
@@ -86,10 +99,21 @@ def _supports_cjk(font_path: str, probe_chars: tuple[str, ...] = ("漢", "水", 
     return len(set(rendered)) == len(probe_chars)
 
 
-def filter_cjk_fonts(all_fonts: list[str], max_fonts: int = 16) -> list[str]:
-    """Filter discovered system fonts to those that genuinely render CJK glyphs."""
+def _is_repo_data_font(font_path: str) -> bool:
+    repo_fonts = (Path(__file__).resolve().parents[2] / "data" / "fonts").resolve()
+    try:
+        return Path(font_path).resolve().is_relative_to(repo_fonts)
+    except OSError:
+        return False
+
+
+def filter_cjk_fonts(all_fonts: list[str], max_fonts: int = 48) -> list[str]:
+    """Filter discovered system and repo fonts to those that genuinely render CJK glyphs."""
     hinted = [
-        p for p in all_fonts if any(h in Path(p).name.lower() for h in _CJK_FONT_HINTS)
+        p
+        for p in all_fonts
+        if _is_repo_data_font(p)
+        or any(h in Path(p).name.lower() for h in _CJK_FONT_HINTS)
     ]
     valid: list[str] = []
     for path in hinted:

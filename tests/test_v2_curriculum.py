@@ -226,3 +226,98 @@ def test_curriculum_nano_wide_hard_pairs_and_modular_packs(tmp_path: Path) -> No
     for pack_name in MODULAR_PACK_NAMES:
         pack_file = out_dir / "packs" / f"{pack_name}.q8pack"
         assert pack_file.is_file() and pack_file.stat().st_size > 0
+
+
+def test_curriculum_kuzushiji_parquet_loading_and_val_split(tmp_path: Path) -> None:
+    import io
+    from PIL import Image
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    parser = build_parser()
+    parsed = parser.parse_args(
+        [
+            "--base-dir",
+            str(tmp_path),
+            "--kuzushiji-parquet-dir",
+            str(tmp_path / "kuzu_pq"),
+            "--kuzushiji-parquet-max-per-char",
+            "4",
+        ]
+    )
+    assert parsed.kuzushiji_parquet_dir == tmp_path / "kuzu_pq"
+    assert parsed.kuzushiji_parquet_max_per_char == 4
+
+    base_chars = ("」", "亅", "ぺ", "べ", "ー", "一", "中", "国")
+    base_dir = tmp_path / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(11)
+    base_model = RecogniserV2(V2Config.nano(n_prototypes=len(base_chars), ternary=False))
+    torch.save(base_model.state_dict(), base_dir / "fp32.pt")
+    base_pack = VocabPack(
+        name="pan_cjk",
+        entries=[
+            PrototypeEntry(
+                prototype_id=i,
+                character_id=ord(ch),
+                char=ch,
+                script_id=infer_script_id(ch),
+                pack_name="pan_cjk",
+            )
+            for i, ch in enumerate(base_chars)
+        ],
+    )
+    export_q8pack(base_model.head.weight, base_pack, base_dir / "pan_cjk.q8pack")
+
+    kuzu_dir = tmp_path / "kuzu_pq"
+    kuzu_dir.mkdir(parents=True, exist_ok=True)
+    img_bytes_list: list[dict[str, bytes]] = []
+    chars_list: list[str] = []
+    books_list: list[str] = []
+    for book_idx in range(4):
+        for ch in ("中", "国", "一"):
+            buf = io.BytesIO()
+            Image.new("L", (32, 32), color=50 + book_idx * 20).save(buf, format="PNG")
+            img_bytes_list.append({"bytes": buf.getvalue()})
+            chars_list.append(ch)
+            books_list.append(f"book_{book_idx:02d}")
+    table = pa.table(
+        {
+            "image": img_bytes_list,
+            "char": chars_list,
+            "book_id": books_list,
+        }
+    )
+    pq.write_table(table, kuzu_dir / "train-00000-of-00001.parquet")
+
+    out_dir = tmp_path / "curriculum_kuzu"
+    summary = run_curriculum_10k(
+        base_dir=base_dir,
+        target_classes=8,
+        mint_per_char=1,
+        train_per_class=2,
+        val_per_class=1,
+        head_steps=2,
+        joint_steps=2,
+        qat_steps=2,
+        batch_size=8,
+        num_threads=4,
+        hard_extra_per_char=0,
+        modular_packs=False,
+        kuzushiji_parquet_dir=kuzu_dir,
+        kuzushiji_parquet_max_per_char=4,
+        out_dir=out_dir,
+        log_every=0,
+        seed=42,
+        bench_iters=2,
+    )
+
+    kp = summary["kuzushiji_parquet"]
+    assert kp["enabled"] is True
+    assert kp["matched_train"] > 0
+    assert kp["matched_val"] > 0
+    assert kp["matched_train"] + kp["matched_val"] == 12
+    assert summary["train_samples"] == 8 * 2 + kp["matched_train"]
+    assert "val_arms_kuzushiji_parquet" in summary
+    for metric in ("fp32_acc", "t2_acc", "q8_acc", "fp32_loss", "t2_loss", "q8_loss"):
+        assert math.isfinite(summary["val_arms_kuzushiji_parquet"][metric])

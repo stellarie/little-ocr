@@ -364,11 +364,15 @@ def discover_cjk_fonts(font_dirs: list[str | Path] | None = None) -> list[str]:
             paths.update(_scan_font_dir(Path(d)))
         return sorted(paths)
 
+    repo_fonts = Path(__file__).resolve().parents[2] / "data" / "fonts"
+
     if sys.platform == "win32":
         candidates = [Path(r"C:\Windows\Fonts")]
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
             candidates.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+        if repo_fonts.is_dir():
+            candidates.append(repo_fonts)
         for d in candidates:
             paths.update(_scan_font_dir(d))
         return sorted(paths)
@@ -399,5 +403,8 @@ def discover_cjk_fonts(font_dirs: list[str | Path] | None = None) -> list[str]:
             Path("/Library/Fonts"),
         ):
             paths.update(_scan_font_dir(d))
+
+    if repo_fonts.is_dir():
+        paths.update(_scan_font_dir(repo_fonts))
 
     return sorted(paths)
