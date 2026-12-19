@@ -31,6 +31,18 @@ MODULAR_PACK_NAMES: tuple[str, ...] = (
 
 _CJK_COMMON_PUNCT: tuple[str, ...] = tuple("。、「」『』！？・…（）〜")
 _JA_PUNCT: tuple[str, ...] = (*_CJK_COMMON_PUNCT, "ー")
+PUNCT_ALPHANUM_CHARS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        [
+            *(chr(cp) for cp in range(0x21, 0x7F)),
+            *(chr(cp) for cp in range(0xFF10, 0xFF1A)),
+            *(chr(cp) for cp in range(0xFF21, 0xFF3B)),
+            *(chr(cp) for cp in range(0xFF41, 0xFF5B)),
+            *"。、「」『』【】〈〉《》（）［］｛｝！？：；，．・…—―‐－〜～＋＝／＼＠＃＄％＆＊＇＂｀´々〆〇ヶヵ゛゜",
+        ]
+    )
+)
+_PUNCT_ALPHANUM_SET: frozenset[str] = frozenset(PUNCT_ALPHANUM_CHARS)
 _KANJI_L1_SET: frozenset[str] = frozenset(KANJI_L1)
 _KANJI_L2_SET: frozenset[str] = frozenset(KANJI_L2)
 _HIRAGANA_SET: frozenset[str] = frozenset(HIRAGANA)
@@ -40,7 +52,9 @@ _CJK_COMMON_PUNCT_SET: frozenset[str] = frozenset(_CJK_COMMON_PUNCT)
 _JA_ALL_SET: frozenset[str] = (
     _HIRAGANA_SET | _KATAKANA_SET | _JA_PUNCT_SET | _KANJI_L1_SET | _KANJI_L2_SET
 )
-_JP_CORE_SET: frozenset[str] = _HIRAGANA_SET | _KATAKANA_SET | _JA_PUNCT_SET | _KANJI_L1_SET
+_JP_CORE_SET: frozenset[str] = (
+    _HIRAGANA_SET | _KATAKANA_SET | _JA_PUNCT_SET | _PUNCT_ALPHANUM_SET | _KANJI_L1_SET
+)
 _JP_EXTENDED_SET: frozenset[str] = _JP_CORE_SET | _KANJI_L2_SET
 
 
@@ -79,7 +93,11 @@ def big5_level1_chars() -> tuple[str, ...]:
 
 def infer_script_id(ch: str) -> str:
     """Infer primary script_id for a character (Japanese first, then SC, then TC)."""
-    if ch in _JA_ALL_SET or (len(ch) == 1 and 0x3040 <= ord(ch) <= 0x30FF):
+    if (
+        ch in _JA_ALL_SET
+        or ch in _PUNCT_ALPHANUM_SET
+        or (len(ch) == 1 and 0x3040 <= ord(ch) <= 0x30FF)
+    ):
         return "modern_ja"
     try:
         ch.encode("gb2312")
@@ -97,8 +115,10 @@ def infer_script_id(ch: str) -> str:
 def build_modular_pack_charsets(trained_chars: Sequence[str]) -> dict[str, tuple[str, ...]]:
     """Partition deduplicated ``trained_chars`` into modular vocabulary pack charsets."""
     ordered = tuple(dict.fromkeys(str(ch) for ch in trained_chars))
-    zh_sc_set = _CJK_COMMON_PUNCT_SET | frozenset(gb2312_chars(level1_only=False))
-    zh_tc_set = _CJK_COMMON_PUNCT_SET | frozenset(big5_level1_chars())
+    zh_sc_set = (
+        _CJK_COMMON_PUNCT_SET | _PUNCT_ALPHANUM_SET | frozenset(gb2312_chars(level1_only=False))
+    )
+    zh_tc_set = _CJK_COMMON_PUNCT_SET | _PUNCT_ALPHANUM_SET | frozenset(big5_level1_chars())
 
     return {
         "jp_core": tuple(ch for ch in ordered if ch in _JP_CORE_SET),

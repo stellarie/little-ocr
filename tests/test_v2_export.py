@@ -23,6 +23,7 @@ from little_ocr.v2.quant import ternary_weight_ste
 from little_ocr.v2.runtime import StandaloneRecogniser
 from little_ocr.v2.taxonomy import (
     MODULAR_PACK_NAMES,
+    PUNCT_ALPHANUM_CHARS,
     PrototypeEntry,
     VocabPack,
     big5_level1_chars,
@@ -272,3 +273,26 @@ def test_export_modular_q8packs_and_multipack_runtime(tmp_path: Path) -> None:
     assert (run_dir / "packs" / "jp_core.q8pack").is_file()
     assert (run_dir / "packs" / "zh_sc.q8pack").is_file()
     assert not (run_dir / "packs" / "zh_tc.q8pack").exists()
+
+
+def test_punct_alphanum_in_all_modular_packs() -> None:
+    assert len(PUNCT_ALPHANUM_CHARS) == len(set(PUNCT_ALPHANUM_CHARS))
+    # All printable ASCII 0x21..0x7E (94) + fullwidth alphanum (62) + CJK/JP punct
+    for cp in (*range(0x21, 0x7F), *range(0xFF10, 0xFF1A), *range(0xFF21, 0xFF3B), *range(0xFF41, 0xFF5B)):
+        assert chr(cp) in PUNCT_ALPHANUM_CHARS
+    for ch in PUNCT_ALPHANUM_CHARS:
+        assert infer_script_id(ch) == "modern_ja"
+
+    sample_punct = ("0", "A", "z", "!", "０", "Ａ", "ｚ", "。", "【", "々", "ヶ")
+    trained_chars = [
+        "あ",
+        *sample_punct,
+        "一",
+        "专",
+        "丟",
+    ]
+    charsets = build_modular_pack_charsets(trained_chars)
+    for pack_name in ("jp_core", "jp_extended", "zh_sc", "zh_tc", "pan_cjk_10k"):
+        pack_chars = charsets[pack_name]
+        present = tuple(ch for ch in pack_chars if ch in sample_punct)
+        assert present == sample_punct, f"{pack_name} missing or reordered punct/alphanum: {present}"

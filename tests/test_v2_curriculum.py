@@ -321,3 +321,63 @@ def test_curriculum_kuzushiji_parquet_loading_and_val_split(tmp_path: Path) -> N
     assert "val_arms_kuzushiji_parquet" in summary
     for metric in ("fp32_acc", "t2_acc", "q8_acc", "fp32_loss", "t2_loss", "q8_loss"):
         assert math.isfinite(summary["val_arms_kuzushiji_parquet"][metric])
+
+
+def test_curriculum_include_punct_alphanum(tmp_path: Path) -> None:
+    parser = build_parser()
+    defaults = parser.parse_args(["--base-dir", str(tmp_path)])
+    assert defaults.include_punct_alphanum is False
+    enabled = parser.parse_args(["--base-dir", str(tmp_path), "--include-punct-alphanum"])
+    assert enabled.include_punct_alphanum is True
+
+    base_chars = ("あ", "い", "一", "中")
+    base_dir = tmp_path / "base_punct"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(17)
+    base_model = RecogniserV2(V2Config.nano(n_prototypes=len(base_chars), ternary=False))
+    torch.save(base_model.state_dict(), base_dir / "fp32.pt")
+    base_pack = VocabPack(
+        name="pan_cjk",
+        entries=[
+            PrototypeEntry(
+                prototype_id=i,
+                character_id=ord(ch),
+                char=ch,
+                script_id=infer_script_id(ch),
+                pack_name="pan_cjk",
+            )
+            for i, ch in enumerate(base_chars)
+        ],
+    )
+    export_q8pack(base_model.head.weight, base_pack, base_dir / "pan_cjk.q8pack")
+
+    out_dir = tmp_path / "curriculum_punct"
+    summary = run_curriculum_10k(
+        base_dir=base_dir,
+        target_classes=12,
+        mint_per_char=1,
+        train_per_class=1,
+        val_per_class=1,
+        head_steps=2,
+        joint_steps=2,
+        qat_steps=2,
+        batch_size=8,
+        num_threads=4,
+        hard_extra_per_char=0,
+        modular_packs=False,
+        include_punct_alphanum=True,
+        out_dir=out_dir,
+        log_every=0,
+        seed=42,
+        bench_iters=2,
+    )
+
+    # Expanded beyond target_classes=12 to include all font-supported punct/alphanum chars
+    assert summary["n_base_classes"] == 4
+    assert summary["n_classes"] > 100
+    assert summary["hard_focus"]["pool_size"] > summary["train_samples"]
+
+    pv = summary["punct_alphanum_val"]
+    assert pv["count"] == summary["n_new_classes"]
+    for metric in ("fp32_acc", "t2_acc", "q8_acc"):
+        assert metric in pv and math.isfinite(pv[metric])

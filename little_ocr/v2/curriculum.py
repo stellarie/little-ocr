@@ -21,7 +21,12 @@ from .model import RecogniserV2
 from .render import AugmentConfig, discover_cjk_fonts, render_glyph
 from .runtime import StandaloneRecogniser
 from .shootout import filter_cjk_fonts, split_fonts
-from .taxonomy import PrototypeEntry, VocabPack, build_modular_pack_charsets
+from .taxonomy import (
+    PUNCT_ALPHANUM_CHARS,
+    PrototypeEntry,
+    VocabPack,
+    build_modular_pack_charsets,
+)
 from .train import TrainConfig, build_oversample_pool, train_steps
 from .train_full import (
     _get_font_cmap,
@@ -303,6 +308,8 @@ def run_curriculum_10k(
     hard_pair_weight: float = 0.5,
     hard_pair_margin: float = 2.0,
     modular_packs: bool = True,
+    extra_chars: Sequence[str] | None = None,
+    include_punct_alphanum: bool = False,
     glyph_atlas_dir: str | Path | None = None,
     glyph_atlas_max_per_char: int = 15,
     kuzushiji_parquet_dir: str | Path | None = None,
@@ -349,15 +356,41 @@ def run_curriculum_10k(
 
     # Select target_classes Pan-CJK chars preserving base_chars at exact indices 0..n_base-1
     new_chars_list: list[str] = []
-    if target_classes > n_base:
-        base_set = set(base_chars)
+    base_set = set(base_chars)
+    seen_chars = set(base_chars)
+
+    requested_extra: list[str] = []
+    if include_punct_alphanum:
+        requested_extra.extend(PUNCT_ALPHANUM_CHARS)
+    if extra_chars is not None:
+        requested_extra.extend(str(ch) for ch in extra_chars)
+
+    extra_new_chars: list[str] = []
+    if requested_extra:
+        val_font_cmaps = {f: _get_font_cmap(f) for f in val_fonts}
+        for ch in dict.fromkeys(requested_extra):
+            if len(ch) != 1 or ch in seen_chars:
+                continue
+            cp = ord(ch)
+            n_train = sum(1 for cmap in font_cmaps.values() if cp in cmap)
+            n_val = sum(1 for cmap in val_font_cmaps.values() if cp in cmap)
+            if n_train >= 2 and n_val >= 1:
+                extra_new_chars.append(ch)
+                new_chars_list.append(ch)
+                seen_chars.add(ch)
+
+    if n_base + len(new_chars_list) < target_classes:
         candidates = _select_training_chars(
-            target_classes + n_base, train_fonts, val_fonts, include_kana=True
+            target_classes + n_base + len(new_chars_list),
+            train_fonts,
+            val_fonts,
+            include_kana=True,
         )
         for ch in candidates:
-            if ch in base_set:
+            if ch in seen_chars:
                 continue
             new_chars_list.append(ch)
+            seen_chars.add(ch)
             if n_base + len(new_chars_list) >= target_classes:
                 break
     new_chars: tuple[str, ...] = tuple(new_chars_list)
@@ -529,6 +562,25 @@ def run_curriculum_10k(
         hard_class_ids,
         oversample_factor=hard_oversample_factor,
     )
+    punct_alphanum_set = frozenset(PUNCT_ALPHANUM_CHARS)
+    punct_alphanum_new_ids = [
+        char_to_idx[ch] for ch in extra_new_chars if ch in punct_alphanum_set
+    ]
+    if punct_alphanum_new_ids:
+        hard_id_set = set(hard_class_ids)
+        extra_oversample_ids = [cid for cid in punct_alphanum_new_ids if cid not in hard_id_set]
+        if extra_oversample_ids:
+            punct_mask_tr = torch.zeros_like(y_train, dtype=torch.bool)
+            for cid in extra_oversample_ids:
+                punct_mask_tr |= y_train == cid
+            extra_idx = torch.nonzero(punct_mask_tr, as_tuple=False).view(-1)
+            if int(extra_idx.numel()) > 0:
+                base_pool = (
+                    sample_pool
+                    if sample_pool is not None
+                    else torch.arange(int(y_train.shape[0]), dtype=torch.long)
+                )
+                sample_pool = torch.cat([base_pool, extra_idx], dim=0)
 
     data_sec = time.perf_counter() - t0_data
     x_train = x_train.to(device)
@@ -697,6 +749,38 @@ def run_curriculum_10k(
         target_chars,
         HARD_CONFUSION_PAIRS,
     )
+    punct_alphanum_val_ids = [
+        char_to_idx[ch] for ch in target_chars if ch in punct_alphanum_set
+    ]
+    if punct_alphanum_val_ids and int(y_val.shape[0]) > 0:
+        punct_val_mask = torch.zeros_like(y_val, dtype=torch.bool)
+        for cid in punct_alphanum_val_ids:
+            punct_val_mask |= y_val == cid
+        punct_val_count = int(punct_val_mask.sum().item())
+        if punct_val_count > 0:
+            punct_arms = evaluate_arms(
+                model_fp32, model_t2, x_val[punct_val_mask], y_val[punct_val_mask]
+            )
+            punct_alphanum_val: dict[str, Any] = {
+                "fp32_acc": round(punct_arms["fp32_acc"], 4),
+                "t2_acc": round(punct_arms["t2_acc"], 4),
+                "q8_acc": round(punct_arms["q8_acc"], 4),
+                "count": punct_val_count,
+            }
+        else:
+            punct_alphanum_val = {
+                "fp32_acc": 0.0,
+                "t2_acc": 0.0,
+                "q8_acc": 0.0,
+                "count": 0,
+            }
+    else:
+        punct_alphanum_val = {
+            "fp32_acc": 0.0,
+            "t2_acc": 0.0,
+            "q8_acc": 0.0,
+            "count": 0,
+        }
 
     # 8. Export .locr + .q8pack (+ modular packs)
     t0_export = time.perf_counter()
@@ -793,6 +877,7 @@ def run_curriculum_10k(
             else {}
         ),
         "hard_pairs_val": hard_pairs_val,
+        "punct_alphanum_val": punct_alphanum_val,
         "hard_focus": {
             "hard_chars_present": list(hard_chars_present),
             "active_pairs": [[target_chars[a], target_chars[b]] for a, b in hard_pair_ids],
@@ -883,6 +968,11 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    parser.add_argument(
+        "--include-punct-alphanum",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-max-per-char", type=int, default=15)
     parser.add_argument("--kuzushiji-parquet-dir", type=Path, default=None)
@@ -924,6 +1014,7 @@ def main(argv: list[str] | None = None) -> None:
         hard_pair_weight=args.hard_pair_weight,
         hard_pair_margin=args.hard_pair_margin,
         modular_packs=args.modular_packs,
+        include_punct_alphanum=args.include_punct_alphanum,
         glyph_atlas_dir=args.glyph_atlas_dir,
         glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
         kuzushiji_parquet_dir=args.kuzushiji_parquet_dir,
