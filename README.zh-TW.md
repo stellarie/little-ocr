@@ -97,6 +97,9 @@ print(hits[0])
 | `cache_size` | `StandaloneRecogniser.__init__` | `256` |
 | `use_little_gemm` | `StandaloneRecogniser.__init__` | `True` |
 | `q8_chunk_size` | `StandaloneRecogniser.__init__` | `1024` |
+| `--jepa-lambda` | `train_full.py` / `shootout.py` | `0.0` |
+| `--jepa-mask-ratio` | `train_full.py` / `shootout.py` | `0.25` |
+| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `shootout.py` | `True` |
 
 ## 開發 (｀ω´)ゞ
 
@@ -110,6 +113,12 @@ python -m pytest tests/ -v
 
 ```bash
 python -m little_ocr.v2.train_full --arch nano --classes 3200 --out-dir runs/v2_nano_3200
+```
+
+啟用選用的 JEPA 輔助損失（遮罩與跨視角餘弦潛在空間預測，零推論與匯出開銷）：
+
+```bash
+python -m little_ocr.v2.train_full --arch nano --classes 3200 --jepa-lambda 0.5 --jepa-mask-ratio 0.25 --out-dir runs/v2_nano_3200_jepa
 ```
 
 鑄造 1,000 個零樣本 CJK 原型並於 CPU 壓測 10,000 原型延遲：
