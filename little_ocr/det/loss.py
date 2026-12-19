@@ -36,7 +36,7 @@ class DetLoss(nn.Module):
 
         for b in range(batch_size):
             bce_b = bce[b]
-            pos_mask = target[b] > 0.5
+            pos_mask = target[b] > 0.15
             neg_mask = ~pos_mask
 
             n_pos = int(pos_mask.sum().item())

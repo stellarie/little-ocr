@@ -33,6 +33,7 @@ class DetTrainConfig:
     lr: float = 3e-3
     qat_lr: float = 1e-3
     weight_decay: float = 1e-4
+    mask_weight: float = 2.0
     width: int = 320
     height: int = 180
     seed: int = 42
@@ -296,7 +297,7 @@ def train_detector(cfg: DetTrainConfig) -> dict[str, Any]:
     )
     val_samples = [val_ds[i] for i in range(cfg.val_samples)]
 
-    criterion = DetLoss()
+    criterion = DetLoss(mask_weight=cfg.mask_weight)
     metrics_path = out_dir / "metrics.jsonl"
 
     with _JsonlLogger(metrics_path) as logger:
@@ -637,6 +638,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--bench-iters", type=int, default=3)
+    parser.add_argument("--mask-weight", type=float, default=2.0)
     return parser.parse_args(argv)
 
 
@@ -656,6 +658,7 @@ if __name__ == "__main__":
         log_every=args.log_every,
         eval_every=args.eval_every,
         bench_iters=args.bench_iters,
+        mask_weight=args.mask_weight,
     )
     result = compare_q8_vs_t2(cfg) if args.compare_quant else train_detector(cfg)
     print(json.dumps(result, indent=2, ensure_ascii=False))
