@@ -1,0 +1,8 @@
+[package]
+name = "ocr-infer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+half.workspace = true
+ocr-formats = { path = "../ocr-formats" }
