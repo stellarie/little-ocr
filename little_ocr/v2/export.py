@@ -144,6 +144,7 @@ def export_locr(model: "RecogniserV2", path: str | Path) -> dict[str, Any]:
     offset = 0
     fp32_bytes = 0
     t2_bytes = 0
+    q8_bytes = 0
 
     def add_fp32(name: str, tensor: "torch.Tensor") -> None:
         nonlocal offset, fp32_bytes
@@ -189,6 +190,34 @@ def export_locr(model: "RecogniserV2", path: str | Path) -> dict[str, Any]:
         offset += len(packed) + len(scales_raw)
         t2_bytes += len(packed) + len(scales_raw)
 
+    def add_q8(name: str, tensor: "torch.Tensor") -> None:
+        nonlocal offset, q8_bytes
+        arr = tensor.detach().cpu().numpy().astype(np.float32, copy=False)
+        out_f, in_f = arr.shape
+        wq, ws = _quantize_q8_numpy(arr)
+        packed = np.ascontiguousarray(wq, dtype=np.int8).tobytes()
+        scales_raw = np.ascontiguousarray(ws, dtype="<f2").tobytes()
+        packed_offset = offset
+        scales_offset = offset + len(packed)
+        tensor_dir.append(
+            {
+                "name": name,
+                "format": "q8",
+                "shape": [out_f, in_f],
+                "out_features": out_f,
+                "in_features": in_f,
+                "n_blocks": int(ws.shape[1]),
+                "packed_offset": packed_offset,
+                "packed_nbytes": len(packed),
+                "scales_offset": scales_offset,
+                "scales_nbytes": len(scales_raw),
+            }
+        )
+        payload_parts.append(packed)
+        payload_parts.append(scales_raw)
+        offset += len(packed) + len(scales_raw)
+        q8_bytes += len(packed) + len(scales_raw)
+
     add_fp32("patch_embed.weight", model.patch_embed.weight)
     add_fp32("cls", model.cls)
     add_fp32("pos", model.pos)
@@ -200,8 +229,12 @@ def export_locr(model: "RecogniserV2", path: str | Path) -> dict[str, Any]:
         add_fp32(f"blocks.{i}.n1.weight", blk.n1.weight)
         add_fp32(f"blocks.{i}.n2.weight", blk.n2.weight)
 
+    quant_mode = getattr(model.cfg, "quant_mode", "t2")
     for name, mod in model.quant_linears():
-        add_t2(f"{name}.weight", mod.weight)
+        if quant_mode == "q8":
+            add_q8(f"{name}.weight", mod.weight)
+        else:
+            add_t2(f"{name}.weight", mod.weight)
 
     header_obj = {
         "format": "locr",
@@ -225,6 +258,7 @@ def export_locr(model: "RecogniserV2", path: str | Path) -> dict[str, Any]:
         "header_bytes": len(header_bytes),
         "fp32_bytes": fp32_bytes,
         "t2_bytes": t2_bytes,
+        "q8_bytes": q8_bytes,
         "n_tensors": len(tensor_dir),
     }
 
@@ -267,6 +301,23 @@ def load_locr(path: str | Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
                 out_f, n_blocks * (BLOCK_T2 // 4)
             ).copy()
             tensors[f"{name}.scales"] = scales
+        elif fmt == "q8":
+            p_off = entry["packed_offset"]
+            p_nb = entry["packed_nbytes"]
+            s_off = entry["scales_offset"]
+            s_nb = entry["scales_nbytes"]
+            out_f = int(entry["out_features"])
+            in_f = int(entry["in_features"])
+            n_blocks = int(entry["n_blocks"])
+            wq = np.frombuffer(payload[p_off : p_off + p_nb], dtype=np.int8).reshape(
+                out_f, in_f
+            ).copy()
+            ws = np.frombuffer(payload[s_off : s_off + s_nb], dtype="<f2").reshape(
+                out_f, n_blocks
+            ).copy()
+            tensors[name] = _dequantize_q8_numpy(wq, ws)
+            tensors[f"{name}.packed"] = wq
+            tensors[f"{name}.scales"] = ws
         else:
             raise ValueError(f"Unknown tensor format {fmt!r} for {name}")
 
@@ -392,10 +443,11 @@ def _np_rmsnorm(x: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:
 
 
 def _np_act_int8(x: np.ndarray) -> np.ndarray:
-    amax = np.max(np.abs(x), axis=-1, keepdims=True)
-    safe = np.where(amax > 0.0, amax, 1.0)
-    codes = np.clip(np.rint(x * (QMAX / safe)), -QMAX, QMAX)
-    return (codes * (amax / QMAX)).astype(np.float32)
+    amax = np.max(np.abs(x), axis=-1, keepdims=True).astype(np.float32, copy=False)
+    safe = np.where(amax > np.float32(0.0), amax, np.float32(1.0))
+    qmax = np.float32(QMAX)
+    codes = np.clip(np.rint(x * (qmax / safe)), -qmax, qmax)
+    return (codes * (amax / qmax)).astype(np.float32, copy=False)
 
 
 def _np_linear(x: np.ndarray, w: np.ndarray, ternary: bool) -> np.ndarray:
@@ -499,17 +551,19 @@ def verify_little_infer_parity(
     import torch
     import torch.nn.functional as F
 
-    from .quant import q8_prototype_logits, ternary_weight_ste
+    from .quant import q8_prototype_logits, q8_weight_ste, ternary_weight_ste
 
     locr_p = Path(locr_path)
     q8_p = Path(q8pack_path)
     header, tensors = load_locr(locr_p)
     q8_header, wq, ws = load_q8pack(q8_p)
 
-    # 1. Exact t2 weight parity
+    # 1. Exact t2/q8 weight parity
+    quant_mode = getattr(model.cfg, "quant_mode", "t2")
+    weight_ste = q8_weight_ste if quant_mode == "q8" else ternary_weight_ste
     max_t2_weight_diff = 0.0
     for name, mod in model.quant_linears():
-        ref_w = ternary_weight_ste(mod.weight.detach()).cpu().numpy()
+        ref_w = weight_ste(mod.weight.detach()).cpu().numpy()
         got_w = tensors[f"{name}.weight"]
         diff = float(np.max(np.abs(ref_w - got_w)))
         max_t2_weight_diff = max(max_t2_weight_diff, diff)
@@ -565,18 +619,19 @@ def verify_little_infer_parity(
         ]
         lib.little_t2_gemm.restype = ctypes.c_int
 
-        first_name, first_mod = next(model.quant_linears())
-        n_out, k_in = first_mod.weight.shape
-        x_test = np.ascontiguousarray(rng.standard_normal((4, k_in)).astype(np.float32))
-        wp = np.ascontiguousarray(tensors[f"{first_name}.weight.packed"], dtype=np.uint8)
-        ws_t2 = np.ascontiguousarray(tensors[f"{first_name}.weight.scales"].view(np.uint16))
-        y_c = np.zeros((4, n_out), dtype=np.float32)
-        rc = lib.little_t2_gemm(
-            x_test.ctypes.data, 4, wp.ctypes.data, ws_t2.ctypes.data, n_out, k_in, y_c.ctypes.data, 1
-        )
-        if rc == 0:
-            y_ref = _np_linear(x_test, tensors[f"{first_name}.weight"], ternary=True)
-            gemm_t2_max_diff = float(np.max(np.abs(y_c - y_ref)))
+        if quant_mode == "t2":
+            first_name, first_mod = next(model.quant_linears())
+            n_out, k_in = first_mod.weight.shape
+            x_test = np.ascontiguousarray(rng.standard_normal((4, k_in)).astype(np.float32))
+            wp = np.ascontiguousarray(tensors[f"{first_name}.weight.packed"], dtype=np.uint8)
+            ws_t2 = np.ascontiguousarray(tensors[f"{first_name}.weight.scales"].view(np.uint16))
+            y_c = np.zeros((4, n_out), dtype=np.float32)
+            rc = lib.little_t2_gemm(
+                x_test.ctypes.data, 4, wp.ctypes.data, ws_t2.ctypes.data, n_out, k_in, y_c.ctypes.data, 1
+            )
+            if rc == 0:
+                y_ref = _np_linear(x_test, tensors[f"{first_name}.weight"], ternary=True)
+                gemm_t2_max_diff = float(np.max(np.abs(y_c - y_ref)))
 
         # little_q8_gemv(x, wq, ws, n, k, y, threads)
         lib.little_q8_gemv.argtypes = [

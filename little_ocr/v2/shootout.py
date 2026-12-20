@@ -71,11 +71,20 @@ _CJK_FONT_HINTS: tuple[str, ...] = (
     "klee",
     "yomogi",
     "yuji",
-    "longcang",
-    "mashanzheng",
-    "zhimangxing",
-    "liujianmaocao",
 )
+
+_EXCLUDED_CURSIVE_FONTS: tuple[str, ...] = (
+    "zhimangxing",
+    "longcang",
+    "liujianmaocao",
+    "mashanzheng",
+)
+
+
+def _is_excluded_cursive_font(font_path: str) -> bool:
+    """Return True for wild grass-script cursive fonts excluded from modern print/VN splits."""
+    name = Path(font_path).name.lower()
+    return any(tok in name for tok in _EXCLUDED_CURSIVE_FONTS)
 
 
 def _supports_cjk(
@@ -127,9 +136,10 @@ def _is_repo_data_font(font_path: str) -> bool:
 
 def filter_cjk_fonts(all_fonts: list[str], max_fonts: int = 64) -> list[str]:
     """Filter discovered system and repo fonts to those that genuinely render CJK glyphs."""
+    eligible = [p for p in all_fonts if not _is_excluded_cursive_font(p)]
     hinted = [
         p
-        for p in all_fonts
+        for p in eligible
         if _is_repo_data_font(p)
         or any(h in Path(p).name.lower() for h in _CJK_FONT_HINTS)
     ]
@@ -144,7 +154,7 @@ def filter_cjk_fonts(all_fonts: list[str], max_fonts: int = 64) -> list[str]:
         return valid
 
     seen = set(hinted)
-    for path in all_fonts:
+    for path in eligible:
         if path in seen:
             continue
         if _supports_cjk(path):

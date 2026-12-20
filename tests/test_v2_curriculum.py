@@ -395,3 +395,92 @@ def test_curriculum_include_punct_alphanum(tmp_path: Path) -> None:
     assert pv["count"] == summary["n_new_classes"]
     for metric in ("fp32_acc", "t2_acc", "q8_acc"):
         assert metric in pv and math.isfinite(pv[metric])
+
+
+def test_curriculum_vn_punct_margin_cooldown_and_cli_flags(tmp_path: Path) -> None:
+    from little_ocr.v2.curriculum import VN_PUNCT_EXTRA
+
+    assert len(VN_PUNCT_EXTRA) == len(set(VN_PUNCT_EXTRA))
+    for ch in ("，", "—", "―", "“", "”", "々", "〜", "～", "【", "】", "0", "A", "z"):
+        assert ch in VN_PUNCT_EXTRA
+
+    parser = build_parser()
+    defaults = parser.parse_args(["--base-dir", str(tmp_path)])
+    assert defaults.quant_mode == "t2"
+    assert defaults.vn_punct_alphanum is False
+    assert defaults.margin_cooldown_frac == 0.0
+
+    custom = parser.parse_args(
+        [
+            "--base-dir",
+            str(tmp_path),
+            "--quant-mode",
+            "q8",
+            "--vn-punct-alphanum",
+            "--margin-cooldown-frac",
+            "0.15",
+            "--kl-temp",
+            "1.2",
+            "--label-smoothing",
+            "0.0",
+            "--hard-pair-weight",
+            "0.0",
+        ]
+    )
+    assert custom.quant_mode == "q8"
+    assert custom.vn_punct_alphanum is True
+    assert custom.margin_cooldown_frac == 0.15
+    assert custom.kl_temp == 1.2
+    assert custom.label_smoothing == 0.0
+    assert custom.hard_pair_weight == 0.0
+
+    base_chars = ("あ", "い", "一", "中")
+    base_dir = tmp_path / "base_vn"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(23)
+    base_model = RecogniserV2(V2Config.nano(n_prototypes=len(base_chars), ternary=False))
+    torch.save(base_model.state_dict(), base_dir / "fp32.pt")
+    base_pack = VocabPack(
+        name="pan_cjk",
+        entries=[
+            PrototypeEntry(
+                prototype_id=i,
+                character_id=ord(ch),
+                char=ch,
+                script_id=infer_script_id(ch),
+                pack_name="pan_cjk",
+            )
+            for i, ch in enumerate(base_chars)
+        ],
+    )
+    export_q8pack(base_model.head.weight, base_pack, base_dir / "pan_cjk.q8pack")
+
+    out_dir = tmp_path / "curriculum_vn"
+    summary = run_curriculum_10k(
+        base_dir=base_dir,
+        target_classes=12,
+        mint_per_char=1,
+        train_per_class=1,
+        val_per_class=1,
+        head_steps=2,
+        joint_steps=4,
+        qat_steps=2,
+        batch_size=8,
+        num_threads=4,
+        kl_temp=1.2,
+        label_smoothing=0.0,
+        hard_extra_per_char=0,
+        hard_pair_weight=0.0,
+        modular_packs=False,
+        vn_punct_alphanum=True,
+        margin_cooldown_frac=0.25,
+        out_dir=out_dir,
+        log_every=0,
+        seed=42,
+        bench_iters=2,
+    )
+
+    assert summary["quant_mode"] == "t2"
+    assert summary["n_base_classes"] == 4
+    assert summary["n_classes"] > 60
+    assert summary["punct_alphanum_val"]["count"] == summary["n_new_classes"]

@@ -247,6 +247,8 @@ def test_vn_composite_profile_bright_foreground_on_dark_background() -> None:
     cfg = AugmentConfig(
         em_framing=True,
         jitter_px=1.0,
+        lowres_p=0.0,
+        jpeg_p=0.0,
         vn_profile_probs={"vn_composite": 1.0},
     )
     img = render_glyph("山", font_path=font_path, size=32, cfg=cfg, rng=np.random.default_rng(42))
@@ -342,9 +344,64 @@ def test_mincho_serif_fonts_present_in_train_and_val_splits() -> None:
 
 def test_augment_config_defaults_and_clean_punct_taxonomy() -> None:
     cfg = AugmentConfig()
-    assert cfg.lowres_p == 0.40
-    assert cfg.outline_p == 0.30
+    assert cfg.lowres_p == 0.25
+    assert cfg.outline_p == 0.20
+    assert cfg.jpeg_p == 0.20
 
     assert "\uFF0C" in PUNCT_ALPHANUM_CHARS
     for forbidden in ("゛", "゜", "´", "`"):
         assert forbidden not in PUNCT_ALPHANUM_CHARS
+
+
+def test_filter_cjk_fonts_excludes_wild_grass_script_cursive_fonts() -> None:
+    cjk_fonts = filter_cjk_fonts(discover_cjk_fonts())
+    names_lower = [Path(f).name.lower() for f in cjk_fonts]
+    for banned in ("zhimangxing", "longcang", "liujianmaocao", "mashanzheng"):
+        assert not any(banned in n for n in names_lower), f"Banned cursive font leaked: {banned}"
+    assert len(cjk_fonts) >= 4
+
+
+def test_filled_outline_and_vn_composite_with_real_bg_and_fallback(tmp_path: Path) -> None:
+    from PIL import Image
+    from little_ocr.v2.render import _composite_vn
+
+    font_path = _pick_cjk_font()
+    cfg_outline = AugmentConfig(
+        invert_p=0.0,
+        stroke_ops=("none",),
+        max_rotation_deg=0.0,
+        blur_p=0.0,
+        noise_std=0.0,
+        outline_p=1.0,
+        lowres_p=0.0,
+        jpeg_p=0.0,
+        jitter_px=0.0,
+        vn_profile_probs={"mild_wob": 1.0},
+    )
+    img_outline = render_glyph(
+        "漢", font_path=font_path, size=32, cfg=cfg_outline, rng=np.random.default_rng(7)
+    )
+    assert img_outline.shape == (32, 32)
+    assert img_outline.dtype == np.uint8
+    # Filled bright glyph (>200) + dark outer stroke halo (<50) over mid-tone bg
+    assert int(img_outline.max()) > 200
+    assert int(img_outline.min()) < 50
+
+    # Test _composite_vn with a real background JPG directory and with an empty fallback dir
+    bg_dir = tmp_path / "bgs"
+    bg_dir.mkdir()
+    bg_arr = np.full((256, 256, 3), 180, dtype=np.uint8)
+    bg_arr[:, 128:, :] = 90
+    Image.fromarray(bg_arr, mode="RGB").save(bg_dir / "scene_0.jpg", format="JPEG")
+
+    mask = Image.new("L", (128, 128), color=0)
+    mask.paste(255, (32, 32, 96, 96))
+
+    comp_bg = _composite_vn(mask, size=32, scale=4, rng=np.random.default_rng(13), bg_dir=bg_dir)
+    comp_fb = _composite_vn(
+        mask, size=32, scale=4, rng=np.random.default_rng(13), bg_dir=tmp_path / "missing"
+    )
+    assert comp_bg.shape == (32, 32) and comp_bg.dtype == np.uint8
+    assert comp_fb.shape == (32, 32) and comp_fb.dtype == np.uint8
+    assert int(comp_bg.max()) > 150
+    assert int(comp_fb.max()) > 150

@@ -42,10 +42,11 @@ def _rmsnorm_into(x: np.ndarray, weight: np.ndarray, eps: float, out: np.ndarray
 
 def _act_int8(x: np.ndarray) -> np.ndarray:
     """Per-token symmetric int8 activation fake-quantization matching little_t2_gemm."""
-    amax = np.max(np.abs(x), axis=-1, keepdims=True)
-    safe = np.where(amax > 0.0, amax, 1.0)
-    codes = np.clip(np.rint(x * (QMAX / safe)), -QMAX, QMAX)
-    return (codes * (amax / QMAX)).astype(np.float32)
+    amax = np.max(np.abs(x), axis=-1, keepdims=True).astype(np.float32, copy=False)
+    safe = np.where(amax > np.float32(0.0), amax, np.float32(1.0))
+    qmax = np.float32(QMAX)
+    codes = np.clip(np.rint(x * (qmax / safe)), -qmax, qmax)
+    return (codes * (amax / qmax)).astype(np.float32, copy=False)
 
 
 def _silu(x: np.ndarray) -> np.ndarray:
@@ -86,6 +87,19 @@ class _LittleGemmBackend:
             ctypes.c_int,
         ]
         lib.little_q8_gemv.restype = ctypes.c_int
+        self.has_q8_gemm = hasattr(lib, "little_q8_gemm")
+        if self.has_q8_gemm:
+            lib.little_q8_gemm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            lib.little_q8_gemm.restype = ctypes.c_int
         self._lib = lib
 
     def t2_gemm(
@@ -134,6 +148,31 @@ class _LittleGemmBackend:
         )
         if rc != 0:
             raise RuntimeError(f"little_q8_gemv failed with rc={rc}")
+
+    def q8_gemm(
+        self,
+        x: np.ndarray,
+        wq: np.ndarray,
+        ws_u16: np.ndarray,
+        n_out: int,
+        k_in: int,
+        out: np.ndarray,
+        threads: int = 1,
+    ) -> None:
+        x_c = np.ascontiguousarray(x, dtype=np.float32)
+        m = int(x_c.shape[0])
+        rc = self._lib.little_q8_gemm(
+            x_c.ctypes.data,
+            m,
+            wq.ctypes.data,
+            ws_u16.ctypes.data,
+            n_out,
+            k_in,
+            out.ctypes.data,
+            threads,
+        )
+        if rc != 0:
+            raise RuntimeError(f"little_q8_gemm failed with rc={rc}")
 
 
 class StandaloneRecogniser:
@@ -184,6 +223,7 @@ class StandaloneRecogniser:
         self.embed_dim = int(self.config["embed_dim"])
         self.eps = float(self.config["eps"])
         self.ternary = bool(self.config["ternary"])
+        self.quant_mode = str(self.config.get("quant_mode", "t2"))
         self.final_cls_only = bool(self.config["final_cls_only"])
         self._attn_scale = 1.0 / math.sqrt(float(self.head_dim))
 
@@ -191,9 +231,10 @@ class StandaloneRecogniser:
         self.n_patches = self.grid_size * self.grid_size
         self.seq_len = self.n_patches + 1
 
-        # Store fp32 non-quant weights and packed t2 weights separately
+        # Store fp32 non-quant weights and packed t2/q8 weights separately
         self._fp32_weights: dict[str, np.ndarray] = {}
         self._t2_weights: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = {}
+        self._q8_weights: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = {}
 
         for entry in header["tensors"]:
             name = entry["name"]
@@ -206,6 +247,17 @@ class StandaloneRecogniser:
                 ws_u16 = np.ascontiguousarray(ws.view(np.uint16))
                 self._t2_weights[name] = (
                     wp,
+                    ws,
+                    ws_u16,
+                    int(entry["out_features"]),
+                    int(entry["in_features"]),
+                )
+            elif fmt == "q8":
+                wq = np.ascontiguousarray(raw_tensors[f"{name}.packed"], dtype=np.int8)
+                ws = np.ascontiguousarray(raw_tensors[f"{name}.scales"], dtype="<f2")
+                ws_u16 = np.ascontiguousarray(ws.view(np.uint16))
+                self._q8_weights[name] = (
+                    wq,
                     ws,
                     ws_u16,
                     int(entry["out_features"]),
@@ -320,6 +372,53 @@ class StandaloneRecogniser:
         np.matmul(inp, w_f32.T, out=out)
         return out
 
+    def _q8_linear(
+        self,
+        x: np.ndarray,
+        wq: np.ndarray,
+        ws: np.ndarray,
+        ws_u16: np.ndarray,
+        n_out: int,
+        k_in: int,
+        out: np.ndarray,
+    ) -> np.ndarray:
+        if self._gemm is not None and self._gemm.has_q8_gemm:
+            self._gemm.q8_gemm(x, wq, ws_u16, n_out, k_in, out, threads=1)
+            return out
+        nb = ws.shape[1]
+        w_f32 = (
+            wq.astype(np.float32).reshape(n_out, nb, BLOCK_Q8)
+            * ws.astype(np.float32).reshape(n_out, nb, 1)
+        ).reshape(n_out, k_in)
+        inp = _act_int8(x) if self.ternary else x
+        np.matmul(inp, w_f32.T, out=out)
+        return out
+
+    def _quant_linear(
+        self,
+        name: str,
+        x: np.ndarray,
+        out: np.ndarray,
+        row_start: int | None = None,
+        row_end: int | None = None,
+    ) -> np.ndarray:
+        q8_entry = self._q8_weights.get(name)
+        if q8_entry is not None:
+            wq, ws, ws_u16, n_out, k_in = q8_entry
+            if row_start is not None or row_end is not None:
+                wq = wq[row_start:row_end]
+                ws = ws[row_start:row_end]
+                ws_u16 = ws_u16[row_start:row_end]
+                n_out = int(wq.shape[0])
+            return self._q8_linear(x, wq, ws, ws_u16, n_out, k_in, out)
+        wp, ws, ws_u16, n_out, k_in = self._t2_weights[name]
+        if row_start is not None or row_end is not None:
+            wp = wp[row_start:row_end]
+            ws = ws[row_start:row_end]
+            ws_u16 = ws_u16[row_start:row_end]
+            n_out = int(wp.shape[0])
+        return self._t2_linear(x, wp, ws, ws_u16, n_out, k_in, out)
+
     def _encode_uncached(self, cell_u8: np.ndarray) -> np.ndarray:
         img = self._preprocess_cell(cell_u8)
         p = self.padding
@@ -358,10 +457,10 @@ class StandaloneRecogniser:
             cls_only = self.final_cls_only and (i == self.n_layers - 1)
             n1_w = self._fp32_weights[f"blocks.{i}.n1.weight"]
             n2_w = self._fp32_weights[f"blocks.{i}.n2.weight"]
-            qkv_wp, qkv_ws, qkv_ws_u16, qkv_out, qkv_in = self._t2_weights[f"blocks.{i}.attn.qkv.weight"]
-            out_wp, out_ws, out_ws_u16, out_o, out_i = self._t2_weights[f"blocks.{i}.attn.out.weight"]
-            gu_wp, gu_ws, gu_ws_u16, gu_o, gu_i = self._t2_weights[f"blocks.{i}.mlp.gate_up.weight"]
-            dn_wp, dn_ws, dn_ws_u16, dn_o, dn_i = self._t2_weights[f"blocks.{i}.mlp.down.weight"]
+            qkv_name = f"blocks.{i}.attn.qkv.weight"
+            out_name = f"blocks.{i}.attn.out.weight"
+            gu_name = f"blocks.{i}.mlp.gate_up.weight"
+            dn_name = f"blocks.{i}.mlp.down.weight"
 
             xn = _rmsnorm_into(t, n1_w, self.eps, self._buf_xn)
 
@@ -369,8 +468,8 @@ class StandaloneRecogniser:
                 # Q only for CLS token [1, h], K/V for all tokens [seq, 2*h] (contiguous views)
                 q_out = self._buf_work[:h].reshape(1, h)
                 kv_out = self._buf_work[h : h + seq * 2 * h].reshape(seq, 2 * h)
-                self._t2_linear(xn[:1], qkv_wp[:h], qkv_ws[:h], qkv_ws_u16[:h], h, qkv_in, q_out)
-                self._t2_linear(xn, qkv_wp[h:], qkv_ws[h:], qkv_ws_u16[h:], 2 * h, qkv_in, kv_out)
+                self._quant_linear(qkv_name, xn[:1], q_out, row_end=h)
+                self._quant_linear(qkv_name, xn, kv_out, row_start=h)
 
                 q = q_out.reshape(1, nh, hd).transpose(1, 0, 2)  # [nh, 1, hd]
                 k = kv_out[:, :h].reshape(seq, nh, hd).transpose(1, 0, 2)  # [nh, seq, hd]
@@ -379,35 +478,33 @@ class StandaloneRecogniser:
                 attn = (attn_w @ v).transpose(1, 0, 2).reshape(1, h)
 
                 proj_out = self._buf_attn_out[:1]
-                self._t2_linear(attn, out_wp, out_ws, out_ws_u16, out_o, out_i, proj_out)
+                self._quant_linear(out_name, attn, proj_out)
                 t_cls = t[:1] + proj_out
 
                 xn2 = _rmsnorm_into(t_cls, n2_w, self.eps, self._buf_xn[:1])
                 gu = self._buf_work[: 2 * ffn].reshape(1, 2 * ffn)
-                self._t2_linear(xn2, gu_wp, gu_ws, gu_ws_u16, gu_o, gu_i, gu)
+                self._quant_linear(gu_name, xn2, gu)
                 act = _silu(gu[:, :ffn]) * gu[:, ffn:]
                 mlp_out = self._buf_attn_out[:1]
-                self._t2_linear(act, dn_wp, dn_ws, dn_ws_u16, dn_o, dn_i, mlp_out)
+                self._quant_linear(dn_name, act, mlp_out)
                 t[:1] = t_cls + mlp_out
             else:
                 qkv = self._buf_work[: seq * 3 * h].reshape(seq, 3 * h)
-                self._t2_linear(xn, qkv_wp, qkv_ws, qkv_ws_u16, qkv_out, qkv_in, qkv)
+                self._quant_linear(qkv_name, xn, qkv)
                 q = qkv[:, :h].reshape(seq, nh, hd).transpose(1, 0, 2)
                 k = qkv[:, h : 2 * h].reshape(seq, nh, hd).transpose(1, 0, 2)
                 v = qkv[:, 2 * h :].reshape(seq, nh, hd).transpose(1, 0, 2)
                 attn_w = _softmax((q @ k.transpose(0, 2, 1)) * self._attn_scale, axis=-1)
                 attn = (attn_w @ v).transpose(1, 0, 2).reshape(seq, h)
 
-                self._t2_linear(attn, out_wp, out_ws, out_ws_u16, out_o, out_i, self._buf_attn_out)
+                self._quant_linear(out_name, attn, self._buf_attn_out)
                 np.add(t, self._buf_attn_out, out=t)
 
                 xn2 = _rmsnorm_into(t, n2_w, self.eps, self._buf_xn)
                 gu = self._buf_work[: seq * 2 * ffn].reshape(seq, 2 * ffn)
-                self._t2_linear(xn2, gu_wp, gu_ws, gu_ws_u16, gu_o, gu_i, gu)
+                self._quant_linear(gu_name, xn2, gu)
                 np.multiply(_silu(gu[:, :ffn]), gu[:, ffn:], out=self._buf_mlp_act)
-                self._t2_linear(
-                    self._buf_mlp_act, dn_wp, dn_ws, dn_ws_u16, dn_o, dn_i, self._buf_attn_out
-                )
+                self._quant_linear(dn_name, self._buf_mlp_act, self._buf_attn_out)
                 np.add(t, self._buf_attn_out, out=t)
 
         cls_out = _rmsnorm_into(t[:1], self._norm_w, self.eps, self._buf_xn[:1])[0]
@@ -543,7 +640,8 @@ class StandaloneRecogniser:
         """Report exact resident byte footprint of backbone, packed q8 prototypes, and scratch."""
         backbone_fp32 = sum(arr.nbytes for arr in self._fp32_weights.values())
         backbone_t2 = sum(wp.nbytes + ws.nbytes for wp, ws, _, _, _ in self._t2_weights.values())
-        backbone_bytes = backbone_fp32 + backbone_t2
+        backbone_q8 = sum(wq.nbytes + ws.nbytes for wq, ws, _, _, _ in self._q8_weights.values())
+        backbone_bytes = backbone_fp32 + backbone_t2 + backbone_q8
         prototype_bytes = int(self._wq.nbytes + self._ws.nbytes)
         scratch_bytes = int(
             self._buf_padded.nbytes
@@ -558,6 +656,7 @@ class StandaloneRecogniser:
         return {
             "backbone_fp32_bytes": backbone_fp32,
             "backbone_t2_bytes": backbone_t2,
+            "backbone_q8_bytes": backbone_q8,
             "backbone_bytes": backbone_bytes,
             "prototype_q8_bytes": prototype_bytes,
             "scratch_bytes": scratch_bytes,

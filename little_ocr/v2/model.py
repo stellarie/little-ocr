@@ -8,7 +8,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .quant import BLOCK_Q8, BLOCK_T2, QuantLinear, act_int8_ste, ternary_weight_ste
+from .quant import (
+    BLOCK_Q8,
+    BLOCK_T2,
+    QuantLinear,
+    act_int8_ste,
+    q8_weight_ste,
+    ternary_weight_ste,
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +33,7 @@ class V2Config:
     cos_scale: float = 24.0
     eps: float = 1e-6
     ternary: bool = False
+    quant_mode: str = "t2"
     final_cls_only: bool = True
 
     @classmethod
@@ -120,8 +128,12 @@ class Attention(nn.Module):
         super().__init__()
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.hidden // cfg.n_heads
-        self.qkv = QuantLinear(cfg.hidden, 3 * cfg.hidden, ternary=cfg.ternary)
-        self.out = QuantLinear(cfg.hidden, cfg.hidden, ternary=cfg.ternary)
+        self.qkv = QuantLinear(
+            cfg.hidden, 3 * cfg.hidden, ternary=cfg.ternary, quant_mode=cfg.quant_mode
+        )
+        self.out = QuantLinear(
+            cfg.hidden, cfg.hidden, ternary=cfg.ternary, quant_mode=cfg.quant_mode
+        )
 
     def forward(self, x: torch.Tensor, cls_only: bool = False) -> torch.Tensor:
         b, t, h = x.shape
@@ -129,8 +141,9 @@ class Attention(nn.Module):
             q_w = self.qkv.weight[:h]
             kv_w = self.qkv.weight[h:]
             if self.qkv.ternary:
-                q = F.linear(act_int8_ste(x[:, :1]), ternary_weight_ste(q_w))
-                kv = F.linear(act_int8_ste(x), ternary_weight_ste(kv_w))
+                w_ste = q8_weight_ste if self.qkv.quant_mode == "q8" else ternary_weight_ste
+                q = F.linear(act_int8_ste(x[:, :1]), w_ste(q_w))
+                kv = F.linear(act_int8_ste(x), w_ste(kv_w))
             else:
                 q = F.linear(x[:, :1], q_w)
                 kv = F.linear(x, kv_w)
@@ -153,8 +166,12 @@ class SwiGLU(nn.Module):
     def __init__(self, cfg: V2Config):
         super().__init__()
         self.ffn = cfg.ffn
-        self.gate_up = QuantLinear(cfg.hidden, 2 * cfg.ffn, ternary=cfg.ternary)
-        self.down = QuantLinear(cfg.ffn, cfg.hidden, ternary=cfg.ternary)
+        self.gate_up = QuantLinear(
+            cfg.hidden, 2 * cfg.ffn, ternary=cfg.ternary, quant_mode=cfg.quant_mode
+        )
+        self.down = QuantLinear(
+            cfg.ffn, cfg.hidden, ternary=cfg.ternary, quant_mode=cfg.quant_mode
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.gate_up(x).split([self.ffn, self.ffn], -1)
@@ -211,6 +228,8 @@ class RecogniserV2(nn.Module):
         super().__init__()
         self.cfg = cfg or V2Config.nano()
         c = self.cfg
+        if c.quant_mode not in ("t2", "q8"):
+            raise ValueError(f"Unsupported quant_mode {c.quant_mode!r}; expected 't2' or 'q8'")
         if c.hidden % c.n_heads != 0:
             raise ValueError(f"hidden ({c.hidden}) must be divisible by n_heads ({c.n_heads})")
         if c.ffn % BLOCK_T2 != 0:
@@ -312,14 +331,19 @@ class RecogniserV2(nn.Module):
             yield f"blocks.{i}.mlp.down", blk.mlp.down
 
     def estimate_bytes(self) -> dict[str, int]:
-        """Exact byte breakdown for t2 backbone, fp32 backbone, and q8 prototypes."""
+        """Exact byte breakdown for t2/q8 backbone, fp32 backbone, and q8 prototypes."""
         t2_bytes = 0
+        q8_backbone_bytes = 0
         quant_param_ids: set[int] = set()
         for _, m in self.quant_linears():
             out_f, in_f = m.weight.shape
-            nb = (in_f + BLOCK_T2 - 1) // BLOCK_T2
-            # 128 ternary codes packed 4/byte (32 B) + 1 fp16 scale (2 B) = 34 B/block
-            t2_bytes += out_f * nb * (BLOCK_T2 // 4 + 2)
+            if self.cfg.quant_mode == "q8":
+                # in_f int8 codes + (in_f // 32) fp16 scales
+                q8_backbone_bytes += out_f * (in_f + (in_f // BLOCK_Q8) * 2)
+            else:
+                nb = (in_f + BLOCK_T2 - 1) // BLOCK_T2
+                # 128 ternary codes packed 4/byte (32 B) + 1 fp16 scale (2 B) = 34 B/block
+                t2_bytes += out_f * nb * (BLOCK_T2 // 4 + 2)
             quant_param_ids.add(id(m.weight))
 
         head_param_id = id(self.head.weight)
@@ -334,10 +358,11 @@ class RecogniserV2(nn.Module):
         q8_proto_bytes = n_proto * (d + (d // BLOCK_Q8) * 2)
 
         total_fp32_bytes = sum(p.numel() * 4 for p in self.parameters())
-        total_quantized_bytes = t2_bytes + fp32_backbone_bytes + q8_proto_bytes
+        total_quantized_bytes = t2_bytes + q8_backbone_bytes + fp32_backbone_bytes + q8_proto_bytes
 
         return {
             "t2_backbone_bytes": t2_bytes,
+            "q8_backbone_bytes": q8_backbone_bytes,
             "fp32_backbone_bytes": fp32_backbone_bytes,
             "q8_prototype_bytes": q8_proto_bytes,
             "total_quantized_bytes": total_quantized_bytes,

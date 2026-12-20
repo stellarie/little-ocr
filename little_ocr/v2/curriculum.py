@@ -48,6 +48,14 @@ HARD_CONFUSION_PAIRS: tuple[tuple[str, str], ...] = (
     ("ソ", "ン"),
 )
 
+# Clean VN punctuation + ASCII alphanumerics (zero twin lookalikes).
+VN_PUNCT_EXTRA: tuple[str, ...] = tuple(
+    "，—―“”々〜～【】〈〉《》：；＋－＝／％＆"
+    "0123456789"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz"
+)
+
 
 @torch.no_grad()
 def mint_new_prototypes(
@@ -316,6 +324,9 @@ def run_curriculum_10k(
     modular_packs: bool = True,
     extra_chars: Sequence[str] | None = None,
     include_punct_alphanum: bool = False,
+    vn_punct_alphanum: bool = False,
+    quant_mode: str = "t2",
+    margin_cooldown_frac: float = 0.0,
     glyph_atlas_dir: str | Path | None = None,
     glyph_atlas_max_per_char: int = 15,
     kuzushiji_parquet_dir: str | Path | None = None,
@@ -329,6 +340,8 @@ def run_curriculum_10k(
     bench_iters: int = 20,
 ) -> dict[str, Any]:
     """Expand a trained base RecogniserV2 to ``target_classes`` via 3-stage curriculum."""
+    if quant_mode not in ("t2", "q8"):
+        raise ValueError(f"quant_mode must be 't2' or 'q8', got {quant_mode!r}")
     t0_total = time.perf_counter()
     if num_threads is not None and num_threads > 0:
         torch.set_num_threads(num_threads)
@@ -368,6 +381,8 @@ def run_curriculum_10k(
     requested_extra: list[str] = []
     if include_punct_alphanum:
         requested_extra.extend(PUNCT_ALPHANUM_CHARS)
+    if vn_punct_alphanum:
+        requested_extra.extend(VN_PUNCT_EXTRA)
     if extra_chars is not None:
         requested_extra.extend(str(ch) for ch in extra_chars)
 
@@ -568,7 +583,7 @@ def run_curriculum_10k(
         hard_class_ids,
         oversample_factor=hard_oversample_factor,
     )
-    punct_alphanum_set = frozenset(PUNCT_ALPHANUM_CHARS)
+    punct_alphanum_set = frozenset(PUNCT_ALPHANUM_CHARS) | frozenset(VN_PUNCT_EXTRA)
     punct_alphanum_new_ids = [
         char_to_idx[ch] for ch in extra_new_chars if ch in punct_alphanum_set
     ]
@@ -643,8 +658,11 @@ def run_curriculum_10k(
     )
     head_sec = time.perf_counter() - t0_head
 
-    # 5. Stage 2: Joint fine-tuning (differential LR + delayed margin + optional JEPA)
+    # 5. Stage 2: Joint fine-tuning (differential LR + delayed margin + optional cooldown & JEPA)
     t0_joint = time.perf_counter()
+    cooldown_frac = min(max(float(margin_cooldown_frac), 0.0), 0.5)
+    cooldown_steps = int(round(joint_steps * cooldown_frac)) if joint_steps > 1 else 0
+    main_joint_steps = max(1, joint_steps - cooldown_steps)
     joint_cfg = TrainConfig(
         freeze_backbone=False,
         lr=3e-4,
@@ -657,7 +675,7 @@ def run_curriculum_10k(
         jepa_mask_ratio=jepa_mask_ratio,
         jepa_cross_view=jepa_cross_view,
         batch_size=batch_size,
-        total_steps=joint_steps,
+        total_steps=main_joint_steps,
         num_threads=num_threads,
         seed=seed + 1,
         log_every=log_every,
@@ -674,15 +692,50 @@ def run_curriculum_10k(
         hard_pair_margin=hard_pair_margin,
         eval_train_max_samples=eval_max,
     )
+    if cooldown_steps > 0:
+        cooldown_cfg = TrainConfig(
+            freeze_backbone=False,
+            lr=1e-4,
+            backbone_lr=7.5e-5,
+            warmup_frac=0.0,
+            margin_start=0.0,
+            margin_end=0.0,
+            margin_ramp_frac=0.0,
+            margin_delay_frac=0.0,
+            jepa_lambda=jepa_lambda,
+            jepa_every=jepa_every,
+            jepa_mask_ratio=jepa_mask_ratio,
+            jepa_cross_view=jepa_cross_view,
+            batch_size=batch_size,
+            total_steps=cooldown_steps,
+            num_threads=num_threads,
+            seed=seed + 101,
+            log_every=log_every,
+            log_prefix="joint-cool",
+        )
+        res_joint = train_steps(
+            model_fp32,
+            x_train,
+            y_train,
+            cfg=cooldown_cfg,
+            sample_pool=sample_pool,
+            hard_pairs=hard_pair_ids,
+            hard_pair_weight=hard_pair_weight,
+            hard_pair_margin=hard_pair_margin,
+            eval_train_max_samples=eval_max,
+        )
     joint_sec = time.perf_counter() - t0_joint
 
     fp32_ckpt = out_path / "fp32.pt"
     torch.save(model_fp32.state_dict(), fp32_ckpt)
 
-    # 6. Stage 3: Warm-start t2 QAT (distilled + EMA by default)
+    # 6. Stage 3: Warm-start quantized QAT (t2 or q8; distilled + EMA by default)
     t0_qat = time.perf_counter()
     torch.manual_seed(seed + 2)
-    model_t2 = RecogniserV2(_make_v2_config(arch_key, n_target, ternary=True)).to(device)
+    qat_model_cfg = _make_v2_config(arch_key, n_target, ternary=True)
+    if quant_mode != "t2" or hasattr(qat_model_cfg, "quant_mode"):
+        qat_model_cfg = replace(qat_model_cfg, quant_mode=quant_mode)
+    model_t2 = RecogniserV2(qat_model_cfg).to(device)
     qat_cfg = TrainConfig(
         lr=5e-4,
         backbone_lr=5e-4,
@@ -734,7 +787,7 @@ def run_curriculum_10k(
         )
     qat_sec = time.perf_counter() - t0_qat
 
-    t2_ckpt = out_path / "t2.pt"
+    t2_ckpt = out_path / f"{quant_mode}.pt"
     torch.save(model_t2.state_dict(), t2_ckpt)
 
     # 7. Evaluate old / new / all held-out unseen-font accuracy & loss
@@ -838,6 +891,7 @@ def run_curriculum_10k(
 
     summary: dict[str, Any] = {
         "arch": arch_key,
+        "quant_mode": quant_mode,
         "device": str(device),
         "base_dir": str(base_path),
         "n_base_classes": n_base,
@@ -981,6 +1035,17 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument(
+        "--vn-punct-alphanum",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--quant-mode",
+        choices=("t2", "q8"),
+        default="t2",
+    )
+    parser.add_argument("--margin-cooldown-frac", type=float, default=0.0)
     parser.add_argument("--glyph-atlas-dir", type=Path, default=None)
     parser.add_argument("--glyph-atlas-max-per-char", type=int, default=15)
     parser.add_argument("--kuzushiji-parquet-dir", type=Path, default=None)
@@ -1024,6 +1089,9 @@ def main(argv: list[str] | None = None) -> None:
         hard_pair_margin=args.hard_pair_margin,
         modular_packs=args.modular_packs,
         include_punct_alphanum=args.include_punct_alphanum,
+        vn_punct_alphanum=args.vn_punct_alphanum,
+        quant_mode=args.quant_mode,
+        margin_cooldown_frac=args.margin_cooldown_frac,
         glyph_atlas_dir=args.glyph_atlas_dir,
         glyph_atlas_max_per_char=args.glyph_atlas_max_per_char,
         kuzushiji_parquet_dir=args.kuzushiji_parquet_dir,

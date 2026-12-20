@@ -302,6 +302,7 @@ def train_distilled_qat(
                 z_part = (
                     f" | z {last_telemetry['t2_zero_rate'] * 100:.1f}%"
                     if student_t2.cfg.ternary
+                    and getattr(student_t2.cfg, "quant_mode", "t2") == "t2"
                     else ""
                 )
                 print(

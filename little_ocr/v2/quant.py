@@ -99,19 +99,33 @@ def act_int8_ste(x: torch.Tensor) -> torch.Tensor:
 
 
 class QuantLinear(nn.Module):
-    """Bias-free linear layer with optional ternary weight + int8 activation STE."""
+    """Bias-free linear layer with optional ternary (t2) or q8 weight + int8 activation STE."""
 
-    def __init__(self, in_features: int, out_features: int, ternary: bool = False):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        ternary: bool = False,
+        quant_mode: str = "t2",
+    ):
         super().__init__()
+        if quant_mode not in ("t2", "q8"):
+            raise ValueError(f"Unsupported quant_mode {quant_mode!r}; expected 't2' or 'q8'")
         self.in_features = in_features
         self.out_features = out_features
         self.ternary = ternary
+        self.quant_mode = quant_mode
         self.weight = nn.Parameter(torch.empty(out_features, in_features))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.ternary:
             return F.linear(x, self.weight)
-        return F.linear(act_int8_ste(x), ternary_weight_ste(self.weight))
+        w_q = (
+            q8_weight_ste(self.weight)
+            if self.quant_mode == "q8"
+            else ternary_weight_ste(self.weight)
+        )
+        return F.linear(act_int8_ste(x), w_q)
 
 
 @torch.no_grad()
@@ -144,6 +158,13 @@ def dequantize_prototypes_q8(q_weight: torch.Tensor, scales: torch.Tensor) -> to
     return (
         q_weight.float().reshape(n, nb, BLOCK_Q8) * scales.float().unsqueeze(-1)
     ).reshape(n, d)
+
+
+def q8_weight_ste(w: torch.Tensor) -> torch.Tensor:
+    """Per-row 32-block symmetric int8 STE matching ``little_q8_quantize``."""
+    q, scales = quantize_prototypes_q8(w)
+    deq = dequantize_prototypes_q8(q, scales).to(device=w.device, dtype=w.dtype)
+    return _PassThrough.apply(w, deq)
 
 
 def q8_prototype_logits(

@@ -298,3 +298,37 @@ def test_punct_alphanum_in_all_modular_packs() -> None:
         pack_chars = charsets[pack_name]
         present = tuple(ch for ch in pack_chars if ch in sample_punct)
         assert present == sample_punct, f"{pack_name} missing or reordered punct/alphanum: {present}"
+
+
+def test_export_load_locr_nano_wide_q8_and_parity(tmp_path: Path) -> None:
+    torch.manual_seed(404)
+    cfg = V2Config.nano_wide(n_prototypes=50, ternary=True, quant_mode="q8")
+    model = RecogniserV2(cfg).eval()
+    pack = _make_vocab_pack(50)
+
+    est = model.estimate_bytes()
+    assert est["t2_backbone_bytes"] == 0
+    assert est["q8_backbone_bytes"] > 0
+
+    locr_path = tmp_path / "nano_wide_q8.locr"
+    q8_path = tmp_path / "nano_wide_q8.q8pack"
+    meta = export_locr(model, locr_path)
+    export_q8pack(model.head.weight, pack, q8_path, cos_scale=cfg.cos_scale)
+
+    assert meta["t2_bytes"] == 0
+    assert meta["q8_bytes"] == est["q8_backbone_bytes"]
+    assert meta["file_bytes"] < 2_000_000, f"Expected <2 MB .locr, got {meta['file_bytes']} B"
+
+    header, tensors = load_locr(locr_path)
+    assert header["config"]["quant_mode"] == "q8"
+    q8_entries = [e for e in header["tensors"] if e["format"] == "q8"]
+    assert len(q8_entries) == 4 * cfg.n_layers
+    assert all(e["format"] != "t2" for e in header["tensors"])
+    assert tensors["blocks.0.attn.qkv.weight.packed"].dtype == np.int8
+    assert tensors["blocks.0.attn.qkv.weight.scales"].dtype == np.float16
+
+    report = verify_little_infer_parity(model, locr_path, q8_path)
+    assert report["passed"] is True, f"q8 parity failed: {report}"
+    assert report["max_t2_weight_diff"] < 1e-5
+    assert report["max_embedding_diff"] < 1e-4
+    assert report["max_logit_diff"] < 1e-3

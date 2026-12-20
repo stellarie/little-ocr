@@ -49,8 +49,8 @@ class AugmentConfig:
     max_rotation_deg: float = 8.0
     blur_p: float = 0.25
     noise_std: float = 6.0
-    outline_p: float = 0.30
-    lowres_p: float = 0.40
+    outline_p: float = 0.20
+    lowres_p: float = 0.25
     lowres_min_px: int = 14
     lowres_max_px: int = 18
     jpeg_p: float = 0.20
@@ -189,13 +189,7 @@ def _apply_mild_ops(
         elif stroke_op == "erode":
             canvas = canvas.filter(ImageFilter.MinFilter(3))
 
-    # 2. Optional outline effect.
-    if cfg.outline_p > 0.0 and float(rng.random()) < cfg.outline_p:
-        dilated = canvas.filter(ImageFilter.MaxFilter(3))
-        eroded = canvas.filter(ImageFilter.MinFilter(3))
-        canvas = ImageChops.difference(dilated, eroded)
-
-    # 3. Small upright rotation only (never blind 90-degree rotation).
+    # 2. Small upright rotation only (never blind 90-degree rotation).
     if cfg.max_rotation_deg > 0.0:
         angle = float(rng.uniform(-cfg.max_rotation_deg, cfg.max_rotation_deg))
         canvas = canvas.rotate(
@@ -205,7 +199,7 @@ def _apply_mild_ops(
             fillcolor=0,
         )
 
-    # 4. Optional Gaussian blur.
+    # 3. Optional Gaussian blur.
     if cfg.blur_p > 0.0 and float(rng.random()) < cfg.blur_p:
         radius = float(rng.uniform(0.4, 1.0))
         canvas = canvas.filter(ImageFilter.GaussianBlur(radius=radius))
@@ -213,26 +207,118 @@ def _apply_mild_ops(
     return canvas
 
 
-def _composite_vn(
+def _composite_filled_outline(
     glyph_mask: Image.Image,
     size: int,
     scale: int,
     rng: np.random.Generator,
 ) -> np.ndarray:
+    """Composite a filled bright glyph over a dilated dark outer stroke halo."""
+    dilate_px = max(1, int(round(float(rng.uniform(0.75, 1.5)) * scale)))
+    kernel_size = 2 * dilate_px + 1
+    outline_mask = glyph_mask.filter(ImageFilter.MaxFilter(kernel_size))
+
+    bg_lum = float(rng.uniform(65.0, 145.0))
+    outline_lum = float(rng.uniform(0.0, 35.0))
+    outline_alpha = float(rng.uniform(0.85, 1.0))
+    fill_lum = float(rng.uniform(225.0, 255.0))
+
+    outline_a = (np.asarray(outline_mask, dtype=np.float32) / 255.0) * outline_alpha
+    glyph_a = np.asarray(glyph_mask, dtype=np.float32) / 255.0
+
+    comp = np.full(glyph_a.shape, bg_lum, dtype=np.float32)
+    comp = comp * (1.0 - outline_a) + outline_lum * outline_a
+    comp = comp * (1.0 - glyph_a) + fill_lum * glyph_a
+
+    comp_img = Image.fromarray(np.clip(np.rint(comp), 0, 255).astype(np.uint8), mode="L")
+    downsampled = comp_img.resize((size, size), Image.Resampling.LANCZOS)
+    return np.asarray(downsampled, dtype=np.float32)
+
+
+_VN_BG_PATHS_CACHE: dict[str, list[Path]] = {}
+_VN_BG_GRAY_CACHE: dict[str, np.ndarray] = {}
+_VN_BG_GRAY_CACHE_MAX = 128
+
+
+def _get_vn_backgrounds(bg_dir: Path | None = None) -> list[Path]:
+    """Return a lazy-cached sorted list of real anime/VN background image paths."""
+    target = (
+        bg_dir
+        if bg_dir is not None
+        else Path(__file__).resolve().parents[2] / "runs" / "steam_vn_corpus" / "backgrounds"
+    )
+    key = str(target)
+    if key not in _VN_BG_PATHS_CACHE:
+        if target.is_dir():
+            _VN_BG_PATHS_CACHE[key] = sorted(
+                p
+                for p in target.iterdir()
+                if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+            )
+        else:
+            _VN_BG_PATHS_CACHE[key] = []
+    return _VN_BG_PATHS_CACHE[key]
+
+
+def _load_vn_bg_crop(
+    bg_paths: list[Path],
+    h: int,
+    w: int,
+    rng: np.random.Generator,
+) -> np.ndarray | None:
+    """Load a random (h, w) grayscale crop from ``bg_paths``, or None on failure."""
+    if not bg_paths:
+        return None
+    path = bg_paths[int(rng.integers(0, len(bg_paths)))]
+    key = str(path)
+    arr = _VN_BG_GRAY_CACHE.get(key)
+    if arr is None:
+        try:
+            with Image.open(path) as img:
+                arr = np.asarray(img.convert("L"), dtype=np.float32)
+        except OSError:
+            return None
+        if len(_VN_BG_GRAY_CACHE) >= _VN_BG_GRAY_CACHE_MAX:
+            _VN_BG_GRAY_CACHE.pop(next(iter(_VN_BG_GRAY_CACHE)))
+        _VN_BG_GRAY_CACHE[key] = arr
+
+    bh, bw = arr.shape[:2]
+    if bh < h or bw < w:
+        resized = Image.fromarray(arr.astype(np.uint8), mode="L").resize(
+            (max(bw, w), max(bh, h)), Image.Resampling.BILINEAR
+        )
+        arr = np.asarray(resized, dtype=np.float32)
+        bh, bw = arr.shape[:2]
+
+    y0 = int(rng.integers(0, bh - h + 1)) if bh > h else 0
+    x0 = int(rng.integers(0, bw - w + 1)) if bw > w else 0
+    return arr[y0 : y0 + h, x0 : x0 + w]
+
+
+def _composite_vn(
+    glyph_mask: Image.Image,
+    size: int,
+    scale: int,
+    rng: np.random.Generator,
+    bg_dir: Path | None = None,
+) -> np.ndarray:
     """Composite light-on-dark VN dialog box glyph at 4x and downsample to (size, size)."""
     h, w = glyph_mask.size[1], glyph_mask.size[0]
 
-    # 1. Translucent VN dialog-box overlay over a gradient scene.
-    scene_lum = float(rng.uniform(45.0, 140.0))
-    grad_amp = float(rng.uniform(15.0, 45.0))
-    theta = float(rng.uniform(0.0, 2.0 * np.pi))
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    xx = (xx / max(1, w - 1)) - 0.5
-    yy = (yy / max(1, h - 1)) - 0.5
-    proj = xx * np.cos(theta) + yy * np.sin(theta)
-    scene = np.clip(scene_lum + grad_amp * proj, 0.0, 255.0)
+    # 1. Translucent VN dialog-box overlay over a real anime/VN background crop (or synthetic gradient fallback).
+    bg_paths = _get_vn_backgrounds(bg_dir)
+    scene = _load_vn_bg_crop(bg_paths, h=h, w=w, rng=rng)
+    if scene is None:
+        scene_lum = float(rng.uniform(45.0, 140.0))
+        grad_amp = float(rng.uniform(15.0, 45.0))
+        theta = float(rng.uniform(0.0, 2.0 * np.pi))
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        xx = (xx / max(1, w - 1)) - 0.5
+        yy = (yy / max(1, h - 1)) - 0.5
+        proj = xx * np.cos(theta) + yy * np.sin(theta)
+        scene = np.clip(scene_lum + grad_amp * proj, 0.0, 255.0)
     box_lum = float(rng.uniform(12.0, 50.0))
-    box_alpha = float(rng.uniform(0.55, 0.85))
+    box_alpha = float(rng.uniform(0.55, 0.80))
     comp = scene * (1.0 - box_alpha) + box_lum * box_alpha
 
     # 2. Blurred Gaussian texture (sigma 3-9, blur 0.5-1.5 output px).
@@ -265,11 +351,11 @@ def _composite_vn(
     outline_a = (np.asarray(outline_mask, dtype=np.float32) / 255.0) * outline_alpha
     comp = comp * (1.0 - outline_a) + outline_lum * outline_a
 
-    # 5. Bright glyph fill: 70% white (235-255), 30% colored-luma (155-234).
+    # 5. Bright glyph fill: 70% white (235-255), 30% colored-luma (185-234).
     if float(rng.random()) < 0.70:
         fill_lum = float(rng.uniform(235.0, 255.0))
     else:
-        fill_lum = float(rng.uniform(155.0, 234.0))
+        fill_lum = float(rng.uniform(185.0, 234.0))
     glyph_a = np.asarray(glyph_mask, dtype=np.float32) / 255.0
     comp = comp * (1.0 - glyph_a) + fill_lum * glyph_a
 
@@ -368,10 +454,13 @@ def render_glyph(
             return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
         # mild_bow or mild_wob
         canvas = _apply_mild_ops(canvas, cfg, rng)
-        downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
-        arr = np.asarray(downsampled, dtype=np.float32)
-        if profile == "mild_bow":
-            arr = 255.0 - arr
+        if cfg.outline_p > 0.0 and float(rng.random()) < cfg.outline_p:
+            arr = _composite_filled_outline(canvas, size=size, scale=scale, rng=rng)
+        else:
+            downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
+            arr = np.asarray(downsampled, dtype=np.float32)
+            if profile == "mild_bow":
+                arr = 255.0 - arr
         if cfg.noise_std > 0.0:
             arr = arr + rng.normal(0.0, cfg.noise_std, size=arr.shape).astype(np.float32)
         out = np.clip(np.rint(arr), 0, 255).astype(np.uint8)
@@ -379,11 +468,13 @@ def render_glyph(
 
     # Legacy independent-op mode when vn_profile_probs is None or empty.
     canvas = _apply_mild_ops(canvas, cfg, rng)
-    downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
-    arr = np.asarray(downsampled, dtype=np.float32)
-
-    if cfg.invert_p > 0.0 and float(rng.random()) < cfg.invert_p:
-        arr = 255.0 - arr
+    if cfg.outline_p > 0.0 and float(rng.random()) < cfg.outline_p:
+        arr = _composite_filled_outline(canvas, size=size, scale=scale, rng=rng)
+    else:
+        downsampled = canvas.resize((size, size), Image.Resampling.LANCZOS)
+        arr = np.asarray(downsampled, dtype=np.float32)
+        if cfg.invert_p > 0.0 and float(rng.random()) < cfg.invert_p:
+            arr = 255.0 - arr
 
     if cfg.noise_std > 0.0:
         arr = arr + rng.normal(0.0, cfg.noise_std, size=arr.shape).astype(np.float32)
