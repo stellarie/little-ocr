@@ -2,7 +2,7 @@
 
 # ♡ little-ocr ♡
 
-**无需 PyTorch、可在 CPU 上运行的轻量级三值化泛中日韩字符识别器~**
+**无需 PyTorch、可在 CPU 上运行的轻量级三值化与 `q8` 泛中日韩字符识别器~**
 
 [English](README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
@@ -12,45 +12,47 @@
 
 ## 这是什么？
 
-`little-ocr` 是一款面向泛中日韩汉字、假名、字母数字与古籍字体的紧凑型单字 OCR 引擎。
+`little-ocr` 是一款面向泛中日韩汉字、假名、字母数字与古籍字体的紧凑型单字 OCR 引擎与文本检测器。
 
-- **主干网络（`.locr`）**：三值化视觉编码器（`32x32` 灰度输入 -> `6x6` 步幅 4 填充 1 重叠分块 -> 4 层 RMSNorm/Attention/SwiGLU 且末层仅保留 CLS -> 128 维 L2 CosFace 向量），提供 `nano`、`nano_wide` 与 `base` 三种宽度配置。
+- **主干网络（`.locr`）**：视觉编码器（`32x32` 灰度输入 -> `6x6` 步幅 4 填充 1 重叠分块 -> 4 层 RMSNorm/Attention/SwiGLU 且末层仅保留 CLS -> 128 维 L2 CosFace 向量），支持三值化（`t2`）与 `q8`（`little_q8_gemm`）两种量化模式，提供 `nano`、`nano_wide` 与 `base` 三种宽度配置。
 - **模块化原型包（`.q8pack`）**：解耦的 `q8` 余弦原型表（`136 B/prototype`），可按需切分为独立原型包（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`），支持单独加载、组合加载或免重新训练追加零样本字符。
+- **文本检测器（`.ldet`）**：`det_nano_q8_v2`（`86.8 KB` `.ldet`），具备振假名感知行卷积核与动漫/VN/UI 难负样本训练（`0.0000` 难负样本误报率）。
+- **原生 Rust crate（`native/`）**：`ocr-formats`（`.locr` `t2`/`q8` + `.q8pack`）、`ocr-infer`（与 Python 数值一致性约 `~1e-7`）以及 `ocr-render`（基于 Rayon 的实时字形渲染器，达 `16,000` 字形/秒）。
 
-在 Python 中加载一个 `.locr` 主干与一个或多个 `.q8pack` 文件，即可在 CPU 上以毫秒级延迟获取 top-k 字符预测。
+在 Python 或 Rust 中加载一个 `.locr` 主干与一个或多个 `.q8pack` 文件，即可在 CPU 上以毫秒级延迟获取 top-k 字符预测。
 
 ### 模型架构
 
-| 架构 | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` 体积 |
+| 架构 | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` 体积（`t2` / `q8`） |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `nano` | `128` | `4` | `256` | `128` | `230 KB` |
-| `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` |
+| `nano` | `128` | `4` | `256` | `128` | `230 KB` / — |
+| `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` / `1.75 MB` |
 | `base` | `256` | `8` | `512` | `128` | — |
 
 ## 实测数据 (´ ˘ `)
 
-以下数据全部来自 `StandaloneRecogniser` 配合 `little_gemm.dll` 在 CPU 上的实测结果。`predict_topk` 快速路径（`np.argpartition`、预缓存 `ws_u16` 与向量化 `as_strided` 分块）将 10,000 原型的 CPU 延迟从 `11.80 ms` 降至 **`2.72 ms/char` p50**（`2.85 ms` p95），提速 **4.33×**。
+以下数据全部来自 `StandaloneRecogniser` 配合 `little_gemm.dll` / `little_q8_gemm` 在 CPU 上的实测结果。新一代冠军模型 **`v2_nano_wide_10k_q8`**（`10,084` 泛中日韩 + VN 标点/字母数字类别）在未见字体验证集（`37` 种字体共 `30,252` 样本）上取得 **`97.03%`** fp32（`0.367` loss）/ **`96.81%`** q8（`0.500` loss，仅降 `-0.22%`），同时磁盘占用仅 **`3.93 MB`**（`1.75 MB` `.locr` + `2.18 MB` `pan_cjk.q8pack`，`<= 5 MB`），常驻内存仅 **`3.62 MB`**（`< 5 MB`）。
 
 ### `nano_wide` 泛中日韩与课程学习实测
 
-训练使用 41 种 CJK 字体（含 Noto Sans/Serif SC & TC、BIZ UDMincho、Shippori Mincho 与行书/草书）、8 组高混淆字对，以及半透明 VN 对话框与 14–18 px 低分辨率/JPEG 增强（`render.py`）。
+训练使用多种 CJK 字体（含 Noto Sans/Serif SC & TC、BIZ UDMincho、Shippori Mincho 与行书/草书）、高混淆字对，以及半透明 VN 对话框与 14–18 px 低分辨率/JPEG 增强（`render.py`）。
 
-| 运行配置 | 类别数与范围 | Top-1（fp32 / q8） | CPU p50（`little_gemm`） | 常驻内存 | 磁盘占用 |
+| 运行配置 | 类别数与范围 | Top-1（fp32 / q8） | CPU p50 | 常驻内存 | 磁盘占用 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `v2_nano_wide_3200` | 3,200 类（33 种 CJK 字体含明朝/行书 + 14–18 px 低分辨率/JPEG） | `96.56%` / `96.06%`（`0.185` q8 loss） | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
-| `v2_nano_wide_10k_playbook` | 10,000 泛中日韩类别（41 种 CJK 字体 + 8 组高混淆字对 + VN 对话框增强） | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k 核心） | `2.72 ms`（`2.85 ms` p95） | `2.42 MiB`（`jp_core` 为 `1.51 MiB`） | `2.71 MiB` |
-| `v2_nano_wide_10k_alphanum` | 10,195 类（含 +195 ASCII/全角字母数字与 CJK 标点） | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+| **`v2_nano_wide_10k_q8`** | **10,084 泛中日韩 + VN 标点/字母数字（`quant_mode="q8"`，37 种未见字体验证）** | **`97.03%`**（`0.367` loss） / **`96.81%`**（`0.500` loss，`-0.22%`） | **`3.10 ms`** | **`3.62 MB`** | **`3.93 MB`**（`1.75 MB` `.locr` + `2.18 MB` `.q8pack`） |
+| `v2_nano_wide_10k_playbook` | 10,000 泛中日韩类别（`t2`，41 种 CJK 字体 + 8 组高混淆字对 + VN 对话框增强） | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k 核心） | `2.72 ms`（`2.85 ms` p95） | `2.42 MiB`（`jp_core` 为 `1.51 MiB`） | `2.71 MiB` |
+| `v2_nano_wide_3200` | 3,200 类（`t2`，33 种 CJK 字体含明朝/行书 + 14–18 px 低分辨率/JPEG） | `96.56%` / `96.06%`（`0.185` q8 loss） | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
 
-### 多类别与真实 VN 端到端评测（`v2_nano_wide_10k_playbook`）
+### 416 张多类别评测与检测器（`v2_nano_wide_10k_q8`，`7,192` 字）
 
 | 评测项 | 范围与裁切方式 | 实测结果 |
 | :--- | :--- | :--- |
-| 416 张多类别总计 | 行相对 26/32 em-box 裁切 | `95.06%` |
-| `kanken` | 印刷汉字子集 | `99.04%` |
-| `articles_graded` / `zh_sc_tc` | 分级文章与简繁中文文本 | `96.76%` / `95.47%` |
-| `orientations` | 横排与竖排文本 | `96.60%` |
-| `vn_scenes` / HD | 视觉小说场景（全部 / 高清） | `91.52%` / `98.18%` |
-| 真实 VN 端到端（`little-det` + `little-ocr` 10k） | 51 张日/中 Steam VN 截图，有界扩展 | `99.8 ms` 均值/对话框（`31.1 ms` `det` + `68.6 ms` `rec`） |
+| 416 张多类别总计 | `7,192` 字，CPU `3.10 ms/char` p50 | **`97.22%`** 字符 / **`72.84%`** 整行精确 |
+| `kanken` | 印刷汉字子集 | **`99.04%`** 字符 / **`97.12%`** 整行精确 |
+| `orientations` | 横排、竖排与倾斜文本 | **`98.45%`** 字符 / **`84.62%`** 整行精确（`tilted` `99.45%` / `96.15%`） |
+| `articles_graded` | 分级文章 | **`98.01%`** 字符 / **`66.35%`** 整行精确 |
+| `vn_scenes` | 视觉小说场景（`hd_pastel` / `lowres_crop`） | **`95.29%`** 字符（`hd_pastel` `98.68%`，`lowres_crop` `90.58%`） |
+| 检测器（`det_nano_q8_v2`） | 振假名感知行卷积核 + 动漫/VN/UI 难负样本 | `86.8 KB` `.ldet`，**`0.0000`** 难负样本误报率 |
 
 ### `nano` 基线与零样本实测（`runs/v2_nano_3200`）
 
@@ -69,7 +71,8 @@
 
 - Python `>= 3.11`
 - `numpy`、`pillow >= 13`、`fonttools`、`pyarrow`
-- 可选：`little_gemm.dll` 原生 C 加速库（缺失时自动回退至分块 NumPy）
+- 可选：`little_gemm.dll` / `little_q8_gemm` 原生 C 加速库（缺失时自动回退至分块 NumPy）
+- 可选：Rust 工具链，用于编译 `native/` crate（`ocr-formats`、`ocr-infer`、`ocr-render`）
 - 可选：`torch`（仅训练与 QAT 导出需要，推理无需安装）
 
 ## 安装
@@ -92,7 +95,7 @@ Pytest 会运行 v2 数据、模型、导出及独立运行时测试并输出全
 
 ## API
 
-`little_ocr.v2.runtime.StandaloneRecogniser` 零 PyTorch 依赖运行推理，支持可选 `little_gemm.dll` FFI 与有界 LRU 切片缓存。
+`little_ocr.v2.runtime.StandaloneRecogniser` 零 PyTorch 依赖运行推理，支持可选原生 GEMM FFI 与有界 LRU 切片缓存。
 
 | 方法 | 功能说明 |
 | :--- | :--- |
@@ -102,6 +105,14 @@ Pytest 会运行 v2 数据、模型、导出及独立运行时测试并输出全
 | `benchmark(iters=100, warmup=10)` | 在合成切片上测量 CPU p50/p95 毫秒级延迟。 |
 | `clear_cache()` | 清空有界 LRU 向量缓存与 top-k 预测缓存。 |
 
+### 原生 Rust crate（`native/`）
+
+| Crate | 功能说明 |
+| :--- | :--- |
+| `ocr-formats` | `.locr`（`t2` / `q8`）主干与 `.q8pack` 原型表的二进制读写解析库。 |
+| `ocr-infer` | 零依赖 Rust CPU 推理运行时，与 Python 保持约 `~1e-7` 数值一致性。 |
+| `ocr-render` | 基于 Rayon 的实时字形渲染器，面向训练与评测可达 `16,000` 字形/秒。 |
+
 ### 调用示例
 
 ```python
@@ -109,10 +120,9 @@ import numpy as np
 from little_ocr.v2.runtime import StandaloneRecogniser
 
 rec = StandaloneRecogniser(
-    locr_path="runs/v2_nano_wide_10k_playbook/little_ocr_v2_nano_wide.locr",
+    locr_path="runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr",
     q8pack_paths=[
-        "runs/v2_nano_wide_10k_playbook/packs/jp_core.q8pack",
-        "runs/v2_nano_wide_10k_playbook/packs/zh_sc.q8pack",
+        "runs/v2_nano_wide_10k_q8/pan_cjk.q8pack",
     ],
 )
 
@@ -129,6 +139,9 @@ print(hits[0])
 | `use_little_gemm` | `StandaloneRecogniser.__init__` | `True` |
 | `q8_chunk_size` | `StandaloneRecogniser.__init__` | `1024` |
 | `--arch` | `train_full.py`（`nano`、`nano_wide`、`base`） | `nano` |
+| `--quant-mode` | `curriculum.py`（`t2`、`q8`） | `t2` |
+| `--vn-punct-alphanum` / `--no-vn-punct-alphanum` | `curriculum.py` | `False` |
+| `--margin-cooldown-frac` | `curriculum.py` | `0.0` |
 | `--qat-distill` / `--no-qat-distill` | `train_full.py` / `curriculum.py` | `False` |
 | `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
 | `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
@@ -152,16 +165,16 @@ python -m pytest tests/ -v
 python -m little_ocr.v2.train_full --arch nano_wide --classes 3200 --qat-distill --out-dir runs/v2_nano_wide_3200
 ```
 
-通过课程学习将 3,200 类模型扩展至 10,000 泛中日韩类别，并导出模块化 `.q8pack`：
+通过课程学习将 3,200 类模型以 `q8` 模式扩展至 10,084 泛中日韩 + VN 标点/字母数字类别，并导出模块化 `.q8pack`：
 
 ```bash
-python -m little_ocr.v2.curriculum --base-dir runs/v2_nano_wide_3200 --target-classes 10000 --qat-distill --modular-packs --out-dir runs/v2_nano_wide_10k_playbook
+python -m little_ocr.v2.curriculum --base-dir runs/v2_nano_wide_3200 --target-classes 10000 --quant-mode q8 --vn-punct-alphanum --qat-distill --modular-packs --out-dir runs/v2_nano_wide_10k_q8
 ```
 
 从已有运行目录导出可选模块化 `.q8pack` 切片（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）：
 
 ```bash
-python -m little_ocr.v2.export --run-dir runs/v2_nano_wide_10k_playbook
+python -m little_ocr.v2.export --run-dir runs/v2_nano_wide_10k_q8
 ```
 
 启用可选的 JEPA 辅助损失（掩码与跨视角余弦隐空间预测，零推理与导出开销）：
