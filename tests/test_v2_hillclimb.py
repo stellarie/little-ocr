@@ -209,3 +209,73 @@ def test_train_distilled_qat_freeze_backbone_and_eval_max_samples():
     assert 0.0 <= res_sub["final_acc"] <= 1.0
     assert math.isfinite(res_sub["final_loss"]) and res_sub["final_loss"] > 0.0
     assert -1.0 <= res_sub["teacher_student_cos"] <= 1.0
+
+
+def test_train_distilled_qat_freeze_t2_frac():
+    """freeze_t2_frac=0.2 freezes quant_linears weights for the final 20% of steps and restores requires_grad."""
+    x_train, y_train = _make_synthetic_batch(n_classes=8, per_class=4, seed=37)
+
+    torch.manual_seed(42)
+    teacher_fp32 = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=False))
+    train_steps(
+        teacher_fp32,
+        x_train,
+        y_train,
+        cfg=TrainConfig(lr=3e-3, batch_size=32, total_steps=15, seed=42),
+    )
+
+    total_steps = 10
+    freeze_frac = 0.2
+    freeze_step = int((1.0 - freeze_frac) * total_steps)  # step 8
+
+    torch.manual_seed(42)
+    student_t2 = RecogniserV2(V2Config.nano(n_prototypes=8, ternary=True))
+
+    step_counter = {"n": 0}
+    frozen_snapshots: dict[str, torch.Tensor] = {}
+    head_at_freeze: list[torch.Tensor] = []
+    frozen_checks = {"count": 0}
+
+    def _pre_hook(module: nn.Module, _inputs) -> None:
+        if not module.training:
+            return
+        step = step_counter["n"]
+        step_counter["n"] += 1
+        if step == freeze_step:
+            for name, mod in student_t2.quant_linears():
+                assert mod.weight.requires_grad is False
+                frozen_snapshots[name] = mod.weight.detach().clone()
+            head_at_freeze.append(student_t2.head.weight.detach().clone())
+        elif step > freeze_step:
+            frozen_checks["count"] += 1
+            for name, mod in student_t2.quant_linears():
+                assert mod.weight.requires_grad is False
+                assert torch.equal(mod.weight.detach(), frozen_snapshots[name])
+
+    handle = student_t2.register_forward_pre_hook(_pre_hook)
+    try:
+        res = train_distilled_qat(
+            teacher_fp32,
+            student_t2,
+            x_train,
+            y_train,
+            train_cfg=TrainConfig(
+                lr=2e-3,
+                batch_size=32,
+                total_steps=total_steps,
+                seed=42,
+            ),
+            distill_cfg=DistillConfig(ema_decay=0.9, freeze_t2_frac=freeze_frac),
+        )
+    finally:
+        handle.remove()
+
+    assert len(frozen_snapshots) > 0
+    assert frozen_checks["count"] == total_steps - freeze_step - 1
+    # Non-quantized head weights continued updating during the frozen phase.
+    assert not torch.allclose(student_t2.head.weight.detach(), head_at_freeze[0], atol=1e-6)
+    # requires_grad restored for every parameter in finally:.
+    for param in student_t2.parameters():
+        assert param.requires_grad is True
+    assert res["ema_updates"] == total_steps
+    assert math.isfinite(res["final_loss"])

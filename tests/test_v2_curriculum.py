@@ -151,11 +151,22 @@ def test_curriculum_nano_wide_hard_pairs_and_modular_packs(tmp_path: Path) -> No
     assert defaults.qat_distill is True
     assert defaults.kl_temp == 3.0
     assert defaults.ema_decay == 0.999
+    assert defaults.freeze_t2_frac == 0.15
     assert defaults.hard_extra_per_char == 60
     assert defaults.hard_oversample_factor == 4
     assert defaults.hard_pair_weight == 0.5
     assert defaults.hard_pair_margin == 2.0
     assert defaults.modular_packs is True
+    assert HARD_CONFUSION_PAIRS == (
+        ("」", "亅"),
+        ("ぺ", "べ"),
+        ("ー", "一"),
+        ("っ", "つ"),
+        ("ゃ", "や"),
+        ("ょ", "よ"),
+        ("シ", "ツ"),
+        ("ソ", "ン"),
+    )
 
     base_chars = ("」", "亅", "ぺ", "べ", "ー", "一", "中", "国")
     base_dir = tmp_path / "base_nano_wide"
@@ -204,14 +215,17 @@ def test_curriculum_nano_wide_hard_pairs_and_modular_packs(tmp_path: Path) -> No
     assert summary["arch"] == "nano_wide"
     assert summary["n_base_classes"] == 8
     assert summary["n_classes"] == 12
-    assert summary["hard_focus"]["extra_samples"] == 6 * 3
-    assert summary["train_samples"] == 12 * 2 + 6 * 3
-    # 6 hard classes each have (2 + 3) = 5 samples -> 30 hard samples repeated (4 - 1) = 3x extra
-    assert summary["hard_focus"]["pool_size"] == summary["train_samples"] + 30 * 3
-    assert len(summary["hard_focus"]["active_pairs"]) == len(HARD_CONFUSION_PAIRS)
+    n_hard = len(summary["hard_focus"]["hard_chars_present"])
+    assert n_hard >= 6
+    assert summary["hard_focus"]["extra_samples"] == n_hard * 3
+    assert summary["train_samples"] == 12 * 2 + n_hard * 3
+    # Each hard class has (2 + 3) = 5 samples -> repeated (4 - 1) = 3x extra
+    assert summary["hard_focus"]["pool_size"] == summary["train_samples"] + n_hard * 5 * 3
+    expected_pairs = [("」", "亅"), ("ぺ", "べ"), ("ー", "一")]
+    assert len(summary["hard_focus"]["active_pairs"]) == len(expected_pairs)
 
     hard_val = summary["hard_pairs_val"]
-    for a, b in HARD_CONFUSION_PAIRS:
+    for a, b in expected_pairs:
         key = f"{a}/{b}"
         assert key in hard_val
         entry = hard_val[key]

@@ -18,7 +18,12 @@ from little_ocr.v2.render import (
     render_glyph,
 )
 from little_ocr.v2.shootout import filter_cjk_fonts, split_fonts
-from little_ocr.v2.taxonomy import PrototypeEntry, TaxonomyRegistry, VocabPack
+from little_ocr.v2.taxonomy import (
+    PUNCT_ALPHANUM_CHARS,
+    PrototypeEntry,
+    TaxonomyRegistry,
+    VocabPack,
+)
 
 
 def test_taxonomy_multi_pack_dedup_and_aggregation(tmp_path: Path) -> None:
@@ -333,3 +338,13 @@ def test_mincho_serif_fonts_present_in_train_and_val_splits() -> None:
     ]
     assert len(train_mincho) >= 3, f"Expected >=3 Mincho/serif fonts in train_fonts, got {train_mincho}"
     assert len(val_mincho) >= 1, f"Expected >=1 Mincho/serif font in val_fonts, got {val_mincho}"
+
+
+def test_augment_config_defaults_and_clean_punct_taxonomy() -> None:
+    cfg = AugmentConfig()
+    assert cfg.lowres_p == 0.40
+    assert cfg.outline_p == 0.30
+
+    assert "\uFF0C" in PUNCT_ALPHANUM_CHARS
+    for forbidden in ("゛", "゜", "´", "`"):
+        assert forbidden not in PUNCT_ALPHANUM_CHARS

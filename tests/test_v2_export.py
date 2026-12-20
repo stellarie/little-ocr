@@ -277,8 +277,10 @@ def test_export_modular_q8packs_and_multipack_runtime(tmp_path: Path) -> None:
 
 def test_punct_alphanum_in_all_modular_packs() -> None:
     assert len(PUNCT_ALPHANUM_CHARS) == len(set(PUNCT_ALPHANUM_CHARS))
-    # All printable ASCII 0x21..0x7E (94) + fullwidth alphanum (62) + CJK/JP punct
+    # All printable ASCII 0x21..0x7E except '`' (lookalike removed) + fullwidth alphanum (62) + CJK/JP punct
     for cp in (*range(0x21, 0x7F), *range(0xFF10, 0xFF1A), *range(0xFF21, 0xFF3B), *range(0xFF41, 0xFF5B)):
+        if chr(cp) == "`":
+            continue
         assert chr(cp) in PUNCT_ALPHANUM_CHARS
     for ch in PUNCT_ALPHANUM_CHARS:
         assert infer_script_id(ch) == "modern_ja"

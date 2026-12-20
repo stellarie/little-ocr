@@ -41,6 +41,11 @@ HARD_CONFUSION_PAIRS: tuple[tuple[str, str], ...] = (
     ("」", "亅"),
     ("ぺ", "べ"),
     ("ー", "一"),
+    ("っ", "つ"),
+    ("ゃ", "や"),
+    ("ょ", "よ"),
+    ("シ", "ツ"),
+    ("ソ", "ン"),
 )
 
 
@@ -303,6 +308,7 @@ def run_curriculum_10k(
     cos_weight: float = 0.5,
     ema_decay: float = 0.999,
     label_smoothing: float = 0.05,
+    freeze_t2_frac: float = 0.15,
     hard_extra_per_char: int = 60,
     hard_oversample_factor: int = 4,
     hard_pair_weight: float = 0.5,
@@ -698,6 +704,7 @@ def run_curriculum_10k(
             kl_temp=kl_temp,
             cos_weight=cos_weight,
             ema_decay=ema_decay,
+            freeze_t2_frac=freeze_t2_frac,
         )
         res_qat = train_distilled_qat(
             model_fp32,
@@ -959,6 +966,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cos-weight", type=float, default=0.5)
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--freeze-t2-frac", type=float, default=0.15)
     parser.add_argument("--hard-extra-per-char", type=int, default=60)
     parser.add_argument("--hard-oversample-factor", type=int, default=4)
     parser.add_argument("--hard-pair-weight", type=float, default=0.5)
@@ -1009,6 +1017,7 @@ def main(argv: list[str] | None = None) -> None:
         cos_weight=args.cos_weight,
         ema_decay=args.ema_decay,
         label_smoothing=args.label_smoothing,
+        freeze_t2_frac=args.freeze_t2_frac,
         hard_extra_per_char=args.hard_extra_per_char,
         hard_oversample_factor=args.hard_oversample_factor,
         hard_pair_weight=args.hard_pair_weight,

@@ -49,8 +49,8 @@ class AugmentConfig:
     max_rotation_deg: float = 8.0
     blur_p: float = 0.25
     noise_std: float = 6.0
-    outline_p: float = 0.15
-    lowres_p: float = 0.25
+    outline_p: float = 0.30
+    lowres_p: float = 0.40
     lowres_min_px: int = 14
     lowres_max_px: int = 18
     jpeg_p: float = 0.20
@@ -222,15 +222,18 @@ def _composite_vn(
     """Composite light-on-dark VN dialog box glyph at 4x and downsample to (size, size)."""
     h, w = glyph_mask.size[1], glyph_mask.size[0]
 
-    # 1. Background luminance (18-65) + random-direction linear gradient (10-35 levels).
-    bg_lum = float(rng.uniform(18.0, 65.0))
-    grad_amp = float(rng.uniform(10.0, 35.0))
+    # 1. Translucent VN dialog-box overlay over a gradient scene.
+    scene_lum = float(rng.uniform(45.0, 140.0))
+    grad_amp = float(rng.uniform(15.0, 45.0))
     theta = float(rng.uniform(0.0, 2.0 * np.pi))
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     xx = (xx / max(1, w - 1)) - 0.5
     yy = (yy / max(1, h - 1)) - 0.5
     proj = xx * np.cos(theta) + yy * np.sin(theta)
-    comp = bg_lum + grad_amp * proj
+    scene = np.clip(scene_lum + grad_amp * proj, 0.0, 255.0)
+    box_lum = float(rng.uniform(12.0, 50.0))
+    box_alpha = float(rng.uniform(0.55, 0.85))
+    comp = scene * (1.0 - box_alpha) + box_lum * box_alpha
 
     # 2. Blurred Gaussian texture (sigma 3-9, blur 0.5-1.5 output px).
     tex_sigma = float(rng.uniform(3.0, 9.0))
@@ -242,11 +245,11 @@ def _composite_vn(
     ) - 128.0
     comp = np.clip(comp + noise_blurred, 0.0, 255.0)
 
-    # 3. Black drop shadow: offset (+1..+2, +1..+2) output px, alpha 0.35-0.70, blur 0.5-1.0 output px.
-    dx = int(round(float(rng.uniform(1.0, 2.0)) * scale))
-    dy = int(round(float(rng.uniform(1.0, 2.0)) * scale))
-    shadow_alpha = float(rng.uniform(0.35, 0.70))
-    shadow_sigma = float(rng.uniform(0.5, 1.0)) * scale
+    # 3. Soft drop shadow: offset (+1..+2.5, +1..+2.5) output px, alpha 0.40-0.75, blur 0.6-1.4 output px.
+    dx = int(round(float(rng.uniform(1.0, 2.5)) * scale))
+    dy = int(round(float(rng.uniform(1.0, 2.5)) * scale))
+    shadow_alpha = float(rng.uniform(0.40, 0.75))
+    shadow_sigma = float(rng.uniform(0.6, 1.4)) * scale
     shadow_canvas = Image.new("L", (w, h), color=0)
     shadow_canvas.paste(glyph_mask, (dx, dy))
     shadow_canvas = shadow_canvas.filter(ImageFilter.GaussianBlur(radius=shadow_sigma))

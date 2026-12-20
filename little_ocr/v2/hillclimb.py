@@ -39,6 +39,7 @@ class DistillConfig:
     kl_temp: float = 2.0
     cos_weight: float = 0.5
     ema_decay: float = 0.995
+    freeze_t2_frac: float = 0.0
 
 
 class ModelEMA:
@@ -182,13 +183,29 @@ def train_distilled_qat(
     kl_w = float(distill_cfg.kl_weight)
     cos_w = float(distill_cfg.cos_weight)
     ls = float(distill_cfg.label_smoothing)
+    freeze_t2_frac = float(distill_cfg.freeze_t2_frac)
+    freeze_t2_step: int | None = (
+        int((1.0 - freeze_t2_frac) * train_cfg.total_steps)
+        if freeze_t2_frac > 0.0
+        else None
+    )
     telemetry_every = max(1, int(train_cfg.telemetry_every))
     t0 = time.perf_counter()
     ema_loss: float | None = None
     ema_acc: float | None = None
+    frozen_t2_saved: list[tuple[nn.Parameter, bool]] = []
 
     try:
         for step in range(train_cfg.total_steps):
+            if freeze_t2_step is not None and step == freeze_t2_step:
+                with torch.no_grad():
+                    for name, mod in student_t2.quant_linears():
+                        w_key = f"{name}.weight"
+                        if w_key in ema.shadow:
+                            mod.weight.copy_(ema.shadow[w_key])
+                        frozen_t2_saved.append((mod.weight, mod.weight.requires_grad))
+                        mod.weight.requires_grad_(False)
+                trainable_params = [p for p in trainable_params if p.requires_grad]
             if batch_size == n_samples:
                 bx, by = x_train, y_train
             else:
@@ -297,6 +314,8 @@ def train_distilled_qat(
                     flush=True,
                 )
     finally:
+        for p, orig_req_grad in frozen_t2_saved:
+            p.requires_grad_(orig_req_grad)
         for p, orig_req_grad in saved_requires_grad:
             p.requires_grad_(orig_req_grad)
 

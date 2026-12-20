@@ -31,16 +31,19 @@ MODULAR_PACK_NAMES: tuple[str, ...] = (
 
 _CJK_COMMON_PUNCT: tuple[str, ...] = tuple("。、「」『』！？・…（）〜")
 _JA_PUNCT: tuple[str, ...] = (*_CJK_COMMON_PUNCT, "ー")
+_EXCLUDED_PUNCT_LOOKALIKES: frozenset[str] = frozenset(("゛", "゜", "´", "`"))
 PUNCT_ALPHANUM_CHARS: tuple[str, ...] = tuple(
-    dict.fromkeys(
+    ch
+    for ch in dict.fromkeys(
         [
             *(chr(cp) for cp in range(0x21, 0x7F)),
             *(chr(cp) for cp in range(0xFF10, 0xFF1A)),
             *(chr(cp) for cp in range(0xFF21, 0xFF3B)),
             *(chr(cp) for cp in range(0xFF41, 0xFF5B)),
-            *"。、「」『』【】〈〉《》（）［］｛｝！？：；，．・…—―‐－〜～＋＝／＼＠＃＄％＆＊＇＂｀´々〆〇ヶヵ゛゜",
+            *"。、「」『』【】〈〉《》（）［］｛｝！？：；，．・…—―‐－〜～＋＝／＼＠＃＄％＆＊＇＂｀々〆〇ヶヵ",
         ]
     )
+    if ch not in _EXCLUDED_PUNCT_LOOKALIKES
 )
 _PUNCT_ALPHANUM_SET: frozenset[str] = frozenset(PUNCT_ALPHANUM_CHARS)
 _KANJI_L1_SET: frozenset[str] = frozenset(KANJI_L1)

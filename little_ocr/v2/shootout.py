@@ -78,26 +78,43 @@ _CJK_FONT_HINTS: tuple[str, ...] = (
 )
 
 
-def _supports_cjk(font_path: str, probe_chars: tuple[str, ...] = ("漢", "水", "電")) -> bool:
-    """Return True if the font renders distinct, non-empty glyphs for CJK probe chars."""
+def _supports_cjk(
+    font_path: str, probe_chars: tuple[str, ...] | None = None
+) -> bool:
+    """Return True if the font renders distinct, non-empty glyphs for CJK probe chars.
+
+    When ``probe_chars`` is None, accepts fonts that support either JP/TC
+    (``漢``, ``水``, ``電``) or SC-only (``中``, ``国``, ``水``) probe sets.
+    """
     try:
         font = ImageFont.truetype(font_path, size=32)
     except OSError:
         return False
 
-    rendered: list[bytes] = []
-    for ch in probe_chars:
-        img = Image.new("L", (48, 48), color=0)
-        draw = ImageDraw.Draw(img)
-        try:
-            draw.text((24, 24), ch, fill=255, font=font, anchor="mm")
-        except Exception:
-            return False
-        if img.getbbox() is None:
-            return False
-        rendered.append(img.tobytes())
+    probe_sets: tuple[tuple[str, ...], ...] = (
+        (probe_chars,)
+        if probe_chars is not None
+        else (("漢", "水", "電"), ("中", "国", "水"))
+    )
+    for chars in probe_sets:
+        rendered: list[bytes] = []
+        ok = True
+        for ch in chars:
+            img = Image.new("L", (48, 48), color=0)
+            draw = ImageDraw.Draw(img)
+            try:
+                draw.text((24, 24), ch, fill=255, font=font, anchor="mm")
+            except Exception:
+                ok = False
+                break
+            if img.getbbox() is None:
+                ok = False
+                break
+            rendered.append(img.tobytes())
+        if ok and len(set(rendered)) == len(chars):
+            return True
 
-    return len(set(rendered)) == len(probe_chars)
+    return False
 
 
 def _is_repo_data_font(font_path: str) -> bool:
@@ -108,7 +125,7 @@ def _is_repo_data_font(font_path: str) -> bool:
         return False
 
 
-def filter_cjk_fonts(all_fonts: list[str], max_fonts: int = 48) -> list[str]:
+def filter_cjk_fonts(all_fonts: list[str], max_fonts: int = 64) -> list[str]:
     """Filter discovered system and repo fonts to those that genuinely render CJK glyphs."""
     hinted = [
         p
