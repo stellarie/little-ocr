@@ -29,15 +29,28 @@ You load one `.locr` backbone and one or more `.q8pack` files in Python, and get
 
 ## Verified numbers (´ ˘ `)
 
-All figures below come from verified CPU runs using `StandaloneRecogniser` with `little_gemm.dll`.
+All figures below come from verified CPU runs using `StandaloneRecogniser` with `little_gemm.dll`. The `predict_topk` fast path (`np.argpartition`, pre-cached `ws_u16`, and vectorized `as_strided` patchify) brings 10,000-prototype CPU latency from `11.80 ms` down to **`2.72 ms/char` p50** (`2.85 ms` p95) — a **4.33×** speedup.
 
 ### `nano_wide` Pan-CJK & curriculum runs
+
+Training uses 41 CJK fonts (including Noto Sans/Serif SC & TC, BIZ UDMincho, Shippori Mincho, and gyousho/sousho), 8 hard-confusion pairs, and translucent VN-box plus 14–18 px low-res/JPEG augmentation (`render.py`).
 
 | Run | Classes & scope | Top-1 (fp32 / q8) | CPU p50 (`little_gemm`) | Resident RAM | Disk footprint |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `v2_nano_wide_3200` | 3,200 classes (33 CJK fonts incl. Mincho/gyousho + 14–18 px low-res/JPEG) | `96.56%` / `96.06%` (`0.185` q8 loss) | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
-| `v2_nano_wide_10k_playbook` | 10,000 Pan-CJK classes | `96.49%` (`0.306` loss) / `94.58%` (`96.35%` JP 3.2k core) | `10.04 ms` (`5.04 ms` on `jp_core`) | `2.42 MiB` (`1.51 MiB` on `jp_core`) | `2.71 MiB` |
+| `v2_nano_wide_10k_playbook` | 10,000 Pan-CJK classes (41 CJK fonts + 8 hard-confusion pairs + VN-box aug) | `96.49%` (`0.306` loss) / `94.58%` (`96.35%` JP 3.2k core) | `2.72 ms` (`2.85 ms` p95) | `2.42 MiB` (`1.51 MiB` on `jp_core`) | `2.71 MiB` |
 | `v2_nano_wide_10k_alphanum` | 10,195 classes (+195 ASCII/fullwidth alphanumerics & CJK punct) | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+
+### Multi-category & real VN end-to-end benchmarks (`v2_nano_wide_10k_playbook`)
+
+| Benchmark | Scope & framing | Measured result |
+| :--- | :--- | :--- |
+| 416-image multi-category overall | Line-relative 26/32 em-box framing | `95.06%` |
+| `kanken` | Printed kanji subset | `99.04%` |
+| `articles_graded` / `zh_sc_tc` | Graded articles & SC/TC text | `96.76%` / `95.47%` |
+| `orientations` | Horizontal & vertical text | `96.60%` |
+| `vn_scenes` / HD | Visual novel scenes (all / HD) | `91.52%` / `98.18%` |
+| Real VN end-to-end (`little-det` + `little-ocr` 10k) | 51 JP/ZH Steam VN screenshots, bounded expansion | `99.8 ms` mean/dialogue box (`31.1 ms` `det` + `68.6 ms` `rec`) |
 
 ### `nano` baseline & zero-shot (`runs/v2_nano_3200`)
 
@@ -120,6 +133,7 @@ print(hits[0])
 | `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
 | `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
 | `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
+| `--freeze-t2-frac` | `curriculum.py` | `0.15` |
 | `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
 | `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
 | `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |

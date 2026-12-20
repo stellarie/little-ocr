@@ -29,15 +29,28 @@ Python で `.locr` バックボーンと 1 つ以上の `.q8pack` ファイル�
 
 ## 実測データ (´ ˘ `)
 
-以下の数値はすべて、`little_gemm.dll` を使用した CPU 上での `StandaloneRecogniser` 検証結果です。
+以下の数値はすべて、`little_gemm.dll` を使用した CPU 上での `StandaloneRecogniser` 検証結果です。`predict_topk` 高速パス（`np.argpartition`、事前キャッシュ済み `ws_u16`、ベクトル化 `as_strided` パッチ化）により、10,000 プロトタイプの CPU レイテンシを `11.80 ms` から **`2.72 ms/char` p50**（`2.85 ms` p95）へと **4.33×** 高速化しました。
 
 ### `nano_wide` パン CJK・カリキュラム学習の検証結果
+
+学習には 41 種の CJK フォント（Noto Sans/Serif SC & TC、BIZ UDMincho、Shippori Mincho、行書・草書を含む）、8 組の難混同ペア、半透明 VN ウィンドウ＋14–18 px 低解像度/JPEG データ拡張（`render.py`）を使用しています。
 
 | 実行 | クラス数と範囲 | Top-1（fp32 / q8） | CPU p50（`little_gemm`） | 常駐メモリ | ディスク容量 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `v2_nano_wide_3200` | 3,200 クラス（明朝・行書を含む 33 CJK フォント＋14–18 px 低解像度/JPEG） | `96.56%` / `96.06%`（`0.185` q8 loss） | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
-| `v2_nano_wide_10k_playbook` | 10,000 パン CJK クラス | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k コア） | `10.04 ms`（`jp_core` 時 `5.04 ms`） | `2.42 MiB`（`jp_core` 時 `1.51 MiB`） | `2.71 MiB` |
+| `v2_nano_wide_10k_playbook` | 10,000 パン CJK クラス（41 CJK フォント＋8 組の難混同ペア＋VN 拡張） | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k コア） | `2.72 ms`（`2.85 ms` p95） | `2.42 MiB`（`jp_core` 時 `1.51 MiB`） | `2.71 MiB` |
 | `v2_nano_wide_10k_alphanum` | 10,195 クラス（+195 ASCII/全角英数字・CJK 句読点） | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+
+### マルチカテゴリ・実 VN エンドツーエンド評価（`v2_nano_wide_10k_playbook`）
+
+| 評価項目 | 対象・フレーミング | 実測結果 |
+| :--- | :--- | :--- |
+| 416 枚マルチカテゴリ全体 | 行相対 26/32 em-box フレーミング | `95.06%` |
+| `kanken` | 印刷漢字サブセット | `99.04%` |
+| `articles_graded` / `zh_sc_tc` | 段階別記事・簡体字/繁体字テキスト | `96.76%` / `95.47%` |
+| `orientations` | 横書き・縦書きテキスト | `96.60%` |
+| `vn_scenes` / HD | ビジュアルノベルシーン（全体 / HD） | `91.52%` / `98.18%` |
+| 実 VN エンドツーエンド（`little-det` + `little-ocr` 10k） | 日中 Steam VN スクリーンショット 51 枚、有界拡張 | `99.8 ms` 平均/会話枠（`31.1 ms` `det` + `68.6 ms` `rec`） |
 
 ### `nano` ベースラインとゼロショット（`runs/v2_nano_3200`）
 
@@ -120,6 +133,7 @@ print(hits[0])
 | `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
 | `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
 | `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
+| `--freeze-t2-frac` | `curriculum.py` | `0.15` |
 | `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
 | `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
 | `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |

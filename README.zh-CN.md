@@ -29,15 +29,28 @@
 
 ## 实测数据 (´ ˘ `)
 
-以下数据全部来自 `StandaloneRecogniser` 配合 `little_gemm.dll` 在 CPU 上的实测结果。
+以下数据全部来自 `StandaloneRecogniser` 配合 `little_gemm.dll` 在 CPU 上的实测结果。`predict_topk` 快速路径（`np.argpartition`、预缓存 `ws_u16` 与向量化 `as_strided` 分块）将 10,000 原型的 CPU 延迟从 `11.80 ms` 降至 **`2.72 ms/char` p50**（`2.85 ms` p95），提速 **4.33×**。
 
 ### `nano_wide` 泛中日韩与课程学习实测
+
+训练使用 41 种 CJK 字体（含 Noto Sans/Serif SC & TC、BIZ UDMincho、Shippori Mincho 与行书/草书）、8 组高混淆字对，以及半透明 VN 对话框与 14–18 px 低分辨率/JPEG 增强（`render.py`）。
 
 | 运行配置 | 类别数与范围 | Top-1（fp32 / q8） | CPU p50（`little_gemm`） | 常驻内存 | 磁盘占用 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `v2_nano_wide_3200` | 3,200 类（33 种 CJK 字体含明朝/行书 + 14–18 px 低分辨率/JPEG） | `96.56%` / `96.06%`（`0.185` q8 loss） | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
-| `v2_nano_wide_10k_playbook` | 10,000 泛中日韩类别 | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k 核心） | `10.04 ms`（`jp_core` 为 `5.04 ms`） | `2.42 MiB`（`jp_core` 为 `1.51 MiB`） | `2.71 MiB` |
+| `v2_nano_wide_10k_playbook` | 10,000 泛中日韩类别（41 种 CJK 字体 + 8 组高混淆字对 + VN 对话框增强） | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k 核心） | `2.72 ms`（`2.85 ms` p95） | `2.42 MiB`（`jp_core` 为 `1.51 MiB`） | `2.71 MiB` |
 | `v2_nano_wide_10k_alphanum` | 10,195 类（含 +195 ASCII/全角字母数字与 CJK 标点） | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+
+### 多类别与真实 VN 端到端评测（`v2_nano_wide_10k_playbook`）
+
+| 评测项 | 范围与裁切方式 | 实测结果 |
+| :--- | :--- | :--- |
+| 416 张多类别总计 | 行相对 26/32 em-box 裁切 | `95.06%` |
+| `kanken` | 印刷汉字子集 | `99.04%` |
+| `articles_graded` / `zh_sc_tc` | 分级文章与简繁中文文本 | `96.76%` / `95.47%` |
+| `orientations` | 横排与竖排文本 | `96.60%` |
+| `vn_scenes` / HD | 视觉小说场景（全部 / 高清） | `91.52%` / `98.18%` |
+| 真实 VN 端到端（`little-det` + `little-ocr` 10k） | 51 张日/中 Steam VN 截图，有界扩展 | `99.8 ms` 均值/对话框（`31.1 ms` `det` + `68.6 ms` `rec`） |
 
 ### `nano` 基线与零样本实测（`runs/v2_nano_3200`）
 
@@ -120,6 +133,7 @@ print(hits[0])
 | `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
 | `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
 | `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
+| `--freeze-t2-frac` | `curriculum.py` | `0.15` |
 | `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
 | `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
 | `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |
