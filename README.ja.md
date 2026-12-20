@@ -12,16 +12,34 @@
 
 ## これは何？
 
-`little-ocr` は、パン CJK 漢字・仮名・古籍文字向けのコンパクトな 1 文字 OCR エンジンです。
+`little-ocr` は、パン CJK 漢字・仮名・英数字・古籍文字向けのコンパクトな 1 文字 OCR エンジンです。
 
-- **バックボーン（`.locr`）**: `v2 Nano` 3 値化ビジョンエンコーダー（`32x32` グレースケール -> `6x6` ストライド 4・パディング 1 の重複パッチ -> 4 層 RMSNorm/Attention/SwiGLU（最終ブロックは CLS のみ）-> 128 次元 L2 CosFace 埋め込み）です。
-- **プロトタイプパック（`.q8pack`）**: 分離型の `q8` コサインプロトタイプテーブル（`136 B/prototype`）です。再学習なしでホットスワップやゼロショット文字の追加ができます。
+- **バックボーン（`.locr`）**: 3 値化ビジョンエンコーダー（`32x32` グレースケール -> `6x6` ストライド 4・パディング 1 の重複パッチ -> 4 層 RMSNorm/Attention/SwiGLU（最終ブロックは CLS のみ）-> 128 次元 L2 CosFace 埋め込み）です。`nano`、`nano_wide`、`base` の 3 構成を用意しています。
+- **モジュラープロトタイプパック（`.q8pack`）**: 分離型の `q8` コサインプロトタイプテーブル（`136 B/prototype`）です。選択可能なパック（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）へ分割でき、単体読み込み・複数併用・再学習なしのゼロショット追加に対応します。
 
 Python で `.locr` バックボーンと 1 つ以上の `.q8pack` ファイルを読み込むだけで、CPU 上にてミリ秒単位で top-k 文字予測を取得できます。
 
+### アーキテクチャ
+
+| 構成 | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` サイズ |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `nano` | `128` | `4` | `256` | `128` | `230 KB` |
+| `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` |
+| `base` | `256` | `8` | `512` | `128` | — |
+
 ## 実測データ (´ ˘ `)
 
-以下の数値はすべて、`little_gemm` を使用した CPU 上での検証済み 3,200 クラス `v2 Nano` 実行（`runs/v2_nano_3200`）に基づくものです。
+以下の数値はすべて、`little_gemm.dll` を使用した CPU 上での `StandaloneRecogniser` 検証結果です。
+
+### `nano_wide` パン CJK・カリキュラム学習の検証結果
+
+| 実行 | クラス数と範囲 | Top-1（fp32 / q8） | CPU p50（`little_gemm`） | 常駐メモリ | ディスク容量 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `v2_nano_wide_3200` | 3,200 クラス（明朝・行書を含む 33 CJK フォント＋14–18 px 低解像度/JPEG） | `96.56%` / `96.06%`（`0.185` q8 loss） | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
+| `v2_nano_wide_10k_playbook` | 10,000 パン CJK クラス | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k コア） | `10.04 ms`（`jp_core` 時 `5.04 ms`） | `2.42 MiB`（`jp_core` 時 `1.51 MiB`） | `2.71 MiB` |
+| `v2_nano_wide_10k_alphanum` | 10,195 クラス（+195 ASCII/全角英数字・CJK 句読点） | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+
+### `nano` ベースラインとゼロショット（`runs/v2_nano_3200`）
 
 | 指標 | 実測値 |
 | :--- | :--- |
@@ -78,10 +96,10 @@ import numpy as np
 from little_ocr.v2.runtime import StandaloneRecogniser
 
 rec = StandaloneRecogniser(
-    locr_path="runs/v2_nano_3200/little_ocr_v2_nano.locr",
+    locr_path="runs/v2_nano_wide_10k_playbook/little_ocr_v2_nano_wide.locr",
     q8pack_paths=[
-        "runs/v2_nano_3200/pan_cjk.q8pack",
-        "runs/v2_nano_3200/zeroshot_1000.q8pack",
+        "runs/v2_nano_wide_10k_playbook/packs/jp_core.q8pack",
+        "runs/v2_nano_wide_10k_playbook/packs/zh_sc.q8pack",
     ],
 )
 
@@ -97,9 +115,14 @@ print(hits[0])
 | `cache_size` | `StandaloneRecogniser.__init__` | `256` |
 | `use_little_gemm` | `StandaloneRecogniser.__init__` | `True` |
 | `q8_chunk_size` | `StandaloneRecogniser.__init__` | `1024` |
-| `--jepa-lambda` | `train_full.py` / `shootout.py` | `0.0` |
-| `--jepa-mask-ratio` | `train_full.py` / `shootout.py` | `0.25` |
-| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `shootout.py` | `True` |
+| `--arch` | `train_full.py`（`nano`、`nano_wide`、`base`） | `nano` |
+| `--qat-distill` / `--no-qat-distill` | `train_full.py` / `curriculum.py` | `False` |
+| `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
+| `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
+| `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
+| `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
+| `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
+| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |
 
 ## 開発 (｀ω´)ゞ
 
@@ -109,10 +132,22 @@ print(hits[0])
 python -m pytest tests/ -v
 ```
 
-`v2 Nano` バックボーンと `.q8pack` プロトタイプテーブルを学習・エクスポートします：
+QAT 蒸留を有効にして `nano_wide` 3,200 クラスバックボーンを学習・エクスポートします：
 
 ```bash
-python -m little_ocr.v2.train_full --arch nano --classes 3200 --out-dir runs/v2_nano_3200
+python -m little_ocr.v2.train_full --arch nano_wide --classes 3200 --qat-distill --out-dir runs/v2_nano_wide_3200
+```
+
+カリキュラム学習で 3,200 クラスから 10,000 パン CJK クラスへ拡張し、モジュラー `.q8pack` をエクスポートします：
+
+```bash
+python -m little_ocr.v2.curriculum --base-dir runs/v2_nano_wide_3200 --target-classes 10000 --qat-distill --modular-packs --out-dir runs/v2_nano_wide_10k_playbook
+```
+
+既存の実行ディレクトリから選択可能なモジュラー `.q8pack`（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）をエクスポートします：
+
+```bash
+python -m little_ocr.v2.export --run-dir runs/v2_nano_wide_10k_playbook
 ```
 
 オプトインの JEPA 補助損失（マスク＋クロスビューのコサイン潜在予測、推論・エクスポートのオーバーヘッドはゼロ）を有効にして学習します：

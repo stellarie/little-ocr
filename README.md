@@ -12,16 +12,34 @@ English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [�
 
 ## What is this?
 
-`little-ocr` is a compact single-character OCR engine for Pan-CJK, Kana, and historical scripts.
+`little-ocr` is a compact single-character OCR engine for Pan-CJK, Kana, alphanumerics, and historical scripts.
 
-- **Backbone (`.locr`)**: A `v2 Nano` ternary vision encoder (`32x32` grayscale -> `6x6` stride-4 pad-1 overlapping patches -> 4-layer RMSNorm/Attention/SwiGLU with final-block CLS-only -> 128-d L2 CosFace embedding).
-- **Prototype pack (`.q8pack`)**: A decoupled `q8` cosine-prototype table (`136 B/prototype`) that you can hot-swap or extend with zero-shot characters without retraining.
+- **Backbone (`.locr`)**: A ternary vision encoder (`32x32` grayscale -> `6x6` stride-4 pad-1 overlapping patches -> 4-layer RMSNorm/Attention/SwiGLU with final-block CLS-only -> 128-d L2 CosFace embedding) available in `nano`, `nano_wide`, and `base` widths.
+- **Modular prototype packs (`.q8pack`)**: Decoupled `q8` cosine-prototype tables (`136 B/prototype`) sliced into selectable packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) that you can load individually, combine, or extend with zero-shot characters without retraining.
 
-You load a `.locr` backbone and one or more `.q8pack` files in Python, and get top-k character predictions in milliseconds on CPU.
+You load one `.locr` backbone and one or more `.q8pack` files in Python, and get top-k character predictions in milliseconds on CPU.
+
+### Architectures
+
+| Arch | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` size |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `nano` | `128` | `4` | `256` | `128` | `230 KB` |
+| `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` |
+| `base` | `256` | `8` | `512` | `128` | — |
 
 ## Verified numbers (´ ˘ `)
 
-All figures below come from the verified 3,200-class `v2 Nano` run (`runs/v2_nano_3200`) on CPU with `little_gemm`.
+All figures below come from verified CPU runs using `StandaloneRecogniser` with `little_gemm.dll`.
+
+### `nano_wide` Pan-CJK & curriculum runs
+
+| Run | Classes & scope | Top-1 (fp32 / q8) | CPU p50 (`little_gemm`) | Resident RAM | Disk footprint |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `v2_nano_wide_3200` | 3,200 classes (33 CJK fonts incl. Mincho/gyousho + 14–18 px low-res/JPEG) | `96.56%` / `96.06%` (`0.185` q8 loss) | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
+| `v2_nano_wide_10k_playbook` | 10,000 Pan-CJK classes | `96.49%` (`0.306` loss) / `94.58%` (`96.35%` JP 3.2k core) | `10.04 ms` (`5.04 ms` on `jp_core`) | `2.42 MiB` (`1.51 MiB` on `jp_core`) | `2.71 MiB` |
+| `v2_nano_wide_10k_alphanum` | 10,195 classes (+195 ASCII/fullwidth alphanumerics & CJK punct) | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+
+### `nano` baseline & zero-shot (`runs/v2_nano_3200`)
 
 | Metric | Measured value |
 | :--- | :--- |
@@ -78,10 +96,10 @@ import numpy as np
 from little_ocr.v2.runtime import StandaloneRecogniser
 
 rec = StandaloneRecogniser(
-    locr_path="runs/v2_nano_3200/little_ocr_v2_nano.locr",
+    locr_path="runs/v2_nano_wide_10k_playbook/little_ocr_v2_nano_wide.locr",
     q8pack_paths=[
-        "runs/v2_nano_3200/pan_cjk.q8pack",
-        "runs/v2_nano_3200/zeroshot_1000.q8pack",
+        "runs/v2_nano_wide_10k_playbook/packs/jp_core.q8pack",
+        "runs/v2_nano_wide_10k_playbook/packs/zh_sc.q8pack",
     ],
 )
 
@@ -97,9 +115,14 @@ print(hits[0])
 | `cache_size` | `StandaloneRecogniser.__init__` | `256` |
 | `use_little_gemm` | `StandaloneRecogniser.__init__` | `True` |
 | `q8_chunk_size` | `StandaloneRecogniser.__init__` | `1024` |
-| `--jepa-lambda` | `train_full.py` / `shootout.py` | `0.0` |
-| `--jepa-mask-ratio` | `train_full.py` / `shootout.py` | `0.25` |
-| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `shootout.py` | `True` |
+| `--arch` | `train_full.py` (`nano`, `nano_wide`, `base`) | `nano` |
+| `--qat-distill` / `--no-qat-distill` | `train_full.py` / `curriculum.py` | `False` |
+| `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
+| `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
+| `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
+| `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
+| `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
+| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |
 
 ## Develop (｀ω´)ゞ
 
@@ -109,10 +132,22 @@ Run the full test suite:
 python -m pytest tests/ -v
 ```
 
-Train and export a `v2 Nano` backbone and `.q8pack` prototype table:
+Train and export a `nano_wide` 3,200-class backbone with QAT distillation:
 
 ```bash
-python -m little_ocr.v2.train_full --arch nano --classes 3200 --out-dir runs/v2_nano_3200
+python -m little_ocr.v2.train_full --arch nano_wide --classes 3200 --qat-distill --out-dir runs/v2_nano_wide_3200
+```
+
+Expand a 3,200-class run to 10,000 Pan-CJK classes with curriculum training and modular `.q8pack` export:
+
+```bash
+python -m little_ocr.v2.curriculum --base-dir runs/v2_nano_wide_3200 --target-classes 10000 --qat-distill --modular-packs --out-dir runs/v2_nano_wide_10k_playbook
+```
+
+Export selectable modular `.q8pack` slices (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) from an existing run:
+
+```bash
+python -m little_ocr.v2.export --run-dir runs/v2_nano_wide_10k_playbook
 ```
 
 Enable the opt-in JEPA auxiliary loss (masked + cross-view cosine latent prediction, zero inference or export overhead):

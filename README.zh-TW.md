@@ -12,16 +12,34 @@
 
 ## 這是什麼？
 
-`little-ocr` 是一款針對泛中日韓漢字、假名與古籍字體設計的精巧型單字 OCR 引擎。
+`little-ocr` 是一款針對泛中日韓漢字、假名、英數字與古籍字體設計的精巧型單字 OCR 引擎。
 
-- **主幹網路（`.locr`）**：`v2 Nano` 三值化視覺編碼器（`32x32` 灰階輸入 -> `6x6` 步幅 4 填充 1 重疊分塊 -> 4 層 RMSNorm/Attention/SwiGLU 且末層僅保留 CLS -> 128 維 L2 CosFace 向量）。
-- **原型包（`.q8pack`）**：解耦的 `q8` 餘弦原型表（`136 B/prototype`），免重新訓練即可熱替換或擴充零樣本字元。
+- **主幹網路（`.locr`）**：三值化視覺編碼器（`32x32` 灰階輸入 -> `6x6` 步幅 4 填充 1 重疊分塊 -> 4 層 RMSNorm/Attention/SwiGLU 且末層僅保留 CLS -> 128 維 L2 CosFace 向量），提供 `nano`、`nano_wide` 與 `base` 三種寬度設定。
+- **模組化原型包（`.q8pack`）**：解耦的 `q8` 餘弦原型表（`136 B/prototype`），可依需求切分為獨立原型包（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`），支援單獨載入、組合載入或免重新訓練擴充零樣本字元。
 
 在 Python 中載入一個 `.locr` 主幹與一個或多個 `.q8pack` 檔案，即可在 CPU 上以毫秒級延遲取得 top-k 字元預測。
 
+### 模型架構
+
+| 架構 | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` 大小 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `nano` | `128` | `4` | `256` | `128` | `230 KB` |
+| `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` |
+| `base` | `256` | `8` | `512` | `128` | — |
+
 ## 實測數據 (´ ˘ `)
 
-以下數據皆來自 `runs/v2_nano_3200` 中經驗證的 3,200 類 `v2 Nano` 模型於 CPU（`little_gemm`）的實測結果。
+以下數據皆來自 `StandaloneRecogniser` 搭配 `little_gemm.dll` 於 CPU 的實測結果。
+
+### `nano_wide` 泛中日韓與課程學習實測
+
+| 執行設定 | 類別數與範圍 | Top-1（fp32 / q8） | CPU p50（`little_gemm`） | 常駐記憶體 | 磁碟佔用 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `v2_nano_wide_3200` | 3,200 類（33 種 CJK 字型含明朝/行書 + 14–18 px 低解析度/JPEG） | `96.56%` / `96.06%`（`0.185` q8 loss） | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
+| `v2_nano_wide_10k_playbook` | 10,000 泛中日韓類別 | `96.49%`（`0.306` loss） / `94.58%`（`96.35%` JP 3.2k 核心） | `10.04 ms`（`jp_core` 為 `5.04 ms`） | `2.42 MiB`（`jp_core` 為 `1.51 MiB`） | `2.71 MiB` |
+| `v2_nano_wide_10k_alphanum` | 10,195 類（含 +195 ASCII/全形英數字與 CJK 標點） | `94.79%` / `89.65%` | `10.31 ms` | `2.45 MiB` | — |
+
+### `nano` 基線與零樣本實測（`runs/v2_nano_3200`）
 
 | 指標 | 實測值 |
 | :--- | :--- |
@@ -78,10 +96,10 @@ import numpy as np
 from little_ocr.v2.runtime import StandaloneRecogniser
 
 rec = StandaloneRecogniser(
-    locr_path="runs/v2_nano_3200/little_ocr_v2_nano.locr",
+    locr_path="runs/v2_nano_wide_10k_playbook/little_ocr_v2_nano_wide.locr",
     q8pack_paths=[
-        "runs/v2_nano_3200/pan_cjk.q8pack",
-        "runs/v2_nano_3200/zeroshot_1000.q8pack",
+        "runs/v2_nano_wide_10k_playbook/packs/jp_core.q8pack",
+        "runs/v2_nano_wide_10k_playbook/packs/zh_sc.q8pack",
     ],
 )
 
@@ -97,9 +115,14 @@ print(hits[0])
 | `cache_size` | `StandaloneRecogniser.__init__` | `256` |
 | `use_little_gemm` | `StandaloneRecogniser.__init__` | `True` |
 | `q8_chunk_size` | `StandaloneRecogniser.__init__` | `1024` |
-| `--jepa-lambda` | `train_full.py` / `shootout.py` | `0.0` |
-| `--jepa-mask-ratio` | `train_full.py` / `shootout.py` | `0.25` |
-| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `shootout.py` | `True` |
+| `--arch` | `train_full.py`（`nano`、`nano_wide`、`base`） | `nano` |
+| `--qat-distill` / `--no-qat-distill` | `train_full.py` / `curriculum.py` | `False` |
+| `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
+| `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
+| `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
+| `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
+| `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
+| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |
 
 ## 開發 (｀ω´)ゞ
 
@@ -109,10 +132,22 @@ print(hits[0])
 python -m pytest tests/ -v
 ```
 
-訓練並匯出 `v2 Nano` 主幹網路與 `.q8pack` 原型表：
+使用 QAT 蒸餾訓練並匯出 `nano_wide` 3,200 類主幹網路：
 
 ```bash
-python -m little_ocr.v2.train_full --arch nano --classes 3200 --out-dir runs/v2_nano_3200
+python -m little_ocr.v2.train_full --arch nano_wide --classes 3200 --qat-distill --out-dir runs/v2_nano_wide_3200
+```
+
+透過課程學習將 3,200 類模型擴展至 10,000 泛中日韓類別，並匯出模組化 `.q8pack`：
+
+```bash
+python -m little_ocr.v2.curriculum --base-dir runs/v2_nano_wide_3200 --target-classes 10000 --qat-distill --modular-packs --out-dir runs/v2_nano_wide_10k_playbook
+```
+
+從既有執行目錄匯出可選模組化 `.q8pack` 切片（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）：
+
+```bash
+python -m little_ocr.v2.export --run-dir runs/v2_nano_wide_10k_playbook
 ```
 
 啟用選用的 JEPA 輔助損失（遮罩與跨視角餘弦潛在空間預測，零推論與匯出開銷）：
