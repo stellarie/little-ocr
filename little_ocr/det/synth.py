@@ -80,6 +80,15 @@ _JP_CHARS: str = (
     "0123456789！？。「」・ー"
 )
 
+_FURIGANA_KANA: str = (
+    "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
+)
+
+
+def _is_kanji(ch: str) -> bool:
+    code = ord(ch)
+    return 0x4E00 <= code <= 0x9FFF
+
 
 @dataclass
 class SynthConfig:
@@ -98,6 +107,7 @@ class SynthConfig:
     p_hard_neg_only: float = 0.10
     p_ui_chrome: float = 0.55
     p_anime_textures: float = 0.55
+    p_furigana: float = 0.35
 
 
 @lru_cache(maxsize=1)
@@ -640,6 +650,41 @@ def _draw_ui_icons_badges(
             draw.polygon(pts, fill=fill, outline=outline)
 
 
+def _draw_nameplate_bars_and_hairlines(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw decorative VN nameplate accent bars and thin horizontal panel hairlines (zero text)."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    n_items = int(rng.integers(2, 5))
+    for _ in range(n_items):
+        col = (
+            int(rng.integers(185, 255)),
+            int(rng.integers(180, 255)),
+            int(rng.integers(160, 255)),
+            int(rng.integers(150, 235)),
+        )
+        shadow = (12, 14, 24, int(rng.integers(110, 185)))
+        if float(rng.random()) < 0.5:
+            # Decorative VN nameplate bar with angled/capped ends
+            bar_w = int(rng.integers(max(36, w // 6), max(37, w // 2)))
+            bar_h = int(rng.integers(2, 5))
+            x0 = int(rng.integers(6, max(7, w - bar_w - 6)))
+            y0 = int(rng.integers(8, max(9, h - bar_h - 8)))
+            draw.rectangle([x0 + 1, y0 + 1, x0 + bar_w + 1, y0 + bar_h + 1], fill=shadow)
+            draw.rectangle([x0, y0, x0 + bar_w, y0 + bar_h], fill=col)
+            # Small vertical end-cap accent
+            cap_h = bar_h + 4
+            draw.rectangle([x0, y0 - 2, x0 + 3, y0 - 2 + cap_h], fill=col)
+        else:
+            # Thin horizontal panel hairline (1-2px) with optional paired shadow hairline
+            y = int(rng.integers(8, max(9, h - 8)))
+            x0 = int(rng.integers(4, max(5, w // 4)))
+            x1 = int(rng.integers(max(x0 + 40, w // 2), max(x0 + 41, w - 4)))
+            lw = int(rng.integers(1, 3))
+            draw.line([(x0, y + lw), (x1, y + lw)], fill=shadow, width=1)
+            draw.line([(x0, y), (x1, y)], fill=col, width=lw)
+
+
 def _draw_ui_chrome_distractors(
     canvas: Image.Image,
     rng: np.random.Generator,
@@ -656,6 +701,7 @@ def _draw_ui_chrome_distractors(
         _draw_status_bars,
         _draw_menu_dividers_and_grids,
         _draw_ui_icons_badges,
+        _draw_nameplate_bars_and_hairlines,
     )
     count = int(rng.integers(min_items, max_items + 1))
     chosen = rng.choice(len(primitives), size=min(count, len(primitives)), replace=False)
@@ -765,6 +811,76 @@ def _render_horizontal_line_layers(
     cdraw = ImageDraw.Draw(core)
     cdraw.text((tx, ty), text, font=font, fill=255)
     return styled, core, float(tw), float(th)
+
+
+def _draw_furigana_above_line(
+    canvas: Image.Image,
+    rng: np.random.Generator,
+    *,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    font_path: str | None,
+    font_px: int,
+    center_xy: tuple[float, float],
+    tw: float,
+    th: float,
+    fill_rgb: tuple[int, int, int],
+    outline_rgb: tuple[int, int, int],
+    outline_px: int,
+    shadow_offset: tuple[int, int],
+) -> bool:
+    """Render synthetic furigana/ruby text above kanji runs onto canvas only (not line_kernel)."""
+    kanji_runs: list[tuple[int, int]] = []
+    idx = 0
+    while idx < len(text):
+        if _is_kanji(text[idx]):
+            start = idx
+            while idx < len(text) and _is_kanji(text[idx]):
+                idx += 1
+            kanji_runs.append((start, idx))
+        else:
+            idx += 1
+    if not kanji_runs:
+        return False
+
+    ruby_px = max(6, int(round(font_px * float(rng.uniform(0.35, 0.45)))))
+    ruby_font = _load_font(font_path, ruby_px)
+    ruby_outline = max(1, outline_px // 2)
+    ruby_shadow = (min(1, shadow_offset[0]), min(1, shadow_offset[1]))
+
+    dummy = ImageDraw.Draw(Image.new("L", (1, 1), 0))
+    line_x0 = center_xy[0] - tw / 2.0
+    line_y0 = center_xy[1] - th / 2.0
+    gap_px = float(rng.uniform(1.0, 2.5))
+
+    rendered_any = False
+    for start, end in kanji_runs:
+        prefix_w = float(dummy.textlength(text[:start], font=font)) if start > 0 else 0.0
+        run_w = float(dummy.textlength(text[start:end], font=font))
+        if run_w <= 1.0:
+            continue
+        n_kana = min(4, max(1, int(rng.integers(1, max(2, (end - start) * 2 + 1)))))
+        k_idx = rng.integers(0, len(_FURIGANA_KANA), size=n_kana)
+        ruby_text = "".join(_FURIGANA_KANA[int(i)] for i in k_idx)
+
+        styled, _core, _rw, rh = _render_horizontal_line_layers(
+            ruby_text,
+            ruby_font,
+            fill_rgb,
+            outline_rgb,
+            ruby_outline,
+            ruby_shadow,
+        )
+        ruby_cx = line_x0 + prefix_w + run_w / 2.0
+        ruby_cy = line_y0 - gap_px - rh / 2.0
+        if ruby_cy - rh / 2.0 < 1.0:
+            continue
+        pw, ph = styled.size
+        rx0 = int(round(ruby_cx - pw / 2.0))
+        ry0 = int(round(ruby_cy - ph / 2.0))
+        canvas.alpha_composite(styled, dest=(rx0, ry0))
+        rendered_any = True
+    return rendered_any
 
 
 def _render_vertical_line_layers(
@@ -1081,6 +1197,7 @@ def generate_sample(
                 max_w = max(40, w - text_x0 - 10)
 
             fill_rgb, outline_rgb, outline_px, shadow_offset = _pick_text_style(rng)
+            furi_rng = np.random.default_rng(int(rng.integers(0, 2**31 - 1)))
             max_chars = max(4, int(max_w // max(1, font_px)))
             for i in range(n_lines):
                 cy = text_y0 + i * line_gap + font_px / 2.0
@@ -1093,6 +1210,22 @@ def generate_sample(
                 cx = min(w - tw / 2.0 - 4, text_x0 + tw / 2.0)
                 cx = max(tw / 2.0 + 4, cx)
                 _paste_line(canvas, core_canvas, styled, core, (cx, cy), angle_deg=0.0)
+                if cfg.p_furigana > 0.0 and float(furi_rng.random()) < cfg.p_furigana:
+                    _draw_furigana_above_line(
+                        canvas,
+                        furi_rng,
+                        text=text,
+                        font=font,
+                        font_path=font_path,
+                        font_px=font_px,
+                        center_xy=(cx, cy),
+                        tw=tw,
+                        th=th,
+                        fill_rgb=fill_rgb,
+                        outline_rgb=outline_rgb,
+                        outline_px=outline_px,
+                        shadow_offset=shadow_offset,
+                    )
                 _record_line_targets(
                     line_kernel,
                     cos_2theta,

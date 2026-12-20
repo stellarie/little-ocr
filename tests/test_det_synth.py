@@ -215,6 +215,7 @@ def test_anime_ui_distractor_primitives_render_safely_across_seeds() -> None:
         det_synth._draw_status_bars,
         det_synth._draw_menu_dividers_and_grids,
         det_synth._draw_ui_icons_badges,
+        det_synth._draw_nameplate_bars_and_hairlines,
     )
     w, h = 160, 96
     for idx, fn in enumerate(primitives):
@@ -226,3 +227,33 @@ def test_anime_ui_distractor_primitives_render_safely_across_seeds() -> None:
         arr_b = np.asarray(base_b)
         assert np.array_equal(arr_a, arr_b)
         assert not np.all(arr_a == np.array([120, 120, 120, 255], dtype=np.uint8))
+
+
+def test_furigana_renders_on_image_without_expanding_line_kernel() -> None:
+    base_kwargs = dict(
+        width=320,
+        height=180,
+        out_stride=2,
+        p_vertical=0.0,
+        p_tilted=0.0,
+        p_vn_box=1.0,
+        p_nameplate=0.0,
+        p_hard_neg_only=0.0,
+        p_ui_chrome=0.0,
+        p_anime_textures=0.0,
+    )
+    s_no_furi = generate_sample(
+        np.random.default_rng(42), cfg=SynthConfig(**base_kwargs, p_furigana=0.0)
+    )
+    s_with_furi = generate_sample(
+        np.random.default_rng(42), cfg=SynthConfig(**base_kwargs, p_furigana=1.0)
+    )
+
+    assert len(s_with_furi.lines) >= 1
+    # Furigana must be visually rendered on the image
+    diff = np.abs(s_with_furi.image.astype(np.int16) - s_no_furi.image.astype(np.int16)).max(axis=-1)
+    assert int((diff > 10).sum()) > 15
+    # Body line_kernel and text_mask must be strictly unchanged (furigana excluded)
+    assert np.array_equal(s_no_furi.line_kernel, s_with_furi.line_kernel)
+    assert np.array_equal(s_no_furi.text_mask, s_with_furi.text_mask)
+    assert s_no_furi.lines == s_with_furi.lines
