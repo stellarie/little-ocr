@@ -58,28 +58,69 @@ def _connected_components_4(binary: np.ndarray) -> tuple[np.ndarray, int]:
     return labels, next_label
 
 
-def _expand_labels_into_mask(seed_labels: np.ndarray, text_mask_bin: np.ndarray) -> np.ndarray:
-    """Multi-source 4-connected BFS expanding kernel labels into text_mask_bin."""
+def _estimate_kernel_thickness(ys: np.ndarray, xs: np.ndarray) -> float:
+    """Estimate minor-axis thickness of a 2D pixel component via covariance eigenvalues."""
+    if ys.size <= 1:
+        return 1.0
+    yf = ys.astype(np.float64)
+    xf = xs.astype(np.float64)
+    dy = yf - yf.mean()
+    dx = xf - xf.mean()
+    cxx = float(np.mean(dx * dx))
+    cyy = float(np.mean(dy * dy))
+    cxy = float(np.mean(dx * dy))
+    disc = math.sqrt(max(0.0, (cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy))
+    lam_min = max(0.0, 0.5 * ((cxx + cyy) - disc))
+    # For a uniform strip of thickness T, minor-axis variance is T^2 / 12.
+    return max(1.0, math.sqrt(12.0 * lam_min))
+
+
+def _expand_labels_into_mask(
+    seed_labels: np.ndarray,
+    text_mask_bin: np.ndarray,
+    max_dist_by_label: dict[int, int] | None = None,
+    expand_scale: float = 1.8,
+) -> np.ndarray:
+    """Bounded multi-source 4-connected BFS expanding kernel labels into text_mask_bin.
+
+    Each kernel component is capped to at most ``max_dist`` BFS steps from its seed
+    pixels, where ``max_dist = max(2, int(round(expand_scale * kernel_thickness)))``.
+    This prevents unbounded flood-fill into noisy background regions (hair, UI borders).
+    """
     h, w = seed_labels.shape
     expanded = seed_labels.copy()
     ys, xs = np.nonzero(seed_labels > 0)
-    queue: deque[tuple[int, int, int]] = deque(
-        (y, x, int(seed_labels[y, x])) for y, x in zip(ys.tolist(), xs.tolist())
+    if ys.size == 0:
+        return expanded
+
+    if max_dist_by_label is None:
+        max_dist_by_label = {}
+        for lbl in np.unique(seed_labels[ys, xs]).tolist():
+            lbl_int = int(lbl)
+            sel = seed_labels[ys, xs] == lbl_int
+            thickness = _estimate_kernel_thickness(ys[sel], xs[sel])
+            max_dist_by_label[lbl_int] = max(2, int(round(expand_scale * thickness)))
+
+    queue: deque[tuple[int, int, int, int]] = deque(
+        (y, x, int(seed_labels[y, x]), 0) for y, x in zip(ys.tolist(), xs.tolist())
     )
     while queue:
-        cy, cx, lbl = queue.popleft()
+        cy, cx, lbl, dist = queue.popleft()
+        if dist >= max_dist_by_label.get(lbl, 2):
+            continue
+        ndist = dist + 1
         if cy > 0 and text_mask_bin[cy - 1, cx] and expanded[cy - 1, cx] == 0:
             expanded[cy - 1, cx] = lbl
-            queue.append((cy - 1, cx, lbl))
+            queue.append((cy - 1, cx, lbl, ndist))
         if cy + 1 < h and text_mask_bin[cy + 1, cx] and expanded[cy + 1, cx] == 0:
             expanded[cy + 1, cx] = lbl
-            queue.append((cy + 1, cx, lbl))
+            queue.append((cy + 1, cx, lbl, ndist))
         if cx > 0 and text_mask_bin[cy, cx - 1] and expanded[cy, cx - 1] == 0:
             expanded[cy, cx - 1] = lbl
-            queue.append((cy, cx - 1, lbl))
+            queue.append((cy, cx - 1, lbl, ndist))
         if cx + 1 < w and text_mask_bin[cy, cx + 1] and expanded[cy, cx + 1] == 0:
             expanded[cy, cx + 1] = lbl
-            queue.append((cy, cx + 1, lbl))
+            queue.append((cy, cx + 1, lbl, ndist))
     return expanded
 
 
@@ -100,6 +141,9 @@ def extract_lines(
     kernel_thresh: float = 0.5,
     mask_thresh: float = 0.5,
     min_area: int = 4,
+    min_box_side: int = 2,
+    max_aspect_ratio: float = 40.0,
+    expand_scale: float = 1.8,
 ) -> list[DetectedLineRegion]:
     """Extract oriented text line regions from 4-channel detector logits.
 
@@ -110,6 +154,9 @@ def extract_lines(
         kernel_thresh: Probability threshold on sigmoid(line_kernel).
         mask_thresh: Probability threshold on sigmoid(text_mask) for bbox expansion.
         min_area: Minimum kernel component area (in feature-map pixels).
+        min_box_side: Minimum bounding-box width or height in input image pixels.
+        max_aspect_ratio: Maximum allowed ``max(bw, bh) / min(bw, bh)`` ratio.
+        expand_scale: Max BFS expansion distance as a multiple of kernel thickness.
     """
     arr = np.asarray(pred_4ch, dtype=np.float32)
     if arr.ndim == 4 and arr.shape[0] == 1:
@@ -141,8 +188,11 @@ def extract_lines(
     if not valid_ids:
         return []
 
-    expanded_labels = _expand_labels_into_mask(valid_labels, mask_bin)
+    expanded_labels = _expand_labels_into_mask(
+        valid_labels, mask_bin, expand_scale=expand_scale
+    )
     stride = int(out_stride)
+    min_area_px = max(1, int(min_area)) * stride * stride
     regions: list[DetectedLineRegion] = []
 
     for lbl in valid_ids:
@@ -166,9 +216,20 @@ def extract_lines(
         x1 = (int(e_xs.max()) + 1) * stride
         y1 = (int(e_ys.max()) + 1) * stride
 
+        bw = x1 - x0
+        bh = y1 - y0
+        min_side = min(bw, bh)
+        max_side = max(bw, bh)
+        area_px = int(e_ys.size) * stride * stride
+        if (
+            min_side < min_box_side
+            or area_px < min_area_px
+            or (max_side / max(min_side, 1)) > max_aspect_ratio
+        ):
+            continue
+
         center_xy = (0.5 * (x0 + x1), 0.5 * (y0 + y1))
         score = float(weights.mean())
-        area_px = int(e_ys.size) * stride * stride
 
         regions.append(
             DetectedLineRegion(

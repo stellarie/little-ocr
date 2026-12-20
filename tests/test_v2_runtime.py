@@ -205,3 +205,91 @@ def test_memory_footprint_and_benchmark(tmp_path: Path):
     assert bench["backend"] in ("little_gemm", "numpy")
     assert np.isfinite(bench["p50_ms"]) and bench["p50_ms"] > 0.0
     assert np.isfinite(bench["p95_ms"]) and bench["p95_ms"] >= bench["p50_ms"]
+
+
+def _brute_force_topk(
+    entries: list[tuple[int, str, str]], scores: np.ndarray, top_k: int
+) -> list[dict[str, object]]:
+    best_by_char: dict[int, tuple[float, str, str]] = {}
+    for idx, (char_id, ch, script_id) in enumerate(entries):
+        sc = float(scores[idx])
+        prev = best_by_char.get(char_id)
+        if prev is None or sc > prev[0]:
+            best_by_char[char_id] = (sc, ch, script_id)
+    ranked = sorted(best_by_char.items(), key=lambda item: (-item[1][0], item[0]))[:top_k]
+    return [
+        {
+            "character_id": int(cid),
+            "char": ch,
+            "score": float(sc),
+            "script_id": script_id,
+        }
+        for cid, (sc, ch, script_id) in ranked
+    ]
+
+
+def test_predict_topk_fast_path_parity_single_and_multi_pack(tmp_path: Path):
+    """Fast argpartition predict_topk matches brute-force full sort on unique and multi-proto packs."""
+    torch.manual_seed(31415)
+    n_protos = 128
+    cfg = V2Config.nano(n_prototypes=n_protos, ternary=True)
+    model = RecogniserV2(cfg).eval()
+
+    locr_path = tmp_path / "nano.locr"
+    q8_pack1 = tmp_path / "pack1.q8pack"
+    q8_pack2 = tmp_path / "pack2.q8pack"
+    export_locr(model, locr_path)
+
+    # Pack 1: 128 unique characters
+    pack1 = _make_vocab_pack("pack1", n_protos, char_offset=0, script_id="modern_ja")
+    export_q8pack(model.head.weight, pack1, q8_pack1, cos_scale=cfg.cos_scale)
+
+    # Pack 2: overlaps 64 characters with Pack 1 + 64 new characters -> duplicate character_ids
+    pack2 = _make_vocab_pack("pack2", n_protos, char_offset=64, script_id="zh_hans")
+    torch.manual_seed(27182)
+    w2 = torch.randn_like(model.head.weight)
+    export_q8pack(w2, pack2, q8_pack2, cos_scale=cfg.cos_scale)
+
+    rng = np.random.default_rng(2026)
+    cells = [rng.integers(0, 256, size=(32, 32), dtype=np.uint8) for _ in range(3)]
+
+    # 1. Single-pack (unique_chars == True)
+    rec_single = StandaloneRecogniser(locr_path, q8_pack1, cache_size=0, use_little_gemm=True)
+    assert rec_single._unique_chars is True
+    for cell in cells:
+        emb = rec_single.encode(cell, bypass_cache=True)
+        scores = rec_single._score_prototypes(emb).copy()
+        for k in (1, 5, 16, n_protos):
+            got = rec_single.predict_topk(cell, top_k=k, bypass_cache=True)
+            want = _brute_force_topk(rec_single._entries, scores, k)
+            assert got == want
+
+    # Exact tie-breaking check on unique_chars == True
+    tied_scores = np.full((n_protos,), 0.5, dtype=np.float32)
+    tied_scores[42] = 0.9
+    tied_scores[10] = 0.7
+    tied_scores[5] = 0.7
+    tied_scores[99] = 0.7
+    orig_score = rec_single._score_prototypes
+    rec_single._score_prototypes = lambda _emb: tied_scores  # type: ignore[method-assign]
+    try:
+        got_tied = rec_single.predict_topk(cells[0], top_k=3, bypass_cache=True)
+        want_tied = _brute_force_topk(rec_single._entries, tied_scores, 3)
+        assert got_tied == want_tied
+        assert [r["character_id"] for r in got_tied] == [42, 5, 10]
+    finally:
+        rec_single._score_prototypes = orig_score  # type: ignore[method-assign]
+
+    # 2. Multi-pack (unique_chars == False)
+    rec_multi = StandaloneRecogniser(
+        locr_path, [q8_pack1, q8_pack2], cache_size=0, use_little_gemm=True
+    )
+    assert rec_multi._unique_chars is False
+    for cell in cells:
+        emb = rec_multi.encode(cell, bypass_cache=True)
+        scores = rec_multi._score_prototypes(emb).copy()
+        for k in (1, 5, 16, 64):
+            got = rec_multi.predict_topk(cell, top_k=k, bypass_cache=True)
+            want = _brute_force_topk(rec_multi._entries, scores, k)
+            assert got == want
+

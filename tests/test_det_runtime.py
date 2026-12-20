@@ -153,3 +153,67 @@ def test_memory_footprint_and_benchmark(tmp_path: Path) -> None:
     assert bench["min_ms"] > 0.0
     assert bench["fps"] > 0.0
     print(f"[benchmark 320x180] mean_ms={bench['mean_ms']:.2f} min_ms={bench['min_ms']:.2f} fps={bench['fps']:.2f}")
+
+
+def test_bounded_expansion_prevents_noisy_flood_fill() -> None:
+    """Verify noisy all-foreground text_mask does not flood-fill unboundedly."""
+    h, w = 96, 160
+    pred = _make_synthetic_logits(
+        h=h,
+        w=w,
+        lines=[((80.0, 48.0), 40.0, 8.0, 0.0)],
+    )
+    # Simulate noisy background (anime hair / UI chrome) turning on the entire text_mask.
+    pred[0, :, :] = 6.0
+
+    regions = extract_lines(pred, out_stride=2, kernel_thresh=0.5, mask_thresh=0.5, min_area=4)
+    assert len(regions) == 1
+    x0, y0, x1, y1 = regions[0].bbox_xyxy
+    # Must NOT flood-fill to full image bounds (0, 0, w*2, h*2).
+    assert (x1 - x0) < (w * 2) * 0.6
+    assert (y1 - y0) < (h * 2) * 0.4
+
+
+def test_extract_lines_filters_degenerate_aspect_ratio() -> None:
+    """Verify extreme-aspect-ratio UI-border-like components are filtered out."""
+    h, w = 64, 160
+    pred = _make_synthetic_logits(
+        h=h,
+        w=w,
+        lines=[((80.0, 40.0), 40.0, 8.0, 0.0)],
+    )
+    # Inject a 1-feature-pixel-tall, 120-feature-pixel-wide horizontal border line (aspect 120:1).
+    pred[0, 5, 10:130] = 6.0
+    pred[1, 5, 10:130] = 6.0
+    pred[2, 5, 10:130] = 1.0
+    pred[3, 5, 10:130] = 0.0
+
+    regions = extract_lines(
+        pred,
+        out_stride=2,
+        kernel_thresh=0.5,
+        mask_thresh=0.5,
+        min_area=4,
+        max_aspect_ratio=40.0,
+    )
+    # Only the valid text line should survive; the 120:1 border should be rejected.
+    assert len(regions) == 1
+    assert regions[0].center_xy[1] > 40.0
+
+
+def test_standalone_detector_scratch_reuse_deterministic(tmp_path: Path) -> None:
+    """Verify repeated predict() calls reuse scratch buffers and stay bit-exact."""
+    torch.manual_seed(11)
+    model = LittleDet(DetConfig.nano(quant_mode="t2")).eval()
+    ldet_path = tmp_path / "det_t2_reuse.ldet"
+    export_ldet(model, ldet_path)
+
+    detector = StandaloneDetector(ldet_path)
+    rng = np.random.default_rng(99)
+    img = rng.integers(0, 256, size=(117, 640, 3), dtype=np.uint8)
+
+    out1 = detector.predict(img)
+    out2 = detector.predict(img)
+    assert np.array_equal(out1, out2)
+    assert len(detector._scratch) > 0
+    assert len(detector._upsample_cache) > 0

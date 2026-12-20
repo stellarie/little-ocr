@@ -144,8 +144,167 @@ class StandaloneDetector:
             entry["name"]: entry["format"] for entry in self.header["tensors"]
         }
 
+        # Pre-reshaped weight views to avoid per-call transpose/reshape overhead.
+        stem_w = self.tensors["stem.0.weight"]
+        self._stem_w_mat: np.ndarray = np.ascontiguousarray(
+            np.transpose(stem_w, (0, 2, 3, 1)).reshape(stem_w.shape[0], -1)
+        )
+        self._w1x1: dict[str, np.ndarray] = {}
+        self._dw_w: dict[str, np.ndarray] = {}
+        self._norm_w: dict[str, np.ndarray] = {}
+        for name, tensor in self.tensors.items():
+            if tensor.ndim == 4 and tensor.shape[2] == 1 and tensor.shape[3] == 1:
+                self._w1x1[name] = np.ascontiguousarray(tensor.reshape(tensor.shape[0], tensor.shape[1]))
+            if tensor.ndim == 4 and tensor.shape[1] == 1 and tensor.shape[2] == 3 and tensor.shape[3] == 3:
+                self._dw_w[name] = np.ascontiguousarray(tensor[:, 0, :, :])
+            if name.endswith(".weight") and tensor.size == max(tensor.shape):
+                self._norm_w[name] = tensor.reshape(-1, 1, 1)
+        self._head_bias: np.ndarray = self.tensors["head_pw.bias"].reshape(-1, 1, 1)
+
+        # Reusable scratch buffers keyed by (role, shape) and upsample grid cache.
+        self._scratch: dict[tuple[str, tuple[int, ...]], np.ndarray] = {}
+        self._upsample_cache: dict[
+            tuple[int, int, int, int],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        ] = {}
+
+    def _get_buf(self, key: str, shape: tuple[int, ...]) -> np.ndarray:
+        buf_key = (key, shape)
+        buf = self._scratch.get(buf_key)
+        if buf is None:
+            buf = np.empty(shape, dtype=np.float32)
+            self._scratch[buf_key] = buf
+        return buf
+
     def _is_t2(self, weight_name: str) -> bool:
         return self._tensor_formats.get(weight_name) == "t2"
+
+    def _silu_inplace(self, x: np.ndarray) -> np.ndarray:
+        tmp = self._get_buf("elem_tmp", x.shape)
+        np.clip(x, np.float32(-60.0), np.float32(60.0), out=tmp)
+        np.negative(tmp, out=tmp)
+        np.exp(tmp, out=tmp)
+        tmp += np.float32(1.0)
+        np.divide(x, tmp, out=x)
+        return x
+
+    def _rmsnorm2d_inplace(self, x: np.ndarray, weight_name: str) -> np.ndarray:
+        tmp = self._get_buf("elem_tmp", x.shape)
+        np.multiply(x, x, out=tmp)
+        inv_rms = np.mean(tmp, axis=0, keepdims=True)
+        inv_rms += np.float32(self.eps)
+        np.sqrt(inv_rms, out=inv_rms)
+        np.divide(np.float32(1.0), inv_rms, out=inv_rms)
+        x *= inv_rms
+        x *= self._norm_w[weight_name]
+        return x
+
+    def _act_int8_chw_cached(self, x: np.ndarray) -> np.ndarray:
+        tmp = self._get_buf("act_q", x.shape)
+        np.abs(x, out=tmp)
+        amax = tmp.max(axis=0, keepdims=True)
+        safe = np.where(amax > np.float32(0.0), amax, np.float32(1.0))
+        scale_to_q = np.float32(QMAX) / safe
+        np.multiply(x, scale_to_q, out=tmp)
+        np.rint(tmp, out=tmp)
+        np.clip(tmp, np.float32(-QMAX), np.float32(QMAX), out=tmp)
+        tmp *= amax / np.float32(QMAX)
+        return tmp
+
+    def _stem_conv3x3(self, x: np.ndarray) -> np.ndarray:
+        c_in, h, w = x.shape
+        h_out = (h + 2 - 3) // 2 + 1
+        w_out = (w + 2 - 3) // 2 + 1
+        xp = self._get_buf("stem_pad", (c_in, h + 2, w + 2))
+        xp.fill(0.0)
+        xp[:, 1 : 1 + h, 1 : 1 + w] = x
+
+        cols = self._get_buf("stem_cols", (c_in * 9, h_out * w_out))
+        idx = 0
+        for kh in range(3):
+            ys = slice(kh, kh + h_out * 2, 2)
+            for kw in range(3):
+                xs = slice(kw, kw + w_out * 2, 2)
+                cols[idx * c_in : (idx + 1) * c_in] = xp[:, ys, xs].reshape(c_in, h_out * w_out)
+                idx += 1
+
+        out = self._stem_w_mat @ cols
+        return out.reshape(self._stem_w_mat.shape[0], h_out, w_out)
+
+    def _dw_conv3x3_cached(
+        self,
+        x: np.ndarray,
+        weight_name: str,
+        stride: int = 1,
+        dilation: int = 1,
+    ) -> np.ndarray:
+        c, h, w = x.shape
+        pad = dilation
+        h_out = (h + 2 * pad - (2 * dilation + 1)) // stride + 1
+        w_out = (w + 2 * pad - (2 * dilation + 1)) // stride + 1
+
+        xp = self._get_buf("dw_pad", (c, h + 2 * pad, w + 2 * pad))
+        xp.fill(0.0)
+        xp[:, pad : pad + h, pad : pad + w] = x
+
+        out = np.zeros((c, h_out, w_out), dtype=np.float32)
+        tmp = self._get_buf("dw_tmp", (c, h_out, w_out))
+        dw_w = self._dw_w[weight_name]
+        for kh in range(3):
+            y0 = kh * dilation
+            ys = slice(y0, y0 + h_out * stride, stride)
+            for kw in range(3):
+                x0 = kw * dilation
+                xs = slice(x0, x0 + w_out * stride, stride)
+                np.multiply(xp[:, ys, xs], dw_w[:, kh, kw][:, None, None], out=tmp)
+                np.add(out, tmp, out=out)
+        return out
+
+    def _conv1x1_cached(
+        self,
+        x: np.ndarray,
+        weight_name: str,
+        bias: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if self._is_t2(weight_name):
+            x = self._act_int8_chw_cached(x)
+        c_in, h, w = x.shape
+        w2d = self._w1x1[weight_name]
+        out = (w2d @ x.reshape(c_in, h * w)).reshape(w2d.shape[0], h, w)
+        if bias is not None:
+            out += bias
+        return out
+
+    def _bilinear_upsample_cached(self, x: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+        _, in_h, in_w = x.shape
+        if in_h == out_h and in_w == out_w:
+            return x
+        key = (in_h, in_w, out_h, out_w)
+        cached = self._upsample_cache.get(key)
+        if cached is None:
+            scale_y = np.float32(in_h) / np.float32(out_h)
+            coord_y = (np.arange(out_h, dtype=np.float32) + np.float32(0.5)) * scale_y - np.float32(0.5)
+            coord_y = np.clip(coord_y, np.float32(0.0), np.float32(in_h - 1))
+            y0 = np.floor(coord_y).astype(np.int64)
+            y1 = np.minimum(y0 + 1, in_h - 1)
+            wy1 = (coord_y - y0).astype(np.float32)[None, :, None]
+            wy0 = (np.float32(1.0) - (coord_y - y0).astype(np.float32))[None, :, None]
+
+            scale_x = np.float32(in_w) / np.float32(out_w)
+            coord_x = (np.arange(out_w, dtype=np.float32) + np.float32(0.5)) * scale_x - np.float32(0.5)
+            coord_x = np.clip(coord_x, np.float32(0.0), np.float32(in_w - 1))
+            x0 = np.floor(coord_x).astype(np.int64)
+            x1 = np.minimum(x0 + 1, in_w - 1)
+            wx1 = (coord_x - x0).astype(np.float32)[None, None, :]
+            wx0 = (np.float32(1.0) - (coord_x - x0).astype(np.float32))[None, None, :]
+            cached = (y0, y1, wy0, wy1, x0, x1, wx0, wx1)
+            self._upsample_cache[key] = cached
+        else:
+            y0, y1, wy0, wy1, x0, x1, wx0, wx1 = cached
+
+        tmp = wy0 * x[:, y0, :] + wy1 * x[:, y1, :]
+        out = wx0 * tmp[:, :, x0] + wx1 * tmp[:, :, x1]
+        return out.astype(np.float32, copy=False)
 
     def _run_dwsep_block(
         self,
@@ -161,21 +320,19 @@ class StandaloneDetector:
 
         h = x
         if mid_ch != in_ch:
-            ew = f"{prefix}.expand.0.weight"
-            h = _conv1x1(h, self.tensors[ew], quantize_act_int8=self._is_t2(ew))
-            h = _rmsnorm2d(h, self.tensors[f"{prefix}.expand.1.weight"], self.eps)
-            h = _silu(h)
+            h = self._conv1x1_cached(h, f"{prefix}.expand.0.weight")
+            h = self._rmsnorm2d_inplace(h, f"{prefix}.expand.1.weight")
+            h = self._silu_inplace(h)
 
-        h = _dw_conv2d_3x3(h, self.tensors[f"{prefix}.dw.0.weight"], stride=stride, dilation=dilation)
-        h = _rmsnorm2d(h, self.tensors[f"{prefix}.dw.1.weight"], self.eps)
-        h = _silu(h)
+        h = self._dw_conv3x3_cached(h, f"{prefix}.dw.0.weight", stride=stride, dilation=dilation)
+        h = self._rmsnorm2d_inplace(h, f"{prefix}.dw.1.weight")
+        h = self._silu_inplace(h)
 
-        pw = f"{prefix}.project.0.weight"
-        h = _conv1x1(h, self.tensors[pw], quantize_act_int8=self._is_t2(pw))
-        h = _rmsnorm2d(h, self.tensors[f"{prefix}.project.1.weight"], self.eps)
+        h = self._conv1x1_cached(h, f"{prefix}.project.0.weight")
+        h = self._rmsnorm2d_inplace(h, f"{prefix}.project.1.weight")
 
         if use_residual:
-            h = h + x
+            h += x
         return h
 
     def _run_stage(
@@ -203,11 +360,10 @@ class StandaloneDetector:
         return h
 
     def _run_fpn_fuse(self, x: np.ndarray, prefix: str) -> np.ndarray:
-        h = _dw_conv2d_3x3(x, self.tensors[f"{prefix}.dw.weight"], stride=1, dilation=1)
-        pw = f"{prefix}.pw.weight"
-        h = _conv1x1(h, self.tensors[pw], quantize_act_int8=self._is_t2(pw))
-        h = _rmsnorm2d(h, self.tensors[f"{prefix}.norm.weight"], self.eps)
-        return _silu(h)
+        h = self._dw_conv3x3_cached(x, f"{prefix}.dw.weight", stride=1, dilation=1)
+        h = self._conv1x1_cached(h, f"{prefix}.pw.weight")
+        h = self._rmsnorm2d_inplace(h, f"{prefix}.norm.weight")
+        return self._silu_inplace(h)
 
     def predict_chw(self, x_chw: np.ndarray) -> np.ndarray:
         """Run forward pass on a ``[3, H, W]`` float32 tensor -> ``[4, H_out, W_out]`` float32."""
@@ -216,9 +372,9 @@ class StandaloneDetector:
             raise ValueError(f"Expected [C, H, W] input, got shape {x.shape}")
 
         # Stem
-        s0 = _conv2d_3x3(x, self.tensors["stem.0.weight"], stride=2, padding=1)
-        s0 = _rmsnorm2d(s0, self.tensors["stem.1.weight"], self.eps)
-        s0 = _silu(s0)
+        s0 = self._stem_conv3x3(x)
+        s0 = self._rmsnorm2d_inplace(s0, "stem.1.weight")
+        s0 = self._silu_inplace(s0)
 
         # Backbone stages
         c1, c2, c3 = self.stage_channels
@@ -228,33 +384,27 @@ class StandaloneDetector:
         s3 = self._run_stage(s2, "stage3", c2, c3, b3, dilate_last=True)
 
         # FPN
-        p3 = _conv1x1(s3, self.tensors["lat3.weight"], quantize_act_int8=self._is_t2("lat3.weight"))
-        lat2 = _conv1x1(s2, self.tensors["lat2.weight"], quantize_act_int8=self._is_t2("lat2.weight"))
-        p2 = self._run_fpn_fuse(lat2 + _bilinear_upsample(p3, s2.shape[1], s2.shape[2]), "fuse2")
+        p3 = self._conv1x1_cached(s3, "lat3.weight")
+        lat2 = self._conv1x1_cached(s2, "lat2.weight")
+        lat2 += self._bilinear_upsample_cached(p3, s2.shape[1], s2.shape[2])
+        p2 = self._run_fpn_fuse(lat2, "fuse2")
 
-        lat1 = _conv1x1(s1, self.tensors["lat1.weight"], quantize_act_int8=self._is_t2("lat1.weight"))
-        p1 = self._run_fpn_fuse(lat1 + _bilinear_upsample(p2, s1.shape[1], s1.shape[2]), "fuse1")
+        lat1 = self._conv1x1_cached(s1, "lat1.weight")
+        lat1 += self._bilinear_upsample_cached(p2, s1.shape[1], s1.shape[2])
+        p1 = self._run_fpn_fuse(lat1, "fuse1")
 
         if self.out_stride == 2:
-            skip = _conv1x1(
-                s0,
-                self.tensors["stem_skip.weight"],
-                quantize_act_int8=self._is_t2("stem_skip.weight"),
-            )
-            feat = _bilinear_upsample(p1, s0.shape[1], s0.shape[2]) + skip
+            skip = self._conv1x1_cached(s0, "stem_skip.weight")
+            skip += self._bilinear_upsample_cached(p1, s0.shape[1], s0.shape[2])
+            feat = skip
         else:
             feat = p1
 
         # Head
-        h = _dw_conv2d_3x3(feat, self.tensors["head_dw.weight"], stride=1, dilation=1)
-        h = _rmsnorm2d(h, self.tensors["head_norm.weight"], self.eps)
-        h = _silu(h)
-        out = _conv1x1(
-            h,
-            self.tensors["head_pw.weight"],
-            bias=self.tensors["head_pw.bias"],
-            quantize_act_int8=False,
-        )
+        h = self._dw_conv3x3_cached(feat, "head_dw.weight", stride=1, dilation=1)
+        h = self._rmsnorm2d_inplace(h, "head_norm.weight")
+        h = self._silu_inplace(h)
+        out = self._conv1x1_cached(h, "head_pw.weight", bias=self._head_bias)
         return out
 
     def predict(self, image_rgb_u8: np.ndarray) -> np.ndarray:
@@ -262,7 +412,10 @@ class StandaloneDetector:
         arr = np.asarray(image_rgb_u8)
         if arr.ndim != 3 or arr.shape[2] != 3:
             raise ValueError(f"Expected [H, W, 3] RGB image, got shape {arr.shape}")
-        x_chw = np.transpose(arr.astype(np.float32) / np.float32(255.0), (2, 0, 1))
+        h, w, _ = arr.shape
+        x_chw = self._get_buf("input_chw", (3, h, w))
+        np.copyto(x_chw, np.transpose(arr, (2, 0, 1)))
+        x_chw /= np.float32(255.0)
         return self.predict_chw(x_chw)
 
     def detect(

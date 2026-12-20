@@ -193,7 +193,7 @@ class StandaloneRecogniser:
 
         # Store fp32 non-quant weights and packed t2 weights separately
         self._fp32_weights: dict[str, np.ndarray] = {}
-        self._t2_weights: dict[str, tuple[np.ndarray, np.ndarray, int, int]] = {}
+        self._t2_weights: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = {}
 
         for entry in header["tensors"]:
             name = entry["name"]
@@ -203,9 +203,11 @@ class StandaloneRecogniser:
             elif fmt == "t2":
                 wp = np.ascontiguousarray(raw_tensors[f"{name}.packed"], dtype=np.uint8)
                 ws = np.ascontiguousarray(raw_tensors[f"{name}.scales"], dtype="<f2")
+                ws_u16 = np.ascontiguousarray(ws.view(np.uint16))
                 self._t2_weights[name] = (
                     wp,
                     ws,
+                    ws_u16,
                     int(entry["out_features"]),
                     int(entry["in_features"]),
                 )
@@ -260,6 +262,7 @@ class StandaloneRecogniser:
         self._ws = np.ascontiguousarray(np.concatenate(ws_list, axis=0), dtype="<f2")
         self._ws_u16 = self._ws.view(np.uint16)
         self.n_prototypes = int(self._wq.shape[0])
+        self._unique_chars: bool = len(used_char_ids) == len(self._entries)
 
         # Pre-allocate reusable scratch buffers for single-glyph inference
         pad_dim = self.img_size + 2 * self.padding
@@ -304,13 +307,13 @@ class StandaloneRecogniser:
         x: np.ndarray,
         wp: np.ndarray,
         ws: np.ndarray,
+        ws_u16: np.ndarray,
         n_out: int,
         k_in: int,
         out: np.ndarray,
     ) -> np.ndarray:
         if self._gemm is not None:
-            ws_u16 = np.ascontiguousarray(ws.view(np.uint16))
-            self._gemm.t2_gemm(x, np.ascontiguousarray(wp), ws_u16, n_out, k_in, out, threads=1)
+            self._gemm.t2_gemm(x, wp, ws_u16, n_out, k_in, out, threads=1)
             return out
         w_f32 = unpack_t2_matrix(wp.tobytes(), ws, n_out, k_in)
         inp = _act_int8(x) if self.ternary else x
@@ -330,13 +333,14 @@ class StandaloneRecogniser:
         # Extract overlapping patches into pre-allocated _buf_patches (64 x 36)
         ps = self.patch_size
         st = self.stride
-        idx = 0
-        for row in range(self.grid_size):
-            r0 = row * st
-            for col in range(self.grid_size):
-                c0 = col * st
-                self._buf_patches[idx] = src[r0 : r0 + ps, c0 : c0 + ps].reshape(-1)
-                idx += 1
+        gs = self.grid_size
+        s0, s1 = src.strides
+        patches_view = np.lib.stride_tricks.as_strided(
+            src,
+            shape=(gs, gs, ps, ps),
+            strides=(st * s0, st * s1, s0, s1),
+        )
+        np.copyto(self._buf_patches.reshape(gs, gs, ps, ps), patches_view)
 
         # Patch embedding + CLS prepend + positional embedding
         self._buf_tokens[0] = self._cls_tok[0]
@@ -354,10 +358,10 @@ class StandaloneRecogniser:
             cls_only = self.final_cls_only and (i == self.n_layers - 1)
             n1_w = self._fp32_weights[f"blocks.{i}.n1.weight"]
             n2_w = self._fp32_weights[f"blocks.{i}.n2.weight"]
-            qkv_wp, qkv_ws, qkv_out, qkv_in = self._t2_weights[f"blocks.{i}.attn.qkv.weight"]
-            out_wp, out_ws, out_o, out_i = self._t2_weights[f"blocks.{i}.attn.out.weight"]
-            gu_wp, gu_ws, gu_o, gu_i = self._t2_weights[f"blocks.{i}.mlp.gate_up.weight"]
-            dn_wp, dn_ws, dn_o, dn_i = self._t2_weights[f"blocks.{i}.mlp.down.weight"]
+            qkv_wp, qkv_ws, qkv_ws_u16, qkv_out, qkv_in = self._t2_weights[f"blocks.{i}.attn.qkv.weight"]
+            out_wp, out_ws, out_ws_u16, out_o, out_i = self._t2_weights[f"blocks.{i}.attn.out.weight"]
+            gu_wp, gu_ws, gu_ws_u16, gu_o, gu_i = self._t2_weights[f"blocks.{i}.mlp.gate_up.weight"]
+            dn_wp, dn_ws, dn_ws_u16, dn_o, dn_i = self._t2_weights[f"blocks.{i}.mlp.down.weight"]
 
             xn = _rmsnorm_into(t, n1_w, self.eps, self._buf_xn)
 
@@ -365,8 +369,8 @@ class StandaloneRecogniser:
                 # Q only for CLS token [1, h], K/V for all tokens [seq, 2*h] (contiguous views)
                 q_out = self._buf_work[:h].reshape(1, h)
                 kv_out = self._buf_work[h : h + seq * 2 * h].reshape(seq, 2 * h)
-                self._t2_linear(xn[:1], qkv_wp[:h], qkv_ws[:h], h, qkv_in, q_out)
-                self._t2_linear(xn, qkv_wp[h:], qkv_ws[h:], 2 * h, qkv_in, kv_out)
+                self._t2_linear(xn[:1], qkv_wp[:h], qkv_ws[:h], qkv_ws_u16[:h], h, qkv_in, q_out)
+                self._t2_linear(xn, qkv_wp[h:], qkv_ws[h:], qkv_ws_u16[h:], 2 * h, qkv_in, kv_out)
 
                 q = q_out.reshape(1, nh, hd).transpose(1, 0, 2)  # [nh, 1, hd]
                 k = kv_out[:, :h].reshape(seq, nh, hd).transpose(1, 0, 2)  # [nh, seq, hd]
@@ -375,33 +379,35 @@ class StandaloneRecogniser:
                 attn = (attn_w @ v).transpose(1, 0, 2).reshape(1, h)
 
                 proj_out = self._buf_attn_out[:1]
-                self._t2_linear(attn, out_wp, out_ws, out_o, out_i, proj_out)
+                self._t2_linear(attn, out_wp, out_ws, out_ws_u16, out_o, out_i, proj_out)
                 t_cls = t[:1] + proj_out
 
                 xn2 = _rmsnorm_into(t_cls, n2_w, self.eps, self._buf_xn[:1])
                 gu = self._buf_work[: 2 * ffn].reshape(1, 2 * ffn)
-                self._t2_linear(xn2, gu_wp, gu_ws, gu_o, gu_i, gu)
+                self._t2_linear(xn2, gu_wp, gu_ws, gu_ws_u16, gu_o, gu_i, gu)
                 act = _silu(gu[:, :ffn]) * gu[:, ffn:]
                 mlp_out = self._buf_attn_out[:1]
-                self._t2_linear(act, dn_wp, dn_ws, dn_o, dn_i, mlp_out)
+                self._t2_linear(act, dn_wp, dn_ws, dn_ws_u16, dn_o, dn_i, mlp_out)
                 t[:1] = t_cls + mlp_out
             else:
                 qkv = self._buf_work[: seq * 3 * h].reshape(seq, 3 * h)
-                self._t2_linear(xn, qkv_wp, qkv_ws, qkv_out, qkv_in, qkv)
+                self._t2_linear(xn, qkv_wp, qkv_ws, qkv_ws_u16, qkv_out, qkv_in, qkv)
                 q = qkv[:, :h].reshape(seq, nh, hd).transpose(1, 0, 2)
                 k = qkv[:, h : 2 * h].reshape(seq, nh, hd).transpose(1, 0, 2)
                 v = qkv[:, 2 * h :].reshape(seq, nh, hd).transpose(1, 0, 2)
                 attn_w = _softmax((q @ k.transpose(0, 2, 1)) * self._attn_scale, axis=-1)
                 attn = (attn_w @ v).transpose(1, 0, 2).reshape(seq, h)
 
-                self._t2_linear(attn, out_wp, out_ws, out_o, out_i, self._buf_attn_out)
+                self._t2_linear(attn, out_wp, out_ws, out_ws_u16, out_o, out_i, self._buf_attn_out)
                 np.add(t, self._buf_attn_out, out=t)
 
                 xn2 = _rmsnorm_into(t, n2_w, self.eps, self._buf_xn)
                 gu = self._buf_work[: seq * 2 * ffn].reshape(seq, 2 * ffn)
-                self._t2_linear(xn2, gu_wp, gu_ws, gu_o, gu_i, gu)
+                self._t2_linear(xn2, gu_wp, gu_ws, gu_ws_u16, gu_o, gu_i, gu)
                 np.multiply(_silu(gu[:, :ffn]), gu[:, ffn:], out=self._buf_mlp_act)
-                self._t2_linear(self._buf_mlp_act, dn_wp, dn_ws, dn_o, dn_i, self._buf_attn_out)
+                self._t2_linear(
+                    self._buf_mlp_act, dn_wp, dn_ws, dn_ws_u16, dn_o, dn_i, self._buf_attn_out
+                )
                 np.add(t, self._buf_attn_out, out=t)
 
         cls_out = _rmsnorm_into(t[:1], self._norm_w, self.eps, self._buf_xn[:1])[0]
@@ -466,15 +472,56 @@ class StandaloneRecogniser:
 
         emb = self.encode(cell_u8, bypass_cache=bypass_cache)
         scores = self._score_prototypes(emb)
+        n_proto = self.n_prototypes
+        entries = self._entries
 
-        best_by_char: dict[int, tuple[float, str, str]] = {}
-        for idx, (char_id, ch, script_id) in enumerate(self._entries):
-            sc = float(scores[idx])
-            prev = best_by_char.get(char_id)
-            if prev is None or sc > prev[0]:
-                best_by_char[char_id] = (sc, ch, script_id)
+        if self._unique_chars:
+            if k < n_proto:
+                part = np.argpartition(scores, -k)
+                top_idx = part[-k:]
+                kth_score = scores[top_idx].min()
+                if np.any(scores[part[:-k]] == kth_score):
+                    top_idx = np.flatnonzero(scores >= kth_score)
+                indices = top_idx.tolist()
+            else:
+                indices = range(n_proto)
 
-        ranked = sorted(best_by_char.items(), key=lambda item: (-item[1][0], item[0]))[:k]
+            candidates = [
+                (entries[idx][0], float(scores[idx]), entries[idx][1], entries[idx][2])
+                for idx in indices
+            ]
+            candidates.sort(key=lambda item: (-item[1], item[0]))
+            ranked = candidates[:k]
+        else:
+            m = min(n_proto, max(32, 8 * k))
+            if m < n_proto:
+                part = np.argpartition(scores, -m)
+                cand_idx = part[-m:]
+                mth_score = scores[cand_idx].min()
+                if np.any(scores[part[:-m]] == mth_score):
+                    cand_idx = np.flatnonzero(scores >= mth_score)
+                indices = cand_idx.tolist()
+            else:
+                indices = range(n_proto)
+
+            best_by_char: dict[int, tuple[float, str, str]] = {}
+            for idx in indices:
+                char_id, ch, script_id = entries[idx]
+                sc = float(scores[idx])
+                prev = best_by_char.get(char_id)
+                if prev is None or sc > prev[0]:
+                    best_by_char[char_id] = (sc, ch, script_id)
+
+            if len(best_by_char) < k and m < n_proto:
+                for idx, (char_id, ch, script_id) in enumerate(entries):
+                    sc = float(scores[idx])
+                    prev = best_by_char.get(char_id)
+                    if prev is None or sc > prev[0]:
+                        best_by_char[char_id] = (sc, ch, script_id)
+
+            ranked_items = sorted(best_by_char.items(), key=lambda item: (-item[1][0], item[0]))[:k]
+            ranked = [(cid, sc, ch, script_id) for cid, (sc, ch, script_id) in ranked_items]
+
         result = [
             {
                 "character_id": int(cid),
@@ -482,7 +529,7 @@ class StandaloneRecogniser:
                 "score": float(sc),
                 "script_id": script_id,
             }
-            for cid, (sc, ch, script_id) in ranked
+            for cid, sc, ch, script_id in ranked
         ]
 
         if cache_key is not None:
@@ -495,7 +542,7 @@ class StandaloneRecogniser:
     def memory_footprint_bytes(self) -> dict[str, int]:
         """Report exact resident byte footprint of backbone, packed q8 prototypes, and scratch."""
         backbone_fp32 = sum(arr.nbytes for arr in self._fp32_weights.values())
-        backbone_t2 = sum(wp.nbytes + ws.nbytes for wp, ws, _, _ in self._t2_weights.values())
+        backbone_t2 = sum(wp.nbytes + ws.nbytes for wp, ws, _, _, _ in self._t2_weights.values())
         backbone_bytes = backbone_fp32 + backbone_t2
         prototype_bytes = int(self._wq.nbytes + self._ws.nbytes)
         scratch_bytes = int(
