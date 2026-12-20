@@ -138,3 +138,91 @@ def test_multiline_vn_scene_has_separated_line_kernels() -> None:
     n_components = _count_connected_components(sample.line_kernel)
     assert n_components >= 2
     assert float(sample.text_mask.max()) > 0.2
+
+
+@pytest.mark.parametrize(
+    ("p_ui_chrome", "p_anime_textures"),
+    [
+        (1.0, 0.0),
+        (0.0, 1.0),
+        (1.0, 1.0),
+    ],
+)
+def test_anime_ui_hard_negative_scenes_are_zero_target_and_deterministic(
+    p_ui_chrome: float, p_anime_textures: float
+) -> None:
+    cfg = SynthConfig(
+        width=320,
+        height=180,
+        out_stride=2,
+        p_hard_neg_only=1.0,
+        p_ui_chrome=p_ui_chrome,
+        p_anime_textures=p_anime_textures,
+    )
+    s1 = generate_sample(np.random.default_rng(777), cfg=cfg)
+    s2 = generate_sample(np.random.default_rng(777), cfg=cfg)
+
+    assert s1.image.shape == (180, 320, 3)
+    assert s1.image.dtype == np.uint8
+    assert np.array_equal(s1.image, s2.image)
+    assert s1.lines == []
+    assert float(s1.text_mask.max()) == 0.0
+    assert float(s1.line_kernel.max()) == 0.0
+    assert float(s1.orient_mask.max()) == 0.0
+    assert float(np.abs(s1.cos_2theta).max()) == 0.0
+    assert float(np.abs(s1.sin_2theta).max()) == 0.0
+    # Hard-negative distractors should produce non-trivial visual contrast
+    assert float(s1.image.std()) > 10.0
+
+
+def test_hard_negative_distractor_toggles_affect_output() -> None:
+    cfg_none = SynthConfig(
+        width=256,
+        height=144,
+        out_stride=2,
+        p_hard_neg_only=1.0,
+        p_ui_chrome=0.0,
+        p_anime_textures=0.0,
+    )
+    cfg_both = SynthConfig(
+        width=256,
+        height=144,
+        out_stride=2,
+        p_hard_neg_only=1.0,
+        p_ui_chrome=1.0,
+        p_anime_textures=1.0,
+    )
+    s_none = generate_sample(np.random.default_rng(2025), cfg=cfg_none)
+    s_both = generate_sample(np.random.default_rng(2025), cfg=cfg_both)
+
+    assert not np.array_equal(s_none.image, s_both.image)
+    assert s_both.lines == []
+    assert float(s_both.text_mask.max()) == 0.0
+
+
+def test_anime_ui_distractor_primitives_render_safely_across_seeds() -> None:
+    from PIL import Image
+    from little_ocr.det import synth as det_synth
+
+    primitives = (
+        det_synth._draw_screentone_halftone,
+        det_synth._draw_speed_lines,
+        det_synth._draw_hair_eye_strokes,
+        det_synth._draw_speech_bubble_tail,
+        det_synth._draw_starburst_floral_corners,
+        det_synth._draw_ornate_dialog_frame,
+        det_synth._draw_beveled_buttons,
+        det_synth._draw_status_bars,
+        det_synth._draw_menu_dividers_and_grids,
+        det_synth._draw_ui_icons_badges,
+    )
+    w, h = 160, 96
+    for idx, fn in enumerate(primitives):
+        base_a = Image.new("RGBA", (w, h), (120, 120, 120, 255))
+        base_b = Image.new("RGBA", (w, h), (120, 120, 120, 255))
+        fn(base_a, np.random.default_rng(500 + idx), w, h)
+        fn(base_b, np.random.default_rng(500 + idx), w, h)
+        arr_a = np.asarray(base_a)
+        arr_b = np.asarray(base_b)
+        assert np.array_equal(arr_a, arr_b)
+        assert not np.all(arr_a == np.array([120, 120, 120, 255], dtype=np.uint8))

@@ -96,6 +96,8 @@ class SynthConfig:
     p_vn_box: float = 0.45
     p_nameplate: float = 0.30
     p_hard_neg_only: float = 0.10
+    p_ui_chrome: float = 0.55
+    p_anime_textures: float = 0.55
 
 
 @lru_cache(maxsize=1)
@@ -220,6 +222,445 @@ def _make_background(rng: np.random.Generator, w: int, h: int) -> Image.Image:
                 draw.line([(x0 + 2, bar_y), (x1 - 2, bar_y)], fill=col, width=1)
 
     return bg
+
+
+def _draw_screentone_halftone(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Overlay a rotated manga screentone / halftone dot patch."""
+    pw = int(rng.integers(max(24, w // 4), max(25, w)))
+    ph = int(rng.integers(max(24, h // 4), max(25, h)))
+    x0 = int(rng.integers(0, max(1, w - pw + 1)))
+    y0 = int(rng.integers(0, max(1, h - ph + 1)))
+
+    yy, xx = np.mgrid[0:ph, 0:pw].astype(np.float32)
+    angle = math.radians(float(rng.choice([0.0, 15.0, 30.0, 45.0])))
+    ca, sa = math.cos(angle), math.sin(angle)
+    rx = xx * ca - yy * sa
+    ry = xx * sa + yy * ca
+
+    pitch = float(rng.uniform(4.5, 9.5))
+    gx = (rx % pitch) - 0.5 * pitch
+    gy = (ry % pitch) - 0.5 * pitch
+    dist = np.sqrt(gx * gx + gy * gy)
+
+    # Gradient dot radius across the patch
+    grad_t = (xx / max(1.0, float(pw - 1))) if float(rng.random()) < 0.5 else (yy / max(1.0, float(ph - 1)))
+    if float(rng.random()) < 0.5:
+        grad_t = 1.0 - grad_t
+    r_min = pitch * float(rng.uniform(0.10, 0.22))
+    r_max = pitch * float(rng.uniform(0.32, 0.46))
+    radius = r_min + (r_max - r_min) * grad_t
+
+    dots = (dist <= radius).astype(np.uint8)
+    dark = float(rng.random()) < 0.7
+    col = (
+        int(rng.integers(10, 45)) if dark else int(rng.integers(215, 255)),
+        int(rng.integers(10, 45)) if dark else int(rng.integers(215, 255)),
+        int(rng.integers(15, 55)) if dark else int(rng.integers(215, 255)),
+    )
+    alpha_val = int(rng.integers(85, 195))
+    rgba = np.zeros((ph, pw, 4), dtype=np.uint8)
+    rgba[..., 0] = col[0]
+    rgba[..., 1] = col[1]
+    rgba[..., 2] = col[2]
+    rgba[..., 3] = dots * alpha_val
+    canvas.alpha_composite(Image.fromarray(rgba, mode="RGBA"), dest=(x0, y0))
+
+
+def _draw_speed_lines(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw manga radial speed lines or parallel motion hatching."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    dark = float(rng.random()) < 0.65
+    base_c = int(rng.integers(10, 45)) if dark else int(rng.integers(220, 255))
+    alpha = int(rng.integers(110, 220))
+    col = (base_c, base_c, min(255, base_c + 10), alpha)
+
+    if float(rng.random()) < 0.65:
+        # Radial action lines around a focal point
+        fx = float(rng.uniform(w * 0.15, w * 0.85))
+        fy = float(rng.uniform(h * 0.15, h * 0.85))
+        r_in = float(rng.uniform(min(w, h) * 0.14, min(w, h) * 0.34))
+        r_out = math.hypot(w, h) * 0.85
+        n_rays = int(rng.integers(22, 48))
+        angles = np.linspace(0.0, 2.0 * math.pi, n_rays, endpoint=False)
+        angles += rng.uniform(-0.04, 0.04, size=n_rays)
+        for ang in angles:
+            r0 = r_in * float(rng.uniform(0.85, 1.25))
+            x0 = fx + math.cos(float(ang)) * r0
+            y0 = fy + math.sin(float(ang)) * r0
+            x1 = fx + math.cos(float(ang)) * r_out
+            y1 = fy + math.sin(float(ang)) * r_out
+            draw.line([(x0, y0), (x1, y1)], fill=col, width=int(rng.integers(1, 3)))
+    else:
+        # Parallel motion streaks across a horizontal or diagonal band
+        n_lines = int(rng.integers(14, 32))
+        slope = float(rng.uniform(-0.35, 0.35))
+        for _ in range(n_lines):
+            y0 = float(rng.uniform(0, h))
+            x0 = float(rng.uniform(0, w * 0.5))
+            length = float(rng.uniform(w * 0.25, w * 0.85))
+            x1 = x0 + length
+            y1 = y0 + length * slope
+            draw.line([(x0, y0), (x1, y1)], fill=col, width=int(rng.integers(1, 3)))
+
+
+def _draw_hair_eye_strokes(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw high-contrast anime hair strand curves and/or eye/eyelash arcs."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    if float(rng.random()) < 0.55:
+        # Sweeping hair strand cluster (quadratic Bezier polylines)
+        root_x = float(rng.uniform(w * 0.1, w * 0.9))
+        root_y = float(rng.uniform(-h * 0.1, h * 0.35))
+        n_strands = int(rng.integers(6, 13))
+        hair_rgb = (
+            int(rng.integers(20, 120)),
+            int(rng.integers(15, 100)),
+            int(rng.integers(30, 140)),
+        )
+        ts = np.linspace(0.0, 1.0, 14, dtype=np.float32)
+        for i in range(n_strands):
+            spread = (i - 0.5 * n_strands) * float(rng.uniform(5.0, 11.0))
+            p0 = np.array([root_x + spread * 0.3, root_y], dtype=np.float32)
+            p1 = np.array(
+                [root_x + spread + float(rng.uniform(-22, 22)), root_y + h * float(rng.uniform(0.25, 0.55))],
+                dtype=np.float32,
+            )
+            p2 = np.array(
+                [root_x + spread * 1.4 + float(rng.uniform(-18, 18)), root_y + h * float(rng.uniform(0.55, 0.95))],
+                dtype=np.float32,
+            )
+            pts = ((1.0 - ts)[:, None] ** 2) * p0 + (2.0 * (1.0 - ts) * ts)[:, None] * p1 + (ts[:, None] ** 2) * p2
+            poly = [(float(x), float(y)) for x, y in pts]
+            draw.line(poly, fill=(*hair_rgb, 210), width=int(rng.integers(2, 4)))
+            # Thin crisp dark edge alongside the strand
+            poly_off = [(x + 1.5, y) for x, y in poly]
+            draw.line(poly_off, fill=(15, 12, 22, 200), width=1)
+    else:
+        # Stylized anime eye: thick curved upper eyelash, iris ring, specular highlights
+        cx = float(rng.uniform(w * 0.2, w * 0.8))
+        cy = float(rng.uniform(h * 0.22, h * 0.72))
+        rx = float(rng.uniform(18.0, min(42.0, w * 0.2)))
+        ry = rx * float(rng.uniform(0.45, 0.72))
+        # Sclera & iris
+        draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(245, 245, 250, 215))
+        ir = ry * 0.82
+        iris_col = (
+            int(rng.integers(40, 220)),
+            int(rng.integers(60, 210)),
+            int(rng.integers(90, 245)),
+            235,
+        )
+        draw.ellipse([cx - ir, cy - ir, cx + ir, cy + ir], fill=iris_col, outline=(20, 18, 30, 240), width=2)
+        pr = ir * 0.42
+        draw.ellipse([cx - pr, cy - pr, cx + pr, cy + pr], fill=(18, 16, 26, 245))
+        # Specular highlights
+        hr = max(2.0, ir * 0.25)
+        draw.ellipse([cx - ir * 0.45 - hr, cy - ir * 0.45 - hr, cx - ir * 0.45 + hr, cy - ir * 0.45 + hr], fill=(255, 255, 255, 245))
+        # Thick upper eyelash curve
+        ts = np.linspace(-1.05, 1.05, 16, dtype=np.float32)
+        lash_pts = [(float(cx + rx * t), float(cy - ry * (1.0 - 0.85 * t * t) - 1.5)) for t in ts]
+        draw.line(lash_pts, fill=(15, 12, 22, 245), width=int(rng.integers(3, 5)))
+        # Thin lower lid arc
+        lid_pts = [(float(cx + rx * 0.75 * t), float(cy + ry * (1.0 - 0.65 * t * t))) for t in ts[2:-2]]
+        draw.line(lid_pts, fill=(35, 30, 45, 200), width=1)
+
+
+def _draw_speech_bubble_tail(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw an empty manga speech bubble with a sharp triangular tail (zero text)."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    bw = int(rng.integers(max(32, w // 5), max(33, w // 2)))
+    bh = int(rng.integers(max(22, h // 5), max(23, h // 2)))
+    x0 = int(rng.integers(6, max(7, w - bw - 6)))
+    y0 = int(rng.integers(6, max(7, h - bh - 14)))
+    x1, y1 = x0 + bw, y0 + bh
+
+    fill_col = (250, 250, 252, int(rng.integers(205, 248)))
+    outline_col = (20, 20, 28, 240)
+    outline_w = int(rng.integers(2, 4))
+    if float(rng.random()) < 0.55:
+        draw.ellipse([x0, y0, x1, y1], fill=fill_col, outline=outline_col, width=outline_w)
+    else:
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=min(12, bh // 3), fill=fill_col, outline=outline_col, width=outline_w)
+
+    # Triangular tail extending from bottom edge
+    tx_base = float(rng.uniform(x0 + bw * 0.25, x1 - bw * 0.25))
+    tail_dx = float(rng.uniform(-18.0, 18.0))
+    tail_dy = float(rng.uniform(10.0, min(28.0, max(11.0, h - y1 - 2))))
+    tail_pts = [
+        (tx_base - 6.0, float(y1 - 2)),
+        (tx_base + 6.0, float(y1 - 2)),
+        (tx_base + tail_dx, float(y1) + tail_dy),
+    ]
+    draw.polygon(tail_pts, fill=fill_col, outline=outline_col)
+
+
+def _draw_starburst_floral_corners(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw decorative starbursts and floral corner flourishes."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    col = (
+        int(rng.integers(210, 255)),
+        int(rng.integers(190, 255)),
+        int(rng.integers(140, 255)),
+        int(rng.integers(160, 235)),
+    )
+    outline = (25, 20, 35, 190)
+
+    n_stars = int(rng.integers(2, 6))
+    for _ in range(n_stars):
+        cx = float(rng.uniform(12, max(13, w - 12)))
+        cy = float(rng.uniform(12, max(13, h - 12)))
+        n_pts = int(rng.choice([4, 6, 8]))
+        r_out = float(rng.uniform(8.0, 22.0))
+        r_in = r_out * float(rng.uniform(0.25, 0.45))
+        verts: list[tuple[float, float]] = []
+        for k in range(2 * n_pts):
+            ang = k * math.pi / n_pts
+            r = r_out if (k % 2 == 0) else r_in
+            verts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+        draw.polygon(verts, fill=col, outline=outline)
+
+    # Floral corner rosettes
+    corner_pad = 14
+    corners = [(corner_pad, corner_pad), (w - corner_pad, corner_pad), (corner_pad, h - corner_pad), (w - corner_pad, h - corner_pad)]
+    for cx, cy in corners:
+        for k in range(5):
+            ang = k * (2.0 * math.pi / 5.0)
+            px = cx + math.cos(ang) * 5.0
+            py = cy + math.sin(ang) * 5.0
+            draw.ellipse([px - 3, py - 3, px + 3, py + 3], outline=col, width=1)
+        draw.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=col)
+
+
+def _draw_anime_manga_distractors(
+    canvas: Image.Image,
+    rng: np.random.Generator,
+    w: int,
+    h: int,
+    *,
+    min_items: int = 1,
+    max_items: int = 3,
+) -> None:
+    """Draw a deterministic subset of anime/manga hard-negative textures."""
+    primitives = (
+        _draw_screentone_halftone,
+        _draw_speed_lines,
+        _draw_hair_eye_strokes,
+        _draw_speech_bubble_tail,
+        _draw_starburst_floral_corners,
+    )
+    count = int(rng.integers(min_items, max_items + 1))
+    chosen = rng.choice(len(primitives), size=min(count, len(primitives)), replace=False)
+    for idx in chosen:
+        primitives[int(idx)](canvas, rng, w, h)
+
+
+def _draw_ornate_dialog_frame(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw a double-bordered VN dialogue frame with corner brackets (no text)."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    fw = int(rng.integers(max(60, w // 3), max(61, int(w * 0.88))))
+    fh = int(rng.integers(max(28, h // 5), max(29, int(h * 0.45))))
+    x0 = int(rng.integers(4, max(5, w - fw - 4)))
+    y0 = int(rng.integers(4, max(5, h - fh - 4)))
+    x1, y1 = x0 + fw, y0 + fh
+
+    fill = (16, 20, 36, int(rng.integers(120, 200)))
+    outer = (
+        int(rng.integers(200, 255)),
+        int(rng.integers(190, 245)),
+        int(rng.integers(140, 235)),
+        230,
+    )
+    inner = (230, 235, 245, 175)
+    draw.rectangle([x0, y0, x1, y1], fill=fill, outline=outer, width=2)
+    if fw > 12 and fh > 12:
+        draw.rectangle([x0 + 4, y0 + 4, x1 - 4, y1 - 4], outline=inner, width=1)
+    # Corner L-brackets
+    bl = min(10, fw // 6, fh // 4)
+    for (cx, cy, dx, dy) in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+        draw.line([(cx, cy), (cx + dx * bl, cy)], fill=outer, width=3)
+        draw.line([(cx, cy), (cx, cy + dy * bl)], fill=outer, width=3)
+
+
+def _draw_beveled_buttons(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw 1-4 beveled 3D UI buttons (zero text)."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    n_btns = int(rng.integers(1, 5))
+    btn_w = int(rng.integers(28, max(29, min(72, w // 3))))
+    btn_h = int(rng.integers(12, max(13, min(26, h // 6))))
+    horiz = float(rng.random()) < 0.6
+    gap = int(rng.integers(4, 10))
+    total_w = n_btns * btn_w + (n_btns - 1) * gap if horiz else btn_w
+    total_h = btn_h if horiz else n_btns * btn_h + (n_btns - 1) * gap
+    x0 = int(rng.integers(4, max(5, w - total_w - 4)))
+    y0 = int(rng.integers(4, max(5, h - total_h - 4)))
+
+    base = (
+        int(rng.integers(45, 130)),
+        int(rng.integers(55, 145)),
+        int(rng.integers(85, 180)),
+        225,
+    )
+    hi = (min(255, base[0] + 95), min(255, base[1] + 95), min(255, base[2] + 95), 240)
+    lo = (max(0, base[0] - 40), max(0, base[1] - 40), max(0, base[2] - 40), 240)
+
+    for i in range(n_btns):
+        bx = x0 + (i * (btn_w + gap) if horiz else 0)
+        by = y0 + (0 if horiz else i * (btn_h + gap))
+        bx1, by1 = bx + btn_w, by + btn_h
+        if bx1 >= w or by1 >= h:
+            break
+        draw.rectangle([bx, by, bx1, by1], fill=base)
+        draw.line([(bx, by), (bx1, by)], fill=hi, width=2)
+        draw.line([(bx, by), (bx, by1)], fill=hi, width=2)
+        draw.line([(bx, by1), (bx1, by1)], fill=lo, width=2)
+        draw.line([(bx1, by), (bx1, by1)], fill=lo, width=2)
+
+
+def _draw_status_bars(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw HP/MP status bars and progress meters with tick marks."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    n_bars = int(rng.integers(1, 4))
+    bar_w = int(rng.integers(max(48, w // 4), max(49, min(140, int(w * 0.65)))))
+    bar_h = int(rng.integers(7, 14))
+    x0 = int(rng.integers(6, max(7, w - bar_w - 6)))
+    y0 = int(rng.integers(6, max(7, h - n_bars * (bar_h + 6) - 6)))
+    colors = (
+        (225, 58, 68, 240),
+        (56, 155, 240, 240),
+        (72, 210, 105, 240),
+        (240, 185, 52, 240),
+    )
+
+    for i in range(n_bars):
+        by = y0 + i * (bar_h + 5)
+        if by + bar_h >= h - 2:
+            break
+        draw.rectangle([x0, by, x0 + bar_w, by + bar_h], fill=(18, 20, 28, 225), outline=(225, 230, 240, 230), width=1)
+        frac = float(rng.uniform(0.18, 0.96))
+        fill_w = max(2, int(round((bar_w - 2) * frac)))
+        col = colors[int(rng.integers(0, len(colors)))]
+        draw.rectangle([x0 + 1, by + 1, x0 + 1 + fill_w, by + bar_h - 1], fill=col)
+        # Top glossy highlight
+        draw.line([(x0 + 2, by + 2), (x0 + fill_w, by + 2)], fill=(255, 255, 255, 130), width=1)
+        # Tick notches
+        n_ticks = int(rng.integers(3, 7))
+        for t in range(1, n_ticks):
+            tx = x0 + int(round(bar_w * t / n_ticks))
+            draw.line([(tx, by + 1), (tx, by + bar_h - 1)], fill=(15, 15, 22, 160), width=1)
+
+
+def _draw_menu_dividers_and_grids(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw decorative menu dividers and inventory/table grid lines."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    col = (
+        int(rng.integers(190, 255)),
+        int(rng.integers(190, 255)),
+        int(rng.integers(200, 255)),
+        int(rng.integers(160, 235)),
+    )
+    if float(rng.random()) < 0.5:
+        # Decorative horizontal divider with center diamond
+        y = int(rng.integers(12, max(13, h - 12)))
+        x0 = int(rng.integers(8, max(9, w // 4)))
+        x1 = int(rng.integers(max(x0 + 30, w // 2), max(x0 + 31, w - 8)))
+        xm = (x0 + x1) // 2
+        draw.line([(x0, y), (x1, y)], fill=col, width=int(rng.integers(1, 3)))
+        d = 4
+        draw.polygon([(xm, y - d), (xm + d, y), (xm, y + d), (xm - d, y)], fill=col)
+    else:
+        # Inventory / stat table grid
+        cols = int(rng.integers(3, 6))
+        rows = int(rng.integers(2, 4))
+        cell_w = int(rng.integers(16, max(17, min(32, (w - 16) // cols))))
+        cell_h = int(rng.integers(14, max(15, min(28, (h - 16) // rows))))
+        gw, gh = cols * cell_w, rows * cell_h
+        x0 = int(rng.integers(4, max(5, w - gw - 4)))
+        y0 = int(rng.integers(4, max(5, h - gh - 4)))
+        draw.rectangle([x0, y0, x0 + gw, y0 + gh], fill=(18, 22, 34, 150), outline=col, width=1)
+        for c in range(1, cols):
+            cx = x0 + c * cell_w
+            draw.line([(cx, y0), (cx, y0 + gh)], fill=col, width=1)
+        for r in range(1, rows):
+            ry = y0 + r * cell_h
+            draw.line([(x0, ry), (x0 + gw, ry)], fill=col, width=1)
+
+
+def _draw_ui_icons_badges(
+    canvas: Image.Image, rng: np.random.Generator, w: int, h: int
+) -> None:
+    """Draw geometric UI icons/badges (shields, gems, emblems — zero text)."""
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    n_icons = int(rng.integers(2, 5))
+    for _ in range(n_icons):
+        r = float(rng.uniform(7.0, 15.0))
+        cx = float(rng.uniform(r + 4, max(r + 5, w - r - 4)))
+        cy = float(rng.uniform(r + 4, max(r + 5, h - r - 4)))
+        fill = (
+            int(rng.integers(70, 245)),
+            int(rng.integers(70, 245)),
+            int(rng.integers(70, 245)),
+            230,
+        )
+        outline = (240, 242, 250, 240)
+        kind = int(rng.integers(0, 3))
+        if kind == 0:
+            # Shield polygon
+            pts = [
+                (cx - r * 0.85, cy - r * 0.8),
+                (cx + r * 0.85, cy - r * 0.8),
+                (cx + r * 0.85, cy + r * 0.1),
+                (cx, cy + r),
+                (cx - r * 0.85, cy + r * 0.1),
+            ]
+            draw.polygon(pts, fill=fill, outline=outline)
+        elif kind == 1:
+            # Circular emblem with inner ring
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill, outline=outline, width=2)
+            draw.ellipse([cx - r * 0.5, cy - r * 0.5, cx + r * 0.5, cy + r * 0.5], outline=outline, width=1)
+        else:
+            # Diamond gem
+            pts = [(cx, cy - r), (cx + r * 0.75, cy), (cx, cy + r), (cx - r * 0.75, cy)]
+            draw.polygon(pts, fill=fill, outline=outline)
+
+
+def _draw_ui_chrome_distractors(
+    canvas: Image.Image,
+    rng: np.random.Generator,
+    w: int,
+    h: int,
+    *,
+    min_items: int = 1,
+    max_items: int = 3,
+) -> None:
+    """Draw a deterministic subset of UI chrome hard negatives."""
+    primitives = (
+        _draw_ornate_dialog_frame,
+        _draw_beveled_buttons,
+        _draw_status_bars,
+        _draw_menu_dividers_and_grids,
+        _draw_ui_icons_badges,
+    )
+    count = int(rng.integers(min_items, max_items + 1))
+    chosen = rng.choice(len(primitives), size=min(count, len(primitives)), replace=False)
+    for idx in chosen:
+        primitives[int(idx)](canvas, rng, w, h)
 
 
 def _draw_vn_box(
@@ -489,7 +930,16 @@ def generate_sample(
     lines_meta: list[dict[str, Any]] = []
 
     is_hard_neg_only = float(rng.random()) < cfg.p_hard_neg_only
-    if not is_hard_neg_only:
+    if is_hard_neg_only:
+        if cfg.p_anime_textures > 0.0:
+            _draw_anime_manga_distractors(canvas, rng, w, h, min_items=2, max_items=4)
+        if cfg.p_ui_chrome > 0.0:
+            _draw_ui_chrome_distractors(canvas, rng, w, h, min_items=2, max_items=4)
+    else:
+        if float(rng.random()) < cfg.p_anime_textures:
+            _draw_anime_manga_distractors(canvas, rng, w, h, min_items=1, max_items=2)
+        if float(rng.random()) < cfg.p_ui_chrome:
+            _draw_ui_chrome_distractors(canvas, rng, w, h, min_items=1, max_items=2)
         font_path = _pick_font_path(rng, fonts)
         r_mode = float(rng.random())
         use_vertical = r_mode < cfg.p_vertical
