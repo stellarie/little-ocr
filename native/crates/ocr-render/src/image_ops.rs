@@ -278,6 +278,28 @@ pub fn downsample_box_factor(src: &[f32], dst_w: usize, dst_h: usize, scale: usi
     dst
 }
 
+/// Lanczos3 downsample for integer factor (e.g. 4x -> 1x), matching Pillow `Image.LANCZOS`.
+pub fn downsample_lanczos(src: &[f32], dst_w: usize, dst_h: usize, scale: usize) -> Vec<f32> {
+    if scale <= 1 {
+        return src.to_vec();
+    }
+    let src_w = (dst_w * scale) as u32;
+    let src_h = (dst_h * scale) as u32;
+    let raw: Vec<u8> = src
+        .iter()
+        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
+        .collect();
+    let img =
+        GrayImage::from_raw(src_w, src_h, raw).expect("downsample_lanczos buffer size mismatch");
+    let resized = image::imageops::resize(
+        &img,
+        dst_w as u32,
+        dst_h as u32,
+        image::imageops::FilterType::Lanczos3,
+    );
+    resized.into_raw().into_iter().map(|v| v as f32).collect()
+}
+
 /// General bilinear resize from `(src_w, src_h)` to `(dst_w, dst_h)`.
 pub fn resize_bilinear(src: &[f32], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<f32> {
     if src_w == dst_w && src_h == dst_h {

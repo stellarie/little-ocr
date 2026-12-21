@@ -8,6 +8,7 @@ pub mod trainer;
 pub use arena::TrainArena;
 pub use config::{preset_config, QuantMode, TrainConfig};
 pub use model::{AdamW, ModelGrads, TrainableModel};
+pub use ops::{active_vk_device_name, compute_device, set_compute_device, ComputeDevice};
 pub use rss::{current_rss_mb, peak_rss_mb};
 pub use trainer::{StepMetrics, TeacherDistiller, Trainer};
 
@@ -167,6 +168,8 @@ mod tests {
         let locr_cfg = preset_config("nano", QuantMode::Q8);
         let model = TrainableModel::from_random(locr_cfg.clone(), n_classes, 42);
 
+        let prev_dev = compute_device();
+        set_compute_device(ComputeDevice::Cpu);
         let train_cfg = TrainConfig {
             batch_size: 16,
             micro_batch: 8,
@@ -208,6 +211,7 @@ mod tests {
         }
 
         let peak_mb = peak_rss_mb();
+        set_compute_device(prev_dev);
         println!(
             "[overfit_16] step={} loss={:.4} acc={:.1}% smp/s={:.1} peak_rss={:.2} MB",
             last.step,

@@ -1,7 +1,7 @@
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const EXPECTED_ABI_VERSION: i32 = 1;
 
@@ -634,6 +634,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn vkgemm_matches_cpu_reference() {
+        let Some(vk) = VkGemm::global() else {
+            eprintln!("[ocr-ffi] VkGemm unavailable; skipping GPU GEMM parity test");
+            return;
+        };
+        eprintln!(
+            "[ocr-ffi] VkGemm active on: {} (VRAM={} MB)",
+            vk.device_info().device_name(),
+            vk.device_info().heap_device_local / (1024 * 1024)
+        );
+        let (m, n, k) = (20, 28, 32);
+        let a: Vec<f32> = (0..m * k).map(|i| ((i * 17) % 23) as f32 * 0.1 - 1.0).collect();
+        let b_nt: Vec<f32> = (0..n * k).map(|i| ((i * 13) % 19) as f32 * 0.1 - 0.9).collect();
+        let mut out_nt = vec![0.0f32; m * n];
+        vk.matmul_nt(&a, &b_nt, &mut out_nt, m, n, k).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let mut ref_v = 0.0f32;
+                for p in 0..k {
+                    ref_v += a[i * k + p] * b_nt[j * k + p];
+                }
+                assert!(
+                    (out_nt[i * n + j] - ref_v).abs() < 1e-3,
+                    "nt mismatch ({i},{j}): got {} vs {ref_v}",
+                    out_nt[i * n + j]
+                );
+            }
+        }
+
+        let b_nn: Vec<f32> = (0..k * n).map(|i| ((i * 11) % 17) as f32 * 0.1 - 0.8).collect();
+        let mut out_nn = vec![0.0f32; m * n];
+        vk.matmul_nn(&a, &b_nn, &mut out_nn, m, n, k).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let mut ref_v = 0.0f32;
+                for p in 0..k {
+                    ref_v += a[i * k + p] * b_nn[p * n + j];
+                }
+                assert!(
+                    (out_nn[i * n + j] - ref_v).abs() < 1e-3,
+                    "nn mismatch ({i},{j}): got {} vs {ref_v}",
+                    out_nn[i * n + j]
+                );
+            }
+        }
+
+        let a_tn: Vec<f32> = (0..k * m).map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6).collect();
+        let mut out_tn = vec![0.0f32; m * n];
+        vk.matmul_tn(&a_tn, &b_nn, &mut out_tn, m, n, k).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let mut ref_v = 0.0f32;
+                for p in 0..k {
+                    ref_v += a_tn[p * m + i] * b_nn[p * n + j];
+                }
+                assert!(
+                    (out_tn[i * n + j] - ref_v).abs() < 1e-3,
+                    "tn mismatch ({i},{j}): got {} vs {ref_v}",
+                    out_tn[i * n + j]
+                );
+            }
+        }
+    }
 }
 
 /* ---- Optional Vulkan compute host (little-infer/vulkan/vkhost.h) -------- */
@@ -691,6 +756,27 @@ type VkhLastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type VkhCreateFn = unsafe extern "C" fn(c_int, c_int, c_int) -> *mut c_void;
 type VkhDestroyFn = unsafe extern "C" fn(*mut c_void);
 type VkhGetInfoFn = unsafe extern "C" fn(*mut c_void, *mut VkhInfo) -> c_int;
+type VkhBufCreateFn = unsafe extern "C" fn(*mut c_void, u64, c_int) -> *mut c_void;
+type VkhBufDestroyFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type VkhBufMapFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type VkhPipeCreateFn =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, c_int, c_int) -> *mut c_void;
+type VkhPipeDestroyFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type VkhCmdCreateFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type VkhCmdDestroyFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type VkhCmdBeginFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type VkhCmdDispatchFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *const *mut c_void,
+    *const u64,
+    *const c_void,
+    u32,
+    u32,
+    u32,
+) -> c_int;
+type VkhCmdEndFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type VkhCmdSubmitFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int;
 
 pub struct VkHost {
     _lib: Library,
@@ -699,6 +785,17 @@ pub struct VkHost {
     create: VkhCreateFn,
     destroy: VkhDestroyFn,
     get_info: VkhGetInfoFn,
+    buf_create: VkhBufCreateFn,
+    buf_destroy: VkhBufDestroyFn,
+    buf_map: VkhBufMapFn,
+    pipe_create: VkhPipeCreateFn,
+    pipe_destroy: VkhPipeDestroyFn,
+    cmd_create: VkhCmdCreateFn,
+    cmd_destroy: VkhCmdDestroyFn,
+    cmd_begin: VkhCmdBeginFn,
+    cmd_dispatch: VkhCmdDispatchFn,
+    cmd_end: VkhCmdEndFn,
+    cmd_submit: VkhCmdSubmitFn,
 }
 
 unsafe impl Send for VkHost {}
@@ -780,6 +877,17 @@ impl VkHost {
             let create: VkhCreateFn = *lib.get(b"vkh_create\0").ok()?;
             let destroy: VkhDestroyFn = *lib.get(b"vkh_destroy\0").ok()?;
             let get_info: VkhGetInfoFn = *lib.get(b"vkh_get_info\0").ok()?;
+            let buf_create: VkhBufCreateFn = *lib.get(b"vkh_buf_create\0").ok()?;
+            let buf_destroy: VkhBufDestroyFn = *lib.get(b"vkh_buf_destroy\0").ok()?;
+            let buf_map: VkhBufMapFn = *lib.get(b"vkh_buf_map\0").ok()?;
+            let pipe_create: VkhPipeCreateFn = *lib.get(b"vkh_pipe_create\0").ok()?;
+            let pipe_destroy: VkhPipeDestroyFn = *lib.get(b"vkh_pipe_destroy\0").ok()?;
+            let cmd_create: VkhCmdCreateFn = *lib.get(b"vkh_cmd_create\0").ok()?;
+            let cmd_destroy: VkhCmdDestroyFn = *lib.get(b"vkh_cmd_destroy\0").ok()?;
+            let cmd_begin: VkhCmdBeginFn = *lib.get(b"vkh_cmd_begin\0").ok()?;
+            let cmd_dispatch: VkhCmdDispatchFn = *lib.get(b"vkh_cmd_dispatch\0").ok()?;
+            let cmd_end: VkhCmdEndFn = *lib.get(b"vkh_cmd_end\0").ok()?;
+            let cmd_submit: VkhCmdSubmitFn = *lib.get(b"vkh_cmd_submit\0").ok()?;
             Some(Self {
                 _lib: lib,
                 path: path.to_path_buf(),
@@ -787,6 +895,17 @@ impl VkHost {
                 create,
                 destroy,
                 get_info,
+                buf_create,
+                buf_destroy,
+                buf_map,
+                pipe_create,
+                pipe_destroy,
+                cmd_create,
+                cmd_destroy,
+                cmd_begin,
+                cmd_dispatch,
+                cmd_end,
+                cmd_submit,
             })
         }
     }
@@ -866,5 +985,357 @@ impl Drop for VkContext {
             unsafe { (self.host.destroy)(self.ptr) };
             self.ptr = std::ptr::null_mut();
         }
+    }
+}
+
+/* ---- Persistent Vulkan FP32 GEMM runner (gemm_fp / gemm_bw shaders) ---- */
+
+struct VkHostBuf {
+    ptr: *mut c_void,
+    mapped: *mut f32,
+    cap_bytes: u64,
+}
+
+impl VkHostBuf {
+    fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            mapped: std::ptr::null_mut(),
+            cap_bytes: 0,
+        }
+    }
+
+    fn ensure(&mut self, host: &VkHost, ctx: *mut c_void, need_bytes: u64) -> Result<(), i32> {
+        let need = need_bytes.max(256);
+        if self.cap_bytes >= need && !self.ptr.is_null() {
+            return Ok(());
+        }
+        self.destroy(host, ctx);
+        let alloc = need.next_power_of_two().max(65_536);
+        let ptr = unsafe { (host.buf_create)(ctx, alloc, 1) };
+        if ptr.is_null() {
+            return Err(-1);
+        }
+        let mapped = unsafe { (host.buf_map)(ptr) } as *mut f32;
+        if mapped.is_null() {
+            unsafe { (host.buf_destroy)(ctx, ptr) };
+            return Err(-2);
+        }
+        self.ptr = ptr;
+        self.mapped = mapped;
+        self.cap_bytes = alloc;
+        Ok(())
+    }
+
+    fn destroy(&mut self, host: &VkHost, ctx: *mut c_void) {
+        if !self.ptr.is_null() {
+            unsafe { (host.buf_destroy)(ctx, self.ptr) };
+            self.ptr = std::ptr::null_mut();
+            self.mapped = std::ptr::null_mut();
+            self.cap_bytes = 0;
+        }
+    }
+}
+
+struct VkGemmState {
+    host: &'static VkHost,
+    ctx: *mut c_void,
+    pipe_nt: *mut c_void,
+    pipe_nn: *mut c_void,
+    pipe_tn: *mut c_void,
+    cmd: *mut c_void,
+    buf0: VkHostBuf,
+    buf1: VkHostBuf,
+    buf2: VkHostBuf,
+}
+
+unsafe impl Send for VkGemmState {}
+
+impl Drop for VkGemmState {
+    fn drop(&mut self) {
+        self.buf0.destroy(self.host, self.ctx);
+        self.buf1.destroy(self.host, self.ctx);
+        self.buf2.destroy(self.host, self.ctx);
+        if !self.cmd.is_null() {
+            unsafe { (self.host.cmd_destroy)(self.ctx, self.cmd) };
+        }
+        if !self.pipe_nt.is_null() {
+            unsafe { (self.host.pipe_destroy)(self.ctx, self.pipe_nt) };
+        }
+        if !self.pipe_nn.is_null() {
+            unsafe { (self.host.pipe_destroy)(self.ctx, self.pipe_nn) };
+        }
+        if !self.pipe_tn.is_null() {
+            unsafe { (self.host.pipe_destroy)(self.ctx, self.pipe_tn) };
+        }
+        if !self.ctx.is_null() {
+            unsafe { (self.host.destroy)(self.ctx) };
+        }
+    }
+}
+
+#[repr(C)]
+struct GemmPush {
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    p4: u32,
+    p5: u32,
+    p6: u32,
+    p7: u32,
+}
+
+pub struct VkGemm {
+    info: VkhInfo,
+    state: Mutex<VkGemmState>,
+}
+
+unsafe impl Send for VkGemm {}
+unsafe impl Sync for VkGemm {}
+
+fn load_spv_pipe(host: &VkHost, ctx: *mut c_void, spv_path: &Path) -> Option<*mut c_void> {
+    let bytes = std::fs::read(spv_path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ptr = unsafe {
+        (host.pipe_create)(
+            ctx,
+            bytes.as_ptr() as *const c_void,
+            bytes.len(),
+            3,
+            std::mem::size_of::<GemmPush>() as c_int,
+            0,
+        )
+    };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(ptr)
+    }
+}
+
+impl VkGemm {
+    fn init() -> Option<Self> {
+        let host = VkHost::global()?;
+        let shader_dir = host.path().parent()?.join("shaders");
+        let nt_path = shader_dir.join("gemm_f32_b64x64_t8.spv");
+        let nn_path = shader_dir.join("gemm_bw_dx_b64x64_t8.spv");
+        let tn_path = shader_dir.join("gemm_bw_dw_b64x64_t8.spv");
+        if !nt_path.exists() || !nn_path.exists() || !tn_path.exists() {
+            return None;
+        }
+        let ctx = unsafe { (host.create)(-1, 0, 1) };
+        if ctx.is_null() {
+            return None;
+        }
+        let mut info = VkhInfo::default();
+        if unsafe { (host.get_info)(ctx, &mut info as *mut VkhInfo) } != 0 {
+            unsafe { (host.destroy)(ctx) };
+            return None;
+        }
+        let pipe_nt = match load_spv_pipe(host, ctx, &nt_path) {
+            Some(p) => p,
+            None => {
+                unsafe { (host.destroy)(ctx) };
+                return None;
+            }
+        };
+        let pipe_nn = match load_spv_pipe(host, ctx, &nn_path) {
+            Some(p) => p,
+            None => {
+                unsafe {
+                    (host.pipe_destroy)(ctx, pipe_nt);
+                    (host.destroy)(ctx);
+                }
+                return None;
+            }
+        };
+        let pipe_tn = match load_spv_pipe(host, ctx, &tn_path) {
+            Some(p) => p,
+            None => {
+                unsafe {
+                    (host.pipe_destroy)(ctx, pipe_nn);
+                    (host.pipe_destroy)(ctx, pipe_nt);
+                    (host.destroy)(ctx);
+                }
+                return None;
+            }
+        };
+        let cmd = unsafe { (host.cmd_create)(ctx) };
+        if cmd.is_null() {
+            unsafe {
+                (host.pipe_destroy)(ctx, pipe_tn);
+                (host.pipe_destroy)(ctx, pipe_nn);
+                (host.pipe_destroy)(ctx, pipe_nt);
+                (host.destroy)(ctx);
+            }
+            return None;
+        }
+        Some(Self {
+            info,
+            state: Mutex::new(VkGemmState {
+                host,
+                ctx,
+                pipe_nt,
+                pipe_nn,
+                pipe_tn,
+                cmd,
+                buf0: VkHostBuf::empty(),
+                buf1: VkHostBuf::empty(),
+                buf2: VkHostBuf::empty(),
+            }),
+        })
+    }
+
+    pub fn global() -> Option<&'static Self> {
+        static INSTANCE: OnceLock<Option<VkGemm>> = OnceLock::new();
+        INSTANCE.get_or_init(Self::init).as_ref()
+    }
+
+    pub fn device_info(&self) -> &VkhInfo {
+        &self.info
+    }
+
+    fn run_dispatch(
+        st: &mut VkGemmState,
+        pipe: *mut c_void,
+        in0: &[f32],
+        in1: &[f32],
+        out: &mut [f32],
+        push: &GemmPush,
+        gx: u32,
+        gy: u32,
+    ) -> Result<(), i32> {
+        let b0_bytes = (in0.len() * 4) as u64;
+        let b1_bytes = (in1.len() * 4) as u64;
+        let b2_bytes = (out.len() * 4) as u64;
+        st.buf0.ensure(st.host, st.ctx, b0_bytes)?;
+        st.buf1.ensure(st.host, st.ctx, b1_bytes)?;
+        st.buf2.ensure(st.host, st.ctx, b2_bytes)?;
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(in0.as_ptr(), st.buf0.mapped, in0.len());
+            std::ptr::copy_nonoverlapping(in1.as_ptr(), st.buf1.mapped, in1.len());
+            let rc = (st.host.cmd_begin)(st.cmd, 0);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let bufs = [st.buf0.ptr, st.buf1.ptr, st.buf2.ptr];
+            let rc = (st.host.cmd_dispatch)(
+                st.cmd,
+                pipe,
+                bufs.as_ptr(),
+                std::ptr::null(),
+                push as *const GemmPush as *const c_void,
+                gx,
+                gy,
+                1,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (st.host.cmd_end)(st.cmd);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (st.host.cmd_submit)(st.ctx, st.cmd, 1);
+            if rc != 0 {
+                return Err(rc);
+            }
+            std::ptr::copy_nonoverlapping(st.buf2.mapped, out.as_mut_ptr(), out.len());
+        }
+        Ok(())
+    }
+
+    /// `C[m, n] = A[m, k] @ B[n, k]^T`. Requires `k % 4 == 0`.
+    pub fn matmul_nt(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        if m == 0 || n == 0 || k == 0 || k % 4 != 0 {
+            return Err(-10);
+        }
+        let push = GemmPush {
+            p0: n as u32,
+            p1: m as u32,
+            p2: k.div_ceil(16) as u32,
+            p3: (k / 4) as u32,
+            p4: (k / 4) as u32,
+            p5: n as u32,
+            p6: 0,
+            p7: 0,
+        };
+        let gx = n.div_ceil(64) as u32;
+        let gy = m.div_ceil(64) as u32;
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        let pipe = st.pipe_nt;
+        Self::run_dispatch(&mut st, pipe, b, a, out, &push, gx, gy)
+    }
+
+    /// `C[m, n] = A[m, k] @ B[k, n]`. Requires `k % 4 == 0 && n % 4 == 0`.
+    pub fn matmul_nn(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        if m == 0 || n == 0 || k == 0 || k % 4 != 0 || n % 4 != 0 {
+            return Err(-10);
+        }
+        let push = GemmPush {
+            p0: m as u32,
+            p1: n as u32,
+            p2: k as u32,
+            p3: k.div_ceil(16) as u32,
+            p4: (k / 4) as u32,
+            p5: (n / 4) as u32,
+            p6: n as u32,
+            p7: 0,
+        };
+        let gx = n.div_ceil(64) as u32;
+        let gy = m.div_ceil(64) as u32;
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        let pipe = st.pipe_nn;
+        Self::run_dispatch(&mut st, pipe, a, b, out, &push, gx, gy)
+    }
+
+    /// `C[m, n] = A[k, m]^T @ B[k, n]`. Requires `m % 4 == 0 && n % 4 == 0`.
+    pub fn matmul_tn(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        if m == 0 || n == 0 || k == 0 || m % 4 != 0 || n % 4 != 0 {
+            return Err(-10);
+        }
+        let push = GemmPush {
+            p0: m as u32,
+            p1: n as u32,
+            p2: k as u32,
+            p3: k.div_ceil(16) as u32,
+            p4: (m / 4) as u32,
+            p5: (n / 4) as u32,
+            p6: n as u32,
+            p7: 0,
+        };
+        let gx = n.div_ceil(64) as u32;
+        let gy = m.div_ceil(64) as u32;
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        let pipe = st.pipe_tn;
+        Self::run_dispatch(&mut st, pipe, a, b, out, &push, gx, gy)
     }
 }

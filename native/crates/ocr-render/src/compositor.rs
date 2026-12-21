@@ -1,9 +1,11 @@
 use crate::image_ops::{
-    downsample_box_factor, gaussian_blur, jpeg_roundtrip, max_filter, min_filter, resize_area,
+    downsample_lanczos, gaussian_blur, jpeg_roundtrip, max_filter, min_filter, resize_area,
     resize_bilinear, rotate_bilinear, sample_normal,
 };
 use crate::punct::map_vertical_punct;
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use image::imageops::FilterType;
+use image::GrayImage;
 use rand::Rng;
 use std::sync::Arc;
 
@@ -120,7 +122,7 @@ impl Default for AugmentConfig {
             jpeg_quality_min: 45,
             jpeg_quality_max: 85,
             jitter_px: 1.0,
-            vertical_p: 0.0,
+            vertical_p: 0.25,
             profile_probs: VnProfileProbs::default(),
         }
     }
@@ -141,7 +143,8 @@ pub fn render_em_framed<R: Rng>(
     let em_px = (canvas_size as f32 - 2.0 * margin).max(1.0);
 
     let glyph_char = if vertical { map_vertical_punct(ch) } else { ch };
-    let px_scale = PxScale::from(em_px);
+    let units_per_em = font.units_per_em().unwrap_or(1000.0);
+    let px_scale = PxScale::from(em_px * font.height_unscaled() / units_per_em);
     let scaled = font.as_scaled(px_scale);
     let gid = font.glyph_id(glyph_char);
 
@@ -182,7 +185,7 @@ pub fn render_em_framed<R: Rng>(
             let cy = y0 + gy as isize;
             if cx >= 0 && cx < canvas_size as isize && cy >= 0 && cy < canvas_size as isize {
                 canvas[(cy as usize) * canvas_size + (cx as usize)] =
-                    (cov * 255.0).clamp(0.0, 255.0);
+                    (cov * 255.0).round_ties_even().clamp(0.0, 255.0);
             }
         });
     }
@@ -293,7 +296,7 @@ fn composite_filled_outline<R: Rng>(
         comp[i] = c * (1.0 - ga) + fill_lum * ga;
     }
 
-    downsample_box_factor(&comp, size, size, scale)
+    downsample_lanczos(&comp, size, size, scale)
 }
 
 fn crop_or_gradient_scene<R: Rng>(
@@ -429,7 +432,7 @@ fn composite_vn<R: Rng>(
         comp = gaussian_blur(&comp, dim, dim, final_sigma);
     }
 
-    let down = downsample_box_factor(&comp, size, size, scale);
+    let down = downsample_lanczos(&comp, size, size, scale);
     float_to_u8(&down)
 }
 
@@ -449,8 +452,16 @@ fn apply_post_degradations<R: Rng>(
         } else {
             resize_bilinear(&as_f32, size, size, small, small)
         };
-        let up = resize_bilinear(&down, small, small, size, size);
-        out = float_to_u8(&up);
+        let down_u8 = float_to_u8(&down);
+        let down_img = GrayImage::from_raw(small as u32, small as u32, down_u8)
+            .expect("lowres down_img size mismatch");
+        let up_filter = if rng.gen::<f32>() < 0.5 {
+            FilterType::CatmullRom
+        } else {
+            FilterType::Triangle
+        };
+        let up = image::imageops::resize(&down_img, size as u32, size as u32, up_filter);
+        out = up.into_raw();
     }
 
     if cfg.jpeg_p > 0.0 && rng.gen::<f32>() < cfg.jpeg_p {
@@ -466,7 +477,7 @@ fn apply_post_degradations<R: Rng>(
 #[inline]
 fn float_to_u8(buf: &[f32]) -> Vec<u8> {
     buf.iter()
-        .map(|&v| v.round().clamp(0.0, 255.0) as u8)
+        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
         .collect()
 }
 
@@ -490,11 +501,11 @@ pub fn render_glyph_u8<R: Rng>(
             apply_post_degradations(out, size, cfg, rng)
         }
         VnProfile::CleanBow => {
-            let down = downsample_box_factor(&canvas, size, size, scale);
+            let down = downsample_lanczos(&canvas, size, size, scale);
             float_to_u8(&down).into_iter().map(|v| 255 - v).collect()
         }
         VnProfile::CleanWob => {
-            let down = downsample_box_factor(&canvas, size, size, scale);
+            let down = downsample_lanczos(&canvas, size, size, scale);
             float_to_u8(&down)
         }
         VnProfile::MildBow | VnProfile::MildWob => {
@@ -502,7 +513,7 @@ pub fn render_glyph_u8<R: Rng>(
             let mut arr = if cfg.outline_p > 0.0 && rng.gen::<f32>() < cfg.outline_p {
                 composite_filled_outline(&canvas, size, scale, rng)
             } else {
-                let mut down = downsample_box_factor(&canvas, size, size, scale);
+                let mut down = downsample_lanczos(&canvas, size, size, scale);
                 if profile == VnProfile::MildBow {
                     for v in &mut down {
                         *v = 255.0 - *v;

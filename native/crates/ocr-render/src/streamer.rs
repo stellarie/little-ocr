@@ -1,6 +1,7 @@
 use crate::compositor::{render_glyph_u8, AugmentConfig, GrayBackground};
 use ab_glyph::{Font, FontVec};
 use rand::rngs::SmallRng;
+use rand::seq::IteratorRandom;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use std::fs;
@@ -15,9 +16,9 @@ pub struct FontBank {
 
 impl FontBank {
     /// Default maximum number of fonts loaded by `from_dir`.
-    pub const DEFAULT_MAX_FONTS: usize = 8;
-    /// Default total raw TTF/OTF byte budget (10 MB) loaded by `from_dir`.
-    pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
+    pub const DEFAULT_MAX_FONTS: usize = 16;
+    /// Default total raw TTF/OTF byte budget (128 MiB) loaded by `from_dir`.
+    pub const DEFAULT_MAX_BYTES: usize = 128 * 1024 * 1024;
 
     /// Load up to `DEFAULT_MAX_FONTS` diverse fonts within `DEFAULT_MAX_BYTES` from `dir`.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
@@ -125,21 +126,14 @@ impl FontBank {
         self.fonts.iter().any(|f| f.glyph_id(ch).0 != 0)
     }
 
-    /// Pick a font deterministically that contains a non-`.notdef` glyph for `ch`.
+    /// Pick a font uniformly at random among loaded fonts that contain a non-`.notdef` glyph for `ch`.
     /// Returns `None` if no loaded font supports `ch`.
     pub fn pick_for_char_checked<R: Rng>(&self, ch: char, rng: &mut R) -> Option<&FontVec> {
-        let n = self.fonts.len();
-        if n == 0 {
-            return None;
-        }
-        let start = rng.gen_range(0..n);
-        for offset in 0..n {
-            let f = &self.fonts[(start + offset) % n];
-            if f.glyph_id(ch).0 != 0 {
-                return Some(f);
-            }
-        }
-        None
+        self.fonts
+            .iter()
+            .filter(|f| f.glyph_id(ch).0 != 0)
+            .choose(rng)
+            .map(|f| f.as_ref())
     }
 
     /// Pick a font deterministically, preferring one that contains `ch`.
@@ -177,8 +171,8 @@ impl BackgroundBank {
         paths.sort();
         paths.truncate(max_images.min(32));
 
-        // Decode sequentially and immediately downsample to a tiny 64x64 grayscale u8 tile
-        // (4,096 bytes each; 32 tiles = 128 KB total) so decoded HD RGB frames are dropped at once.
+        // Decode sequentially and crop a 128x128 native-resolution grayscale patch from each
+        // background (16 KB each; 32 patches = 512 KB total RAM, zero downscale/upscale blur).
         let mut backgrounds: Vec<Arc<GrayBackground>> = Vec::with_capacity(paths.len());
         for p in &paths {
             let Ok(img) = image::open(p) else {
@@ -186,16 +180,23 @@ impl BackgroundBank {
             };
             let gray = img.to_luma8();
             drop(img);
-            let tile = image::imageops::resize(
-                &gray,
-                64,
-                64,
-                image::imageops::FilterType::Triangle,
-            );
+            let (gw, gh) = gray.dimensions();
+            let tile = if gw >= 128 && gh >= 128 {
+                let x0 = (gw - 128) / 2;
+                let y0 = (gh - 128) / 2;
+                image::imageops::crop_imm(&gray, x0, y0, 128, 128).to_image()
+            } else {
+                image::imageops::resize(
+                    &gray,
+                    128,
+                    128,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
             drop(gray);
             backgrounds.push(Arc::new(GrayBackground {
-                width: 64,
-                height: 64,
+                width: 128,
+                height: 128,
                 pixels: tile.into_raw(),
             }));
         }

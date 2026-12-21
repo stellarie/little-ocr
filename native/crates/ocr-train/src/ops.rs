@@ -1,9 +1,62 @@
 use crate::config::QuantMode;
 use half::f16;
-use ocr_ffi::LittleGemm;
+use ocr_ffi::{LittleGemm, VkGemm};
 use ocr_formats::{BLOCK_Q8, BLOCK_T2, QMAX};
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeDevice {
+    Auto = 0,
+    Vk = 1,
+    Cpu = 2,
+}
+
+impl ComputeDevice {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vk" | "vulkan" | "gpu" => Ok(Self::Vk),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(format!("Invalid --device '{other}' (expected auto|vk|cpu)")),
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Vk,
+            2 => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
+static COMPUTE_DEVICE: AtomicU8 = AtomicU8::new(ComputeDevice::Auto as u8);
+
+pub fn set_compute_device(dev: ComputeDevice) {
+    COMPUTE_DEVICE.store(dev as u8, Ordering::Relaxed);
+}
+
+pub fn compute_device() -> ComputeDevice {
+    ComputeDevice::from_u8(COMPUTE_DEVICE.load(Ordering::Relaxed))
+}
+
+pub fn active_vk_device_name() -> Option<String> {
+    if compute_device() == ComputeDevice::Cpu {
+        return None;
+    }
+    VkGemm::global().map(|vk| vk.device_info().device_name())
+}
+
+#[inline]
+fn use_vk_for_ops(ops: usize) -> bool {
+    match compute_device() {
+        ComputeDevice::Cpu => false,
+        ComputeDevice::Vk => ops >= 65_536,
+        ComputeDevice::Auto => ops >= 16_777_216,
+    }
+}
 
 struct GemmScratch {
     wp: Vec<f32>,
@@ -43,6 +96,13 @@ pub fn matmul_nt(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: u
     debug_assert_eq!(out.len(), m * n);
 
     let ops = m * n * k;
+    if use_vk_for_ops(ops) && k % 4 == 0 {
+        if let Some(vk) = VkGemm::global() {
+            if vk.matmul_nt(a, b, out, m, n, k).is_ok() {
+                return;
+            }
+        }
+    }
     if ops >= 16_384 {
         if let Some(gemm) = LittleGemm::global() {
             let threads = gemm_threads(gemm, ops);
@@ -88,6 +148,13 @@ pub fn matmul_nn(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: u
     debug_assert_eq!(out.len(), m * n);
 
     let ops = m * n * k;
+    if use_vk_for_ops(ops) && k % 4 == 0 && n % 4 == 0 {
+        if let Some(vk) = VkGemm::global() {
+            if vk.matmul_nn(a, b, out, m, n, k).is_ok() {
+                return;
+            }
+        }
+    }
     if ops >= 16_384 {
         if let Some(gemm) = LittleGemm::global() {
             let threads = gemm_threads(gemm, ops);
@@ -117,6 +184,28 @@ pub fn matmul_nn_add(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, 
     debug_assert_eq!(out.len(), m * n);
 
     let ops = m * n * k;
+    if use_vk_for_ops(ops) && k % 4 == 0 && n % 4 == 0 {
+        if let Some(vk) = VkGemm::global() {
+            let mn = m * n;
+            let ok = GEMM_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.tmp.len() < mn {
+                    sc.tmp.resize(mn, 0.0);
+                }
+                if vk.matmul_nn(a, b, &mut sc.tmp[..mn], m, n, k).is_ok() {
+                    for i in 0..mn {
+                        out[i] += sc.tmp[i];
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if ok {
+                return;
+            }
+        }
+    }
     if ops >= 32_768 {
         if let Some(gemm) = LittleGemm::global() {
             let threads = gemm_threads(gemm, ops);
@@ -190,6 +279,28 @@ pub fn matmul_tn_add(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, 
     debug_assert_eq!(out.len(), m * n);
 
     let ops = m * n * k;
+    if use_vk_for_ops(ops) && m % 4 == 0 && n % 4 == 0 {
+        if let Some(vk) = VkGemm::global() {
+            let mn = m * n;
+            let ok = GEMM_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.tmp.len() < mn {
+                    sc.tmp.resize(mn, 0.0);
+                }
+                if vk.matmul_tn(a, b, &mut sc.tmp[..mn], m, n, k).is_ok() {
+                    for i in 0..mn {
+                        out[i] += sc.tmp[i];
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if ok {
+                return;
+            }
+        }
+    }
     if ops >= 32_768 {
         if let Some(gemm) = LittleGemm::global() {
             let threads = gemm_threads(gemm, ops);

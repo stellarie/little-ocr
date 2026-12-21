@@ -3,7 +3,8 @@ use ocr_formats::{LocrFile, Q8PackEntry, Q8PackFile, BLOCK_Q8};
 use ocr_infer::StandaloneRecogniser;
 use ocr_render::{AugmentConfig, BackgroundBank, BatchStreamer, FontBank};
 use ocr_train::{
-    peak_rss_mb, preset_config, QuantMode, TeacherDistiller, TrainConfig, TrainableModel, Trainer,
+    active_vk_device_name, peak_rss_mb, preset_config, set_compute_device, ComputeDevice,
+    QuantMode, TeacherDistiller, TrainConfig, TrainableModel, Trainer,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ fn usage() {
          \t--lr <F32>           Peak learning rate (default: 3e-4)\n\
          \t--margin-end <F32>   Final CosFace margin (default: 0.0 warm-start, 0.15 from-scratch)\n\
          \t--quant <MODE>       STE & export quant mode: fp32 | q8 | t2 (default: q8)\n\
+         \t--device <DEV>       Compute device: auto | vk | cpu (default: auto)\n\
          \t--teacher-locr <P>   Optional frozen teacher .locr for distilled QAT\n\
          \t--teacher-pack <P>   Optional frozen teacher .q8pack (defaults to --q8pack)\n\
          \t--kl-temp <F32>      KL distillation temperature (default: 1.2)\n\
@@ -92,6 +94,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let mut out_q8pack: Option<PathBuf> = None;
     let mut log_every = 10usize;
     let mut cfg = TrainConfig::default();
+    let mut device = ComputeDevice::Auto;
     let mut margin_end_override: Option<f32> = None;
     let mut kl_weight_override: Option<f32> = None;
     let mut cos_weight_override: Option<f32> = None;
@@ -137,6 +140,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
                 );
             }
             "--quant" => cfg.quant_mode = QuantMode::from_str_lossy(&next_arg(args, &mut i, "--quant")?),
+            "--device" => device = ComputeDevice::parse(&next_arg(args, &mut i, "--device")?)?,
             "--teacher-locr" => {
                 teacher_locr_in = Some(PathBuf::from(next_arg(args, &mut i, "--teacher-locr")?))
             }
@@ -294,12 +298,23 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
         None
     };
 
+    set_compute_device(device);
+    let active_vk = active_vk_device_name();
+    if device == ComputeDevice::Vk && active_vk.is_none() {
+        return Err("Requested --device vk, but liblittle_vk.dll / Vulkan GPU is unavailable".into());
+    }
+    let device_label = match active_vk {
+        Some(ref name) => format!("vk ({name})"),
+        None => "cpu (little_gemm AVX2)".to_string(),
+    };
+
     let mut trainer = Trainer::new(model, cfg.clone());
     let (w_mb, g_mb, o_mb, a_mb) = trainer.memory_summary_mb();
     println!(
-        "Model: {} classes | params={} | weights={:.2}MB grads={:.2}MB adam={:.2}MB arena={:.2}MB",
+        "Model: {} classes | params={} | device={} | weights={:.2}MB grads={:.2}MB adam={:.2}MB arena={:.2}MB",
         entries.len(),
         trainer.model.param_count(),
+        device_label,
         w_mb,
         g_mb,
         o_mb,
