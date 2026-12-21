@@ -4,8 +4,8 @@ pub mod punct;
 pub mod streamer;
 
 pub use compositor::{
-    render_em_framed, render_glyph_f32, render_glyph_u8, AugmentConfig, GrayBackground, StrokeOp,
-    VnProfile, VnProfileProbs,
+    render_em_framed, render_glyph_f32, render_glyph_u8, render_glyph_u8_with_flag, AugmentConfig,
+    GrayBackground, StrokeOp, VnProfile, VnProfileProbs,
 };
 pub use punct::{map_vertical_punct, VERTICAL_PUNCT_MAP};
 pub use streamer::{BackgroundBank, BatchStreamer, FontBank};

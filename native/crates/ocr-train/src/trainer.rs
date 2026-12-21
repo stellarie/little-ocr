@@ -244,6 +244,7 @@ impl Trainer {
             None,
             images,
             labels,
+            None,
             teacher_logits,
             teacher_embs,
             total_batch,
@@ -265,6 +266,7 @@ impl Trainer {
         mut cache: Option<&mut StepWeightCache>,
         images: &[f32],
         labels: &[u32],
+        is_vn_hard: Option<&[bool]>,
         teacher_logits: Option<&[f32]>,
         teacher_embs: Option<&[f32]>,
         total_batch: usize,
@@ -703,11 +705,9 @@ impl Trainer {
         }
 
         let inv_total_b = 1.0 / total_batch as f32;
-        let use_kl = teacher_logits.is_some() && kl_alpha > 0.0;
-        let ce_weight = if use_kl { 1.0 - kl_alpha } else { 1.0 };
+        let has_kl = teacher_logits.is_some() && kl_alpha > 0.0;
         let smooth = label_smoothing.clamp(0.0, 0.999);
         let smooth_off = smooth / n_classes as f32;
-        let ce_grad_scale = ce_weight * cos_scale * inv_total_b;
 
         let (mut loss_sum, correct): (f32, usize) = arena.d_cos[..mb * n_classes]
             .par_chunks_exact_mut(n_classes)
@@ -715,6 +715,10 @@ impl Trainer {
             .map(|(b, dcos_row)| {
                 let label = labels[b] as usize;
                 let cos_row = &arena.cos_sim[b * n_classes..(b + 1) * n_classes];
+                let distill_b = is_vn_hard.map_or(true, |flags| !flags[b]);
+                let use_kl_b = has_kl && distill_b;
+                let ce_weight = if use_kl_b { 1.0 - kl_alpha } else { 1.0 };
+                let ce_grad_scale = ce_weight * cos_scale * inv_total_b;
 
                 let mut best_c = 0usize;
                 let mut best_v = f32::NEG_INFINITY;
@@ -769,8 +773,8 @@ impl Trainer {
                     dcos_row[c] = (p - target) * ce_grad_scale;
                 }
 
-                if let Some(t_all) = teacher_logits {
-                    if kl_alpha > 0.0 {
+                if use_kl_b {
+                    if let Some(t_all) = teacher_logits {
                         let t_row = &t_all[b * n_classes..(b + 1) * n_classes];
                         let inv_t = 1.0 / kl_temp;
                         let mut max_t = f32::NEG_INFINITY;
@@ -853,6 +857,9 @@ impl Trainer {
             if cos_weight > 0.0 {
                 let grad_scale = -cos_weight * inv_total_b;
                 for b in 0..mb {
+                    if !is_vn_hard.map_or(true, |flags| !flags[b]) {
+                        continue;
+                    }
                     let es = &arena.emb_norm[b * d..(b + 1) * d];
                     let et = &t_embs[b * d..(b + 1) * d];
                     let des = &mut arena.d_emb_norm[b * d..(b + 1) * d];
@@ -1690,6 +1697,26 @@ impl Trainer {
         labels: &[u32],
         teacher_logits: Option<&[f32]>,
         teacher_embs: Option<&[f32]>,
+        live_teacher: Option<&mut TeacherDistiller>,
+    ) -> StepMetrics {
+        self.train_step_batch_with_teacher_and_flags(
+            images,
+            labels,
+            None,
+            teacher_logits,
+            teacher_embs,
+            live_teacher,
+        )
+    }
+
+    /// Execute one full training step with optional per-sample `is_vn_hard` flags for asymmetric distillation.
+    pub fn train_step_batch_with_teacher_and_flags(
+        &mut self,
+        images: &[f32],
+        labels: &[u32],
+        is_vn_hard: Option<&[bool]>,
+        teacher_logits: Option<&[f32]>,
+        teacher_embs: Option<&[f32]>,
         mut live_teacher: Option<&mut TeacherDistiller>,
     ) -> StepMetrics {
         let t0 = Instant::now();
@@ -1741,6 +1768,7 @@ impl Trainer {
                 Some(&mut self.weight_cache),
                 img_slice,
                 &labels[start..end],
+                is_vn_hard.map(|f| &f[start..end]),
                 t_logits_slice,
                 t_embs_slice,
                 total_b,
@@ -1805,8 +1833,14 @@ impl Trainer {
             .cfg
             .seed
             .wrapping_add((self.step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let (pixels, labels) = streamer.render_batch(chars, self.cfg.batch_size, seed);
-        self.train_step_batch_with_teacher(&pixels, &labels, None, None, teacher)
+        let (pixels, labels, is_vn_hard) =
+            streamer.render_batch_with_flags(chars, self.cfg.batch_size, seed);
+        let hard_flags = if self.cfg.asymmetric_distill {
+            Some(is_vn_hard.as_slice())
+        } else {
+            None
+        };
+        self.train_step_batch_with_teacher_and_flags(&pixels, &labels, hard_flags, None, None, teacher)
     }
 }
 

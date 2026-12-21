@@ -50,6 +50,17 @@ impl Default for VnProfileProbs {
 }
 
 impl VnProfileProbs {
+    /// VN-heavy profile mix: 50% clean/mild + 50% realistic VN panels.
+    pub fn vn_heavy() -> Self {
+        Self {
+            clean_bow: 0.25,
+            clean_wob: 0.10,
+            mild_bow: 0.10,
+            mild_wob: 0.05,
+            vn_composite: 0.50,
+        }
+    }
+
     pub fn sample<R: Rng>(&self, rng: &mut R) -> VnProfile {
         let weights = [
             self.clean_bow.max(0.0),
@@ -105,6 +116,7 @@ pub struct AugmentConfig {
     pub jitter_px: f32,
     pub vertical_p: f32,
     pub profile_probs: VnProfileProbs,
+    pub vn_heavy: bool,
 }
 
 impl Default for AugmentConfig {
@@ -124,6 +136,22 @@ impl Default for AugmentConfig {
             jitter_px: 1.0,
             vertical_p: 0.25,
             profile_probs: VnProfileProbs::default(),
+            vn_heavy: false,
+        }
+    }
+}
+
+impl AugmentConfig {
+    /// VN-heavy augmentation profile: 50% clean/mild + 50% realistic VN panels
+    /// (both dark translucent and pastel sakura/cream/sky panels) with elevated
+    /// low-resolution and JPEG degradation rates.
+    pub fn vn_heavy() -> Self {
+        Self {
+            lowres_p: 0.35,
+            jpeg_p: 0.30,
+            profile_probs: VnProfileProbs::vn_heavy(),
+            vn_heavy: true,
+            ..Self::default()
         }
     }
 }
@@ -360,14 +388,27 @@ fn composite_vn<R: Rng>(
     size: usize,
     scale: usize,
     backgrounds: &[Arc<GrayBackground>],
+    vn_heavy: bool,
     rng: &mut R,
 ) -> Vec<u8> {
     let dim = size * scale;
+    let pastel_panel = vn_heavy && rng.gen::<f32>() < 0.45;
 
     // 1. Translucent VN dialog-box overlay over real anime background crop or gradient fallback.
     let scene = crop_or_gradient_scene(backgrounds, dim, dim, rng);
-    let box_lum = rng.gen_range(12.0_f32..=50.0_f32);
-    let box_alpha = rng.gen_range(0.55_f32..=0.80_f32);
+    let (box_lum, box_alpha) = if pastel_panel {
+        // Pastel sakura / cream / sky dialog box (bright translucent panel)
+        (
+            rng.gen_range(205.0_f32..=248.0_f32),
+            rng.gen_range(0.65_f32..=0.88_f32),
+        )
+    } else {
+        // Dark translucent dialog box
+        (
+            rng.gen_range(12.0_f32..=50.0_f32),
+            rng.gen_range(0.55_f32..=0.80_f32),
+        )
+    };
     let mut comp = vec![0.0f32; dim * dim];
     for i in 0..comp.len() {
         comp[i] = scene[i] * (1.0 - box_alpha) + box_lum * box_alpha;
@@ -385,10 +426,14 @@ fn composite_vn<R: Rng>(
         comp[i] = (comp[i] + noise_blurred[i]).clamp(0.0, 255.0);
     }
 
-    // 3. Soft drop shadow: offset (+1..+2.5, +1..+2.5) output px, alpha 0.40-0.75, blur 0.6-1.4 output px.
+    // 3. Soft drop shadow: offset (+1..+2.5, +1..+2.5) output px, blur 0.6-1.4 output px.
     let dx = (rng.gen_range(1.0_f32..=2.5_f32) * scale as f32).round() as usize;
     let dy = (rng.gen_range(1.0_f32..=2.5_f32) * scale as f32).round() as usize;
-    let shadow_alpha = rng.gen_range(0.40_f32..=0.75_f32);
+    let shadow_alpha = if pastel_panel {
+        rng.gen_range(0.20_f32..=0.50_f32)
+    } else {
+        rng.gen_range(0.40_f32..=0.75_f32)
+    };
     let shadow_sigma = rng.gen_range(0.6_f32..=1.4_f32) * scale as f32;
     let mut shadow_canvas = vec![0.0f32; dim * dim];
     for y in 0..dim.saturating_sub(dy) {
@@ -398,32 +443,62 @@ fn composite_vn<R: Rng>(
         shadow_canvas[drow..drow + len].copy_from_slice(&glyph_mask[srow..srow + len]);
     }
     let shadow_blurred = gaussian_blur(&shadow_canvas, dim, dim, shadow_sigma);
-    for i in 0..comp.len() {
-        let sa = (shadow_blurred[i] / 255.0) * shadow_alpha;
-        comp[i] *= 1.0 - sa;
-    }
-
-    // 4. Dark external outline: dilation 0.75-1.5 output px, lum 0-30, alpha 0.85-1.0.
-    let dilate_px = (rng.gen_range(0.75_f32..=1.5_f32) * scale as f32)
-        .round()
-        .max(1.0) as usize;
-    let outline_mask = max_filter(glyph_mask, dim, dim, dilate_px);
-    let outline_lum = rng.gen_range(0.0_f32..=30.0_f32);
-    let outline_alpha = rng.gen_range(0.85_f32..=1.0_f32);
-    for i in 0..comp.len() {
-        let oa = (outline_mask[i] / 255.0) * outline_alpha;
-        comp[i] = comp[i] * (1.0 - oa) + outline_lum * oa;
-    }
-
-    // 5. Bright glyph fill: 70% white (235-255), 30% colored-luma (185-234).
-    let fill_lum = if rng.gen::<f32>() < 0.70 {
-        rng.gen_range(235.0_f32..=255.0_f32)
+    if pastel_panel {
+        let shadow_lum = rng.gen_range(90.0_f32..=170.0_f32);
+        for i in 0..comp.len() {
+            let sa = (shadow_blurred[i] / 255.0) * shadow_alpha;
+            comp[i] = comp[i] * (1.0 - sa) + shadow_lum * sa;
+        }
     } else {
-        rng.gen_range(185.0_f32..=234.0_f32)
-    };
-    for i in 0..comp.len() {
-        let ga = glyph_mask[i] / 255.0;
-        comp[i] = comp[i] * (1.0 - ga) + fill_lum * ga;
+        for i in 0..comp.len() {
+            let sa = (shadow_blurred[i] / 255.0) * shadow_alpha;
+            comp[i] *= 1.0 - sa;
+        }
+    }
+
+    // 4. External outline & 5. Glyph fill.
+    if pastel_panel {
+        // Optional subtle light halo outline (50% prob) + dark ink fill (brown/navy/charcoal).
+        if rng.gen::<f32>() < 0.50 {
+            let dilate_px = (rng.gen_range(0.6_f32..=1.2_f32) * scale as f32)
+                .round()
+                .max(1.0) as usize;
+            let outline_mask = max_filter(glyph_mask, dim, dim, dilate_px);
+            let outline_lum = rng.gen_range(235.0_f32..=255.0_f32);
+            let outline_alpha = rng.gen_range(0.65_f32..=0.95_f32);
+            for i in 0..comp.len() {
+                let oa = (outline_mask[i] / 255.0) * outline_alpha;
+                comp[i] = comp[i] * (1.0 - oa) + outline_lum * oa;
+            }
+        }
+        let fill_lum = rng.gen_range(10.0_f32..=75.0_f32);
+        for i in 0..comp.len() {
+            let ga = glyph_mask[i] / 255.0;
+            comp[i] = comp[i] * (1.0 - ga) + fill_lum * ga;
+        }
+    } else {
+        // Dark external outline: dilation 0.75-1.5 output px, lum 0-30, alpha 0.85-1.0.
+        let dilate_px = (rng.gen_range(0.75_f32..=1.5_f32) * scale as f32)
+            .round()
+            .max(1.0) as usize;
+        let outline_mask = max_filter(glyph_mask, dim, dim, dilate_px);
+        let outline_lum = rng.gen_range(0.0_f32..=30.0_f32);
+        let outline_alpha = rng.gen_range(0.85_f32..=1.0_f32);
+        for i in 0..comp.len() {
+            let oa = (outline_mask[i] / 255.0) * outline_alpha;
+            comp[i] = comp[i] * (1.0 - oa) + outline_lum * oa;
+        }
+
+        // Bright glyph fill: 70% white (235-255), 30% colored-luma (185-234).
+        let fill_lum = if rng.gen::<f32>() < 0.70 {
+            rng.gen_range(235.0_f32..=255.0_f32)
+        } else {
+            rng.gen_range(185.0_f32..=234.0_f32)
+        };
+        for i in 0..comp.len() {
+            let ga = glyph_mask[i] / 255.0;
+            comp[i] = comp[i] * (1.0 - ga) + fill_lum * ga;
+        }
     }
 
     // 6. Optional final blur (25% prob, sigma 0.2-0.5 output px).
@@ -441,8 +516,10 @@ fn apply_post_degradations<R: Rng>(
     size: usize,
     cfg: &AugmentConfig,
     rng: &mut R,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
+    let mut degraded = false;
     if cfg.lowres_p > 0.0 && rng.gen::<f32>() < cfg.lowres_p {
+        degraded = true;
         let lo = cfg.lowres_min_px.min(cfg.lowres_max_px).max(1);
         let hi = cfg.lowres_min_px.max(cfg.lowres_max_px).max(lo);
         let small = rng.gen_range(lo..=hi);
@@ -465,13 +542,14 @@ fn apply_post_degradations<R: Rng>(
     }
 
     if cfg.jpeg_p > 0.0 && rng.gen::<f32>() < cfg.jpeg_p {
+        degraded = true;
         let q_lo = cfg.jpeg_quality_min.min(cfg.jpeg_quality_max).max(1);
         let q_hi = cfg.jpeg_quality_min.max(cfg.jpeg_quality_max).min(95).max(q_lo);
         let quality = rng.gen_range(q_lo..=q_hi);
         out = jpeg_roundtrip(&out, size as u32, size as u32, quality);
     }
 
-    out
+    (out, degraded)
 }
 
 #[inline]
@@ -481,15 +559,16 @@ fn float_to_u8(buf: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]`.
-pub fn render_glyph_u8<R: Rng>(
+/// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]` along with an
+/// `is_vn_hard` flag (`true` for `VnComposite` or lowres/jpeg-degraded samples).
+pub fn render_glyph_u8_with_flag<R: Rng>(
     ch: char,
     font: &FontVec,
     cfg: &AugmentConfig,
     backgrounds: &[Arc<GrayBackground>],
     vertical: bool,
     rng: &mut R,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let size = cfg.size;
     let (canvas, scale) = render_em_framed(ch, font, size, cfg.jitter_px, vertical, rng);
     let dim = size * scale;
@@ -497,16 +576,18 @@ pub fn render_glyph_u8<R: Rng>(
 
     match profile {
         VnProfile::VnComposite => {
-            let out = composite_vn(&canvas, size, scale, backgrounds, rng);
-            apply_post_degradations(out, size, cfg, rng)
+            let out = composite_vn(&canvas, size, scale, backgrounds, cfg.vn_heavy, rng);
+            let (out, _) = apply_post_degradations(out, size, cfg, rng);
+            (out, true)
         }
         VnProfile::CleanBow => {
             let down = downsample_lanczos(&canvas, size, size, scale);
-            float_to_u8(&down).into_iter().map(|v| 255 - v).collect()
+            let out = float_to_u8(&down).into_iter().map(|v| 255 - v).collect();
+            (out, false)
         }
         VnProfile::CleanWob => {
             let down = downsample_lanczos(&canvas, size, size, scale);
-            float_to_u8(&down)
+            (float_to_u8(&down), false)
         }
         VnProfile::MildBow | VnProfile::MildWob => {
             let canvas = apply_mild_ops(canvas, dim, dim, cfg, rng);
@@ -530,6 +611,18 @@ pub fn render_glyph_u8<R: Rng>(
             apply_post_degradations(out, size, cfg, rng)
         }
     }
+}
+
+/// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]`.
+pub fn render_glyph_u8<R: Rng>(
+    ch: char,
+    font: &FontVec,
+    cfg: &AugmentConfig,
+    backgrounds: &[Arc<GrayBackground>],
+    vertical: bool,
+    rng: &mut R,
+) -> Vec<u8> {
+    render_glyph_u8_with_flag(ch, font, cfg, backgrounds, vertical, rng).0
 }
 
 /// Render a single glyph directly to normalized `f32` pixels in `[-1.0, 1.0]`.

@@ -1,4 +1,4 @@
-use crate::compositor::{render_glyph_u8, AugmentConfig, GrayBackground};
+use crate::compositor::{render_glyph_u8_with_flag, AugmentConfig, GrayBackground};
 use ab_glyph::{Font, FontVec};
 use rand::rngs::SmallRng;
 use rand::seq::IteratorRandom;
@@ -337,6 +337,18 @@ impl BatchStreamer {
     /// - `pixels` has length `batch_size * size * size` with values in `[-1.0, 1.0]`.
     /// - `labels` has length `batch_size` containing class indices in `0..chars.len()`.
     pub fn render_batch(&self, chars: &[char], batch_size: usize, seed: u64) -> (Vec<f32>, Vec<u32>) {
+        let (pixels, labels, _) = self.render_batch_with_flags(chars, batch_size, seed);
+        (pixels, labels)
+    }
+
+    /// Render `batch_size` glyphs in parallel, also returning per-sample `is_vn_hard` flags
+    /// (`true` for `VnComposite` or lowres/jpeg-degraded samples, `false` for clean/mild).
+    pub fn render_batch_with_flags(
+        &self,
+        chars: &[char],
+        batch_size: usize,
+        seed: u64,
+    ) -> (Vec<f32>, Vec<u32>, Vec<bool>) {
         assert!(!chars.is_empty(), "chars must not be empty");
         assert!(!self.fonts.is_empty(), "FontBank must not be empty");
 
@@ -354,12 +366,14 @@ impl BatchStreamer {
         let pix_per_item = size * size;
         let mut pixels = vec![0.0f32; batch_size * pix_per_item];
         let mut labels = vec![0u32; batch_size];
+        let mut is_vn_hard = vec![false; batch_size];
 
         pixels
             .par_chunks_mut(pix_per_item)
             .zip(labels.par_iter_mut())
+            .zip(is_vn_hard.par_iter_mut())
             .enumerate()
-            .for_each(|(i, (dst_chunk, dst_label))| {
+            .for_each(|(i, ((dst_chunk, dst_label), dst_hard))| {
                 let item_seed = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut rng = SmallRng::seed_from_u64(item_seed);
                 let class_idx = supported_indices[rng.gen_range(0..supported_indices.len())];
@@ -370,7 +384,7 @@ impl BatchStreamer {
                     .fonts
                     .pick_for_char_checked(ch, &mut rng)
                     .expect("supported char must have a glyph in FontBank");
-                let u8_buf = render_glyph_u8(
+                let (u8_buf, hard) = render_glyph_u8_with_flag(
                     ch,
                     font,
                     &self.config,
@@ -382,8 +396,9 @@ impl BatchStreamer {
                     *dst = (px as f32 / 127.5) - 1.0;
                 }
                 *dst_label = class_idx as u32;
+                *dst_hard = hard;
             });
 
-        (pixels, labels)
+        (pixels, labels, is_vn_hard)
     }
 }

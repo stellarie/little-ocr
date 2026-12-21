@@ -78,6 +78,7 @@ pub struct TrainConfig {
     pub label_smoothing: f32,
     pub ema_decay: f32,
     pub freeze_quant_frac: f32,
+    pub asymmetric_distill: bool,
     pub seed: u64,
 }
 
@@ -105,6 +106,7 @@ impl Default for TrainConfig {
             label_smoothing: 0.0,
             ema_decay: 0.0,
             freeze_quant_frac: 0.0,
+            asymmetric_distill: false,
             seed: 42,
         }
     }

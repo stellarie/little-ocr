@@ -43,6 +43,8 @@ fn usage() {
          \t--label-smoothing <F> Label smoothing epsilon (default: 0.0)\n\
          \t--ema-decay <F32>    EMA shadow weight decay (default: 0.0 = disabled)\n\
          \t--freeze-quant-frac <F> Fraction of final steps to freeze quant linears (default: 0.0)\n\
+         \t--vn-heavy           50% clean/mild + 50% VN panels (dark + pastel) + elevated lowres/jpeg\n\
+         \t--asymmetric-distill Apply teacher KL+cos ONLY on clean/mild samples; pure CE on hard VN\n\
          \t--log-every <N>      Log interval (default: 10)\n\
          \t--out-locr <PATH>    Output .locr path\n\
          \t--out-q8pack <PATH>  Output .q8pack path\n"
@@ -100,6 +102,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let mut margin_end_override: Option<f32> = None;
     let mut kl_weight_override: Option<f32> = None;
     let mut cos_weight_override: Option<f32> = None;
+    let mut vn_heavy = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -183,6 +186,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "Invalid --freeze-quant-frac")?
             }
+            "--vn-heavy" => vn_heavy = true,
+            "--asymmetric-distill" => cfg.asymmetric_distill = true,
             "--log-every" => {
                 log_every = next_arg(args, &mut i, "--log-every")?
                     .parse()
@@ -220,7 +225,12 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
         Some(dir) => BackgroundBank::from_dir(&dir, 32),
         None => BackgroundBank::from_dir(Path::new("__nonexistent_bg_dir__"), 0),
     };
-    let streamer = BatchStreamer::new(fonts, bgs, AugmentConfig::default());
+    let aug_cfg = if vn_heavy {
+        AugmentConfig::vn_heavy()
+    } else {
+        AugmentConfig::default()
+    };
+    let streamer = BatchStreamer::new(fonts, bgs, aug_cfg);
 
     let (model, entries): (TrainableModel, Vec<Q8PackEntry>) =
         if let Some(locr_path) = locr_in {
@@ -298,12 +308,14 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
             ));
         }
         println!(
-            "Distillation: teacher={} (kl_temp={:.2}, kl_weight={:.2}, cos_weight={:.2}, label_smoothing={:.2})",
+            "Distillation: teacher={} (kl_temp={:.2}, kl_weight={:.2}, cos_weight={:.2}, label_smoothing={:.2}, asymmetric={}, vn_heavy={})",
             t_locr_path.display(),
             cfg.kl_temp,
             cfg.kl_alpha,
             cfg.cos_weight,
-            cfg.label_smoothing
+            cfg.label_smoothing,
+            cfg.asymmetric_distill,
+            vn_heavy
         );
         Some(TeacherDistiller::new(t_model, cfg.micro_batch, QuantMode::Fp32))
     } else {
@@ -375,6 +387,8 @@ struct BenchItem {
     #[allow(dead_code)]
     id: String,
     category: String,
+    #[serde(default)]
+    subtype: String,
     image_path: String,
     text: String,
     #[serde(default)]
@@ -635,6 +649,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut top1_hits = 0usize;
     let mut top5_hits = 0usize;
     let mut per_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut vn_subtypes: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut vn_confusions: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for item in &items {
         let img_path = base_dir.join(&item.image_path);
@@ -645,16 +661,31 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let cells = crop_line_chars_to_32x32_u8(&img, &item.char_boxes, &item.orientation);
         let gt_chars: Vec<char> = item.text.chars().collect();
         let n = gt_chars.len().min(cells.len());
+        let is_vn = item.category == "vn_scenes";
         let entry = per_cat.entry(item.category.clone()).or_insert((0, 0));
 
         let batch_preds = rec.predict_topk_batch(&cells[..n], 5);
         for (idx, preds) in batch_preds.iter().enumerate() {
             let gt = gt_chars[idx].to_string();
+            let pred = preds.first().map(|p| p.ch.as_str()).unwrap_or("");
             total_chars += 1;
             entry.1 += 1;
-            if preds.first().map(|p| p.ch.as_str()) == Some(gt.as_str()) {
+            let hit = pred == gt.as_str();
+            if hit {
                 top1_hits += 1;
                 entry.0 += 1;
+            }
+            if is_vn {
+                if !item.subtype.is_empty() {
+                    let sub_e = vn_subtypes.entry(item.subtype.clone()).or_insert((0, 0));
+                    sub_e.1 += 1;
+                    if hit {
+                        sub_e.0 += 1;
+                    }
+                }
+                if !hit {
+                    *vn_confusions.entry((gt.clone(), pred.to_string())).or_insert(0) += 1;
+                }
             }
             if preds.iter().any(|p| p.ch == gt) {
                 top5_hits += 1;
@@ -691,6 +722,25 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             0.0
         };
         println!("  {:<20} {:>6.2}% ({}/{})", cat, pct, hits, tot);
+    }
+    if !vn_subtypes.is_empty() {
+        println!("vn_scenes subtypes:");
+        for (sub, (hits, tot)) in &vn_subtypes {
+            let pct = if *tot > 0 {
+                100.0 * *hits as f64 / *tot as f64
+            } else {
+                0.0
+            };
+            println!("  {:<20} {:>6.2}% ({}/{})", sub, pct, hits, tot);
+        }
+    }
+    if !vn_confusions.is_empty() {
+        let mut pairs: Vec<(&(String, String), &usize)> = vn_confusions.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        println!("Top 10 vn_scenes confusions:");
+        for ((gt, pred), count) in pairs.into_iter().take(10) {
+            println!("  '{}' -> '{}': {}", gt, pred, count);
+        }
     }
     Ok(())
 }
