@@ -1,4 +1,6 @@
-use crate::compositor::{render_glyph_u8_with_flag, AugmentConfig, GrayBackground};
+use crate::compositor::{
+    render_glyph_u8_with_profile, AugmentConfig, GrayBackground, VnProfile,
+};
 use ab_glyph::{Font, FontVec};
 use rand::rngs::SmallRng;
 use rand::seq::IteratorRandom;
@@ -362,6 +364,16 @@ impl BatchStreamer {
             "none of the provided chars have a non-.notdef glyph in FontBank"
         );
 
+        let vn_priority_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx < 3200 || (chars[idx] as u32) < 0x3100)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let size = self.config.size;
         let pix_per_item = size * size;
         let mut pixels = vec![0.0f32; batch_size * pix_per_item];
@@ -376,7 +388,16 @@ impl BatchStreamer {
             .for_each(|(i, ((dst_chunk, dst_label), dst_hard))| {
                 let item_seed = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut rng = SmallRng::seed_from_u64(item_seed);
-                let class_idx = supported_indices[rng.gen_range(0..supported_indices.len())];
+                let profile = self.config.profile_probs.sample(&mut rng);
+                let class_idx = if self.config.vn_heavy
+                    && profile == VnProfile::VnComposite
+                    && !vn_priority_indices.is_empty()
+                    && rng.gen::<f32>() < 0.60
+                {
+                    vn_priority_indices[rng.gen_range(0..vn_priority_indices.len())]
+                } else {
+                    supported_indices[rng.gen_range(0..supported_indices.len())]
+                };
                 let ch = chars[class_idx];
                 let vertical =
                     self.config.vertical_p > 0.0 && rng.gen::<f32>() < self.config.vertical_p;
@@ -384,12 +405,13 @@ impl BatchStreamer {
                     .fonts
                     .pick_for_char_checked(ch, &mut rng)
                     .expect("supported char must have a glyph in FontBank");
-                let (u8_buf, hard) = render_glyph_u8_with_flag(
+                let (u8_buf, hard) = render_glyph_u8_with_profile(
                     ch,
                     font,
                     &self.config,
                     self.backgrounds.as_slice(),
                     vertical,
+                    profile,
                     &mut rng,
                 );
                 for (dst, &px) in dst_chunk.iter_mut().zip(u8_buf.iter()) {

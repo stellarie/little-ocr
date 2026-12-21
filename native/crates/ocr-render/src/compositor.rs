@@ -457,7 +457,7 @@ fn composite_vn<R: Rng>(
     }
 
     // 4. External outline & 5. Glyph fill.
-    if pastel_panel {
+    let fill_lum = if pastel_panel {
         // Optional subtle light halo outline (50% prob) + dark ink fill (brown/navy/charcoal).
         if rng.gen::<f32>() < 0.50 {
             let dilate_px = (rng.gen_range(0.6_f32..=1.2_f32) * scale as f32)
@@ -476,6 +476,7 @@ fn composite_vn<R: Rng>(
             let ga = glyph_mask[i] / 255.0;
             comp[i] = comp[i] * (1.0 - ga) + fill_lum * ga;
         }
+        fill_lum
     } else {
         // Dark external outline: dilation 0.75-1.5 output px, lum 0-30, alpha 0.85-1.0.
         let dilate_px = (rng.gen_range(0.75_f32..=1.5_f32) * scale as f32)
@@ -498,6 +499,34 @@ fn composite_vn<R: Rng>(
         for i in 0..comp.len() {
             let ga = glyph_mask[i] / 255.0;
             comp[i] = comp[i] * (1.0 - ga) + fill_lum * ga;
+        }
+        fill_lum
+    };
+
+    // 5b. Optional faint 1-2px neighbor-glyph edge bleed on left/right border (vn_heavy, p=0.25).
+    if vn_heavy && rng.gen::<f32>() < 0.25 {
+        let side = rng.gen_range(0..3); // 0 = left, 1 = right, 2 = both
+        let border_w = rng.gen_range(1usize..=2) * scale;
+        let alpha = rng.gen_range(0.18_f32..=0.45_f32);
+        let y0 = rng.gen_range((dim / 6)..(dim / 2));
+        let y1 = rng.gen_range((dim / 2)..((dim * 5) / 6).max(dim / 2 + 1));
+        for y in y0..y1 {
+            let row = y * dim;
+            if side == 0 || side == 2 {
+                for x in 0..border_w.min(dim) {
+                    let falloff = 1.0 - (x as f32 / border_w as f32) * 0.5;
+                    let a = alpha * falloff;
+                    comp[row + x] = comp[row + x] * (1.0 - a) + fill_lum * a;
+                }
+            }
+            if side == 1 || side == 2 {
+                for dx in 0..border_w.min(dim) {
+                    let x = dim - 1 - dx;
+                    let falloff = 1.0 - (dx as f32 / border_w as f32) * 0.5;
+                    let a = alpha * falloff;
+                    comp[row + x] = comp[row + x] * (1.0 - a) + fill_lum * a;
+                }
+            }
         }
     }
 
@@ -559,25 +588,37 @@ fn float_to_u8(buf: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]` along with an
-/// `is_vn_hard` flag (`true` for `VnComposite` or lowres/jpeg-degraded samples).
-pub fn render_glyph_u8_with_flag<R: Rng>(
+/// Render a single glyph using an explicit `VnProfile`, returning `(pixels, is_vn_hard)`.
+pub fn render_glyph_u8_with_profile<R: Rng>(
     ch: char,
     font: &FontVec,
     cfg: &AugmentConfig,
     backgrounds: &[Arc<GrayBackground>],
     vertical: bool,
+    profile: VnProfile,
     rng: &mut R,
 ) -> (Vec<u8>, bool) {
     let size = cfg.size;
     let (canvas, scale) = render_em_framed(ch, font, size, cfg.jitter_px, vertical, rng);
     let dim = size * scale;
-    let profile = cfg.profile_probs.sample(rng);
 
     match profile {
         VnProfile::VnComposite => {
             let out = composite_vn(&canvas, size, scale, backgrounds, cfg.vn_heavy, rng);
-            let (out, _) = apply_post_degradations(out, size, cfg, rng);
+            let post_cfg = if cfg.vn_heavy {
+                AugmentConfig {
+                    lowres_p: 0.55,
+                    lowres_min_px: 12,
+                    lowres_max_px: 18,
+                    jpeg_p: 0.45,
+                    jpeg_quality_min: 30,
+                    jpeg_quality_max: 75,
+                    ..cfg.clone()
+                }
+            } else {
+                cfg.clone()
+            };
+            let (out, _) = apply_post_degradations(out, size, &post_cfg, rng);
             (out, true)
         }
         VnProfile::CleanBow => {
@@ -611,6 +652,20 @@ pub fn render_glyph_u8_with_flag<R: Rng>(
             apply_post_degradations(out, size, cfg, rng)
         }
     }
+}
+
+/// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]` along with an
+/// `is_vn_hard` flag (`true` for `VnComposite` or lowres/jpeg-degraded samples).
+pub fn render_glyph_u8_with_flag<R: Rng>(
+    ch: char,
+    font: &FontVec,
+    cfg: &AugmentConfig,
+    backgrounds: &[Arc<GrayBackground>],
+    vertical: bool,
+    rng: &mut R,
+) -> (Vec<u8>, bool) {
+    let profile = cfg.profile_probs.sample(rng);
+    render_glyph_u8_with_profile(ch, font, cfg, backgrounds, vertical, profile, rng)
 }
 
 /// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]`.
