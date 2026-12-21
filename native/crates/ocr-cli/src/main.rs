@@ -3,7 +3,7 @@ use ocr_formats::{LocrFile, Q8PackEntry, Q8PackFile, BLOCK_Q8};
 use ocr_infer::StandaloneRecogniser;
 use ocr_render::{AugmentConfig, BackgroundBank, BatchStreamer, FontBank};
 use ocr_train::{
-    peak_rss_mb, preset_config, QuantMode, TrainConfig, TrainableModel, Trainer,
+    peak_rss_mb, preset_config, QuantMode, TeacherDistiller, TrainConfig, TrainableModel, Trainer,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -33,6 +33,12 @@ fn usage() {
          \t--lr <F32>           Peak learning rate (default: 3e-4)\n\
          \t--margin-end <F32>   Final CosFace margin (default: 0.0 warm-start, 0.15 from-scratch)\n\
          \t--quant <MODE>       STE & export quant mode: fp32 | q8 | t2 (default: q8)\n\
+         \t--teacher-locr <P>   Optional frozen teacher .locr for distilled QAT\n\
+         \t--teacher-pack <P>   Optional frozen teacher .q8pack (defaults to --q8pack)\n\
+         \t--kl-temp <F32>      KL distillation temperature (default: 1.2)\n\
+         \t--kl-weight <F32>    KL loss weight (default: 0.35 when teacher set, else 0.0)\n\
+         \t--cos-weight <F32>   Cosine embedding distillation weight (default: 0.5 when teacher set)\n\
+         \t--label-smoothing <F> Label smoothing epsilon (default: 0.0)\n\
          \t--log-every <N>      Log interval (default: 10)\n\
          \t--out-locr <PATH>    Output .locr path\n\
          \t--out-q8pack <PATH>  Output .q8pack path\n"
@@ -76,6 +82,8 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
 fn cmd_train(args: &[String]) -> Result<(), String> {
     let mut locr_in: Option<PathBuf> = None;
     let mut q8pack_in: Vec<PathBuf> = Vec::new();
+    let mut teacher_locr_in: Option<PathBuf> = None;
+    let mut teacher_pack_in: Vec<PathBuf> = Vec::new();
     let mut preset = "nano_wide".to_string();
     let mut chars_arg: Option<String> = None;
     let mut fonts_dir = PathBuf::from("data/fonts");
@@ -85,6 +93,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let mut log_every = 10usize;
     let mut cfg = TrainConfig::default();
     let mut margin_end_override: Option<f32> = None;
+    let mut kl_weight_override: Option<f32> = None;
+    let mut cos_weight_override: Option<f32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -127,6 +137,36 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
                 );
             }
             "--quant" => cfg.quant_mode = QuantMode::from_str_lossy(&next_arg(args, &mut i, "--quant")?),
+            "--teacher-locr" => {
+                teacher_locr_in = Some(PathBuf::from(next_arg(args, &mut i, "--teacher-locr")?))
+            }
+            "--teacher-pack" | "--teacher-q8pack" => {
+                teacher_pack_in.push(PathBuf::from(next_arg(args, &mut i, "--teacher-pack")?))
+            }
+            "--kl-temp" => {
+                cfg.kl_temp = next_arg(args, &mut i, "--kl-temp")?
+                    .parse()
+                    .map_err(|_| "Invalid --kl-temp")?
+            }
+            "--kl-weight" | "--kl-alpha" => {
+                kl_weight_override = Some(
+                    next_arg(args, &mut i, "--kl-weight")?
+                        .parse()
+                        .map_err(|_| "Invalid --kl-weight")?,
+                );
+            }
+            "--cos-weight" => {
+                cos_weight_override = Some(
+                    next_arg(args, &mut i, "--cos-weight")?
+                        .parse()
+                        .map_err(|_| "Invalid --cos-weight")?,
+                );
+            }
+            "--label-smoothing" => {
+                cfg.label_smoothing = next_arg(args, &mut i, "--label-smoothing")?
+                    .parse()
+                    .map_err(|_| "Invalid --label-smoothing")?
+            }
             "--log-every" => {
                 log_every = next_arg(args, &mut i, "--log-every")?
                     .parse()
@@ -148,6 +188,13 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     }
 
     cfg.margin_end = margin_end_override.unwrap_or(if locr_in.is_some() { 0.0 } else { 0.15 });
+    if teacher_locr_in.is_some() {
+        cfg.kl_alpha = kl_weight_override.unwrap_or(0.35);
+        cfg.cos_weight = cos_weight_override.unwrap_or(0.5);
+    } else {
+        cfg.kl_alpha = kl_weight_override.unwrap_or(0.0);
+        cfg.cos_weight = cos_weight_override.unwrap_or(0.0);
+    }
 
     // Load fonts & backgrounds BEFORE Trainer::new so temporary image decode buffers
     // are freed before grads/adam/arena are allocated (keeps Peak RSS minimal).
@@ -212,6 +259,41 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
         return Err("Every prototype entry must have a non-empty char".into());
     }
 
+    let mut teacher: Option<TeacherDistiller> = if let Some(ref t_locr_path) = teacher_locr_in {
+        let t_pack_paths = if teacher_pack_in.is_empty() {
+            &q8pack_in
+        } else {
+            &teacher_pack_in
+        };
+        if t_pack_paths.is_empty() {
+            return Err("--teacher-locr requires --teacher-pack (or --q8pack)".into());
+        }
+        let t_locr = LocrFile::load(t_locr_path).map_err(|e| e.to_string())?;
+        let mut t_packs = Vec::new();
+        for p in t_pack_paths {
+            t_packs.push(Q8PackFile::load(p).map_err(|e| e.to_string())?);
+        }
+        let t_model = TrainableModel::from_locr_and_packs(&t_locr, &t_packs)?;
+        if t_model.n_classes != entries.len() {
+            return Err(format!(
+                "Teacher class count ({}) != student class count ({})",
+                t_model.n_classes,
+                entries.len()
+            ));
+        }
+        println!(
+            "Distillation: teacher={} (kl_temp={:.2}, kl_weight={:.2}, cos_weight={:.2}, label_smoothing={:.2})",
+            t_locr_path.display(),
+            cfg.kl_temp,
+            cfg.kl_alpha,
+            cfg.cos_weight,
+            cfg.label_smoothing
+        );
+        Some(TeacherDistiller::new(t_model, cfg.micro_batch, QuantMode::Fp32))
+    } else {
+        None
+    };
+
     let mut trainer = Trainer::new(model, cfg.clone());
     let (w_mb, g_mb, o_mb, a_mb) = trainer.memory_summary_mb();
     println!(
@@ -227,7 +309,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     println!("-------+--------+--------+----------+--------+-------");
 
     for _ in 0..cfg.total_steps {
-        let m = trainer.train_step_stream(&streamer, &chars);
+        let m = trainer.train_step_stream_distilled(&streamer, &chars, teacher.as_mut());
         if m.step == 1 || m.step % log_every.max(1) == 0 || m.step == cfg.total_steps {
             println!(
                 "{:>6} | {:>6.4} | {:>5.1}% | {:>8.2e} | {:>6.1} | {:>6.2}",

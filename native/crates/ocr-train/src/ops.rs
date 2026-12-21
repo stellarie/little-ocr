@@ -1,7 +1,40 @@
 use crate::config::QuantMode;
 use half::f16;
+use ocr_ffi::LittleGemm;
 use ocr_formats::{BLOCK_Q8, BLOCK_T2, QMAX};
 use rayon::prelude::*;
+use std::cell::RefCell;
+
+struct GemmScratch {
+    wp: Vec<f32>,
+    a_t: Vec<f32>,
+    tmp: Vec<f32>,
+}
+
+impl GemmScratch {
+    fn new() -> Self {
+        Self {
+            wp: Vec::new(),
+            a_t: Vec::new(),
+            tmp: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static GEMM_SCRATCH: RefCell<GemmScratch> = RefCell::new(GemmScratch::new());
+}
+
+#[inline]
+fn gemm_threads(gemm: &LittleGemm, ops: usize) -> i32 {
+    if ops < 262_144 {
+        1
+    } else {
+        let max_t = gemm.max_threads().max(1) as usize;
+        let rayon_t = rayon::current_num_threads().max(1);
+        rayon_t.min(max_t) as i32
+    }
+}
 
 /// Row-major C[M, N] = A[M, K] @ B[N, K]^T.
 pub fn matmul_nt(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
@@ -9,7 +42,26 @@ pub fn matmul_nt(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: u
     debug_assert_eq!(b.len(), n * k);
     debug_assert_eq!(out.len(), m * n);
 
-    if m * n * k >= 65_536 && m >= 4 {
+    let ops = m * n * k;
+    if ops >= 16_384 {
+        if let Some(gemm) = LittleGemm::global() {
+            let threads = gemm_threads(gemm, ops);
+            let packed_len = gemm.f32_packed_floats(n, k);
+            let ok = GEMM_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.wp.len() < packed_len {
+                    sc.wp.resize(packed_len, 0.0);
+                }
+                gemm.f32_pack_mt(b, n, k, &mut sc.wp[..packed_len], threads);
+                gemm.f32_gemm(a, m, &sc.wp[..packed_len], n, k, out, threads).is_ok()
+            });
+            if ok {
+                return;
+            }
+        }
+    }
+
+    if ops >= 65_536 && m >= 4 {
         out.par_chunks_exact_mut(n).enumerate().for_each(|(i, out_row)| {
             let a_row = &a[i * k..(i + 1) * k];
             for j in 0..n {
@@ -31,6 +83,29 @@ pub fn matmul_nt(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: u
 
 /// Row-major C[M, N] = A[M, K] @ B[K, N].
 pub fn matmul_nn(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(out.len(), m * n);
+
+    let ops = m * n * k;
+    if ops >= 16_384 {
+        if let Some(gemm) = LittleGemm::global() {
+            let threads = gemm_threads(gemm, ops);
+            let packed_len = gemm.f32_packed_floats(n, k);
+            let ok = GEMM_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.wp.len() < packed_len {
+                    sc.wp.resize(packed_len, 0.0);
+                }
+                gemm.f32_pack_t(b, k, n, &mut sc.wp[..packed_len], threads);
+                gemm.f32_gemm(a, m, &sc.wp[..packed_len], n, k, out, threads).is_ok()
+            });
+            if ok {
+                return;
+            }
+        }
+    }
+
     out.fill(0.0);
     matmul_nn_add(a, b, out, m, n, k);
 }
@@ -41,7 +116,41 @@ pub fn matmul_nn_add(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, 
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(out.len(), m * n);
 
-    if m * n * k >= 65_536 && m >= 4 {
+    let ops = m * n * k;
+    if ops >= 32_768 {
+        if let Some(gemm) = LittleGemm::global() {
+            let threads = gemm_threads(gemm, ops);
+            let packed_len = gemm.f32_packed_floats(n, k);
+            let mn = m * n;
+            let ok = GEMM_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.wp.len() < packed_len {
+                    sc.wp.resize(packed_len, 0.0);
+                }
+                if sc.tmp.len() < mn {
+                    sc.tmp.resize(mn, 0.0);
+                }
+                let GemmScratch { wp, tmp, .. } = &mut *sc;
+                gemm.f32_pack_t(b, k, n, &mut wp[..packed_len], threads);
+                if gemm
+                    .f32_gemm(a, m, &wp[..packed_len], n, k, &mut tmp[..mn], threads)
+                    .is_ok()
+                {
+                    for i in 0..mn {
+                        out[i] += tmp[i];
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if ok {
+                return;
+            }
+        }
+    }
+
+    if ops >= 65_536 && m >= 4 {
         out.par_chunks_exact_mut(n).enumerate().for_each(|(i, out_row)| {
             let a_row = &a[i * k..(i + 1) * k];
             for p in 0..k {
@@ -80,7 +189,46 @@ pub fn matmul_tn_add(a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, 
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(out.len(), m * n);
 
-    if m * n * k >= 65_536 && m >= 4 {
+    let ops = m * n * k;
+    if ops >= 32_768 {
+        if let Some(gemm) = LittleGemm::global() {
+            let threads = gemm_threads(gemm, ops);
+            let packed_len = gemm.f32_packed_floats(n, k);
+            let km = k * m;
+            let mn = m * n;
+            let ok = GEMM_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.a_t.len() < km {
+                    sc.a_t.resize(km, 0.0);
+                }
+                if sc.wp.len() < packed_len {
+                    sc.wp.resize(packed_len, 0.0);
+                }
+                if sc.tmp.len() < mn {
+                    sc.tmp.resize(mn, 0.0);
+                }
+                let GemmScratch { wp, a_t, tmp } = &mut *sc;
+                gemm.f32_transpose(a, k, m, &mut a_t[..km], threads);
+                gemm.f32_pack_t(b, k, n, &mut wp[..packed_len], threads);
+                if gemm
+                    .f32_gemm(&a_t[..km], m, &wp[..packed_len], n, k, &mut tmp[..mn], threads)
+                    .is_ok()
+                {
+                    for i in 0..mn {
+                        out[i] += tmp[i];
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if ok {
+                return;
+            }
+        }
+    }
+
+    if ops >= 65_536 && m >= 4 {
         out.par_chunks_exact_mut(n).enumerate().for_each(|(i, out_row)| {
             for p in 0..k {
                 let aval = a[p * m + i];

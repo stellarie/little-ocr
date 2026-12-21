@@ -9,7 +9,7 @@ pub use arena::TrainArena;
 pub use config::{preset_config, QuantMode, TrainConfig};
 pub use model::{AdamW, ModelGrads, TrainableModel};
 pub use rss::{current_rss_mb, peak_rss_mb};
-pub use trainer::{StepMetrics, Trainer};
+pub use trainer::{StepMetrics, TeacherDistiller, Trainer};
 
 #[cfg(test)]
 mod tests {
@@ -34,11 +34,14 @@ mod tests {
             images,
             labels,
             None,
+            None,
             labels.len(),
             cos_scale,
             margin,
             QuantMode::Fp32,
             1.2,
+            0.0,
+            0.0,
             0.0,
         );
         loss_sum / labels.len() as f32
@@ -80,11 +83,14 @@ mod tests {
             &images,
             &labels,
             None,
+            None,
             batch,
             cos_scale,
             margin,
             QuantMode::Fp32,
             1.2,
+            0.0,
+            0.0,
             0.0,
         );
 
@@ -217,5 +223,42 @@ mod tests {
             "expected peak RSS < 80 MB, got {:.2} MB",
             peak_mb
         );
+    }
+
+    #[test]
+    fn export_q8pack_tags_ascii_alphanumeric() {
+        let cfg = preset_config("tiny", QuantMode::Q8);
+        let model = TrainableModel::from_random(cfg, 4, 99);
+        let entries = vec![
+            ocr_formats::Q8PackEntry {
+                prototype_id: 0,
+                character_id: 0,
+                ch: "A".to_string(),
+                script_id: "default".to_string(),
+            },
+            ocr_formats::Q8PackEntry {
+                prototype_id: 1,
+                character_id: 1,
+                ch: "7".to_string(),
+                script_id: "jp".to_string(),
+            },
+            ocr_formats::Q8PackEntry {
+                prototype_id: 2,
+                character_id: 2,
+                ch: "あ".to_string(),
+                script_id: "jp".to_string(),
+            },
+            ocr_formats::Q8PackEntry {
+                prototype_id: 3,
+                character_id: 3,
+                ch: "」".to_string(),
+                script_id: "jp".to_string(),
+            },
+        ];
+        let pack = model.export_q8pack("test", entries);
+        assert_eq!(pack.entries[0].script_id, "ascii");
+        assert_eq!(pack.entries[1].script_id, "ascii");
+        assert_eq!(pack.entries[2].script_id, "jp");
+        assert_eq!(pack.entries[3].script_id, "jp");
     }
 }

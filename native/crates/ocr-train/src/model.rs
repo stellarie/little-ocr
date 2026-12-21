@@ -370,8 +370,17 @@ impl TrainableModel {
     }
 
     /// Export L2-normalized prototypes to a `.q8pack`.
-    pub fn export_q8pack(&self, pack_name: &str, entries: Vec<Q8PackEntry>) -> Q8PackFile {
+    /// ASCII alphanumerics (`A-Z`, `a-z`, `0-9`) are tagged with `script_id = "ascii"`.
+    pub fn export_q8pack(&self, pack_name: &str, mut entries: Vec<Q8PackEntry>) -> Q8PackFile {
         assert_eq!(entries.len(), self.n_classes);
+        for e in &mut entries {
+            let mut chars = e.ch.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                if c.is_ascii_alphanumeric() {
+                    e.script_id = "ascii".to_string();
+                }
+            }
+        }
         let d = self.config.embed_dim;
         let mut normed = vec![0.0f32; self.n_classes * d];
         for c in 0..self.n_classes {

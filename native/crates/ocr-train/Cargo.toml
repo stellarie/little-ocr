@@ -6,7 +6,9 @@ description = "Bespoke zero-Python Rust trainer for little-ocr RecogniserV2"
 
 [dependencies]
 half = "2"
+ocr-ffi = { path = "../ocr-ffi" }
 ocr-formats = { path = "../ocr-formats" }
+ocr-infer = { path = "../ocr-infer" }
 ocr-render = { path = "../ocr-render" }
 rand = { version = "0.8", features = ["small_rng"] }
 rayon = "1.10"

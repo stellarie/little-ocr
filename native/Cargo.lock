@@ -278,7 +278,9 @@ name = "ocr-train"
 version = "0.1.0"
 dependencies = [
  "half",
+ "ocr-ffi",
  "ocr-formats",
+ "ocr-infer",
  "ocr-render",
  "rand",
  "rayon",

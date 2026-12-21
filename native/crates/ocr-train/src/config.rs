@@ -74,6 +74,8 @@ pub struct TrainConfig {
     pub quant_mode: QuantMode,
     pub kl_temp: f32,
     pub kl_alpha: f32,
+    pub cos_weight: f32,
+    pub label_smoothing: f32,
     pub seed: u64,
 }
 
@@ -97,6 +99,8 @@ impl Default for TrainConfig {
             quant_mode: QuantMode::Q8,
             kl_temp: 1.2,
             kl_alpha: 0.0,
+            cos_weight: 0.0,
+            label_smoothing: 0.0,
             seed: 42,
         }
     }
