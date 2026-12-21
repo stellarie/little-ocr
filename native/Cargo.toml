@@ -6,6 +6,7 @@ members = [
     "crates/ocr-render",
     "crates/ocr-train",
     "crates/ocr-cli",
+    "crates/ocr-det",
 ]
 resolver = "2"
 

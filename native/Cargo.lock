@@ -239,6 +239,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocr-det"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ocr-ffi"
 version = "0.1.0"
 dependencies = [
