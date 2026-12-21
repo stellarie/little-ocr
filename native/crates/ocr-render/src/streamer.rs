@@ -16,16 +16,84 @@ pub struct FontBank {
 
 impl FontBank {
     /// Default maximum number of fonts loaded by `from_dir`.
-    pub const DEFAULT_MAX_FONTS: usize = 16;
-    /// Default total raw TTF/OTF byte budget (128 MiB) loaded by `from_dir`.
-    pub const DEFAULT_MAX_BYTES: usize = 128 * 1024 * 1024;
+    pub const DEFAULT_MAX_FONTS: usize = 36;
+    /// Default total raw TTF/OTF/TTC byte budget (256 MiB) loaded by `from_dir`.
+    pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-    /// Load up to `DEFAULT_MAX_FONTS` diverse fonts within `DEFAULT_MAX_BYTES` from `dir`.
+    /// Load up to `DEFAULT_MAX_FONTS` diverse fonts within `DEFAULT_MAX_BYTES` from `dir`
+    /// plus clean Windows CJK system fonts when present.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
         Self::from_dir_limited(dir, Self::DEFAULT_MAX_FONTS, Self::DEFAULT_MAX_BYTES)
     }
 
-    /// Load up to `max_fonts` `.ttf`/`.otf` fonts from `dir` within a `max_bytes` raw-file budget.
+    fn is_supported_font_ext(p: &Path) -> bool {
+        p.extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+            .unwrap_or(false)
+    }
+
+    fn is_excluded_cursive(name_lower: &str) -> bool {
+        name_lower.contains("zhimangxing")
+            || name_lower.contains("longcang")
+            || name_lower.contains("liujianmaocao")
+            || name_lower.contains("mashanzheng")
+    }
+
+    fn is_clean_windows_cjk_font(name_lower: &str) -> bool {
+        if Self::is_excluded_cursive(name_lower) {
+            return false;
+        }
+        name_lower.contains("yugoth")
+            || name_lower.contains("msgothic")
+            || name_lower.contains("msyh")
+            || name_lower.contains("msjh")
+            || name_lower.contains("simsun")
+            || name_lower.contains("malgun")
+    }
+
+    fn font_priority(name: &str) -> usize {
+        if name.starts_with("notosansjp-regular") {
+            0
+        } else if name.starts_with("shipporimincho-regular") {
+            1
+        } else if name.starts_with("lxgwwenkaitc-regular") {
+            2
+        } else if name.starts_with("notosanssc-regular") {
+            3
+        } else if name.starts_with("bizudmincho-regular") {
+            4
+        } else if name.starts_with("zenmarugothic-regular") {
+            5
+        } else if name.starts_with("kleeone-regular") {
+            6
+        } else if name.starts_with("yujisyuku-regular") {
+            7
+        } else if name == "yugothr.ttc" || name == "yugothm.ttc" {
+            8
+        } else if name == "msgothic.ttc" {
+            9
+        } else if name == "msyh.ttc" || name == "msjh.ttc" {
+            10
+        } else if name == "simsun.ttc" || name == "malgun.ttf" {
+            11
+        } else if name.contains("bold")
+            || name.contains("heavy")
+            || name.contains("bd.")
+            || name.ends_with("b.ttc")
+            || name.ends_with("b.ttf")
+            || name.ends_with("l.ttc")
+            || name.contains("sl.")
+            || name.contains("ext")
+        {
+            20
+        } else {
+            15
+        }
+    }
+
+    /// Load up to `max_fonts` `.ttf`/`.otf`/`.ttc` fonts from `dir` (and clean Windows CJK
+    /// system fonts in `C:\Windows\Fonts` when present) within a `max_bytes` raw-file budget.
     /// Prioritizes diverse CJK regular faces over redundant bold/heavy variants and loads
     /// sequentially to keep peak RSS low.
     pub fn from_dir_limited(
@@ -39,11 +107,15 @@ impl FontBank {
         let mut candidates: Vec<(usize, u64, PathBuf)> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf"))
-                        .unwrap_or(false)
+                if !p.is_file() || !Self::is_supported_font_ext(p) {
+                    return false;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                !Self::is_excluded_cursive(&name)
             })
             .map(|p| {
                 let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX);
@@ -52,30 +124,31 @@ impl FontBank {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let priority = if name.starts_with("notosansjp-regular") {
-                    0
-                } else if name.starts_with("shipporimincho-regular") {
-                    1
-                } else if name.starts_with("lxgwwenkaitc-regular") {
-                    2
-                } else if name.starts_with("notosanssc-regular") {
-                    3
-                } else if name.starts_with("bizudmincho-regular") {
-                    4
-                } else if name.starts_with("zenmarugothic-regular") {
-                    5
-                } else if name.starts_with("kleeone-regular") {
-                    6
-                } else if name.starts_with("yujisyuku-regular") {
-                    7
-                } else if name.contains("bold") || name.contains("heavy") {
-                    20
-                } else {
-                    10
-                };
-                (priority, size, p)
+                (Self::font_priority(&name), size, p)
             })
             .collect();
+
+        let win_fonts_dir = Path::new(r"C:\Windows\Fonts");
+        if win_fonts_dir.is_dir() && dir != win_fonts_dir {
+            if let Ok(win_entries) = fs::read_dir(win_fonts_dir) {
+                for path in win_entries.filter_map(|e| e.ok().map(|e| e.path())) {
+                    if !path.is_file() || !Self::is_supported_font_ext(&path) {
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !Self::is_clean_windows_cjk_font(&name) {
+                        continue;
+                    }
+                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+                    candidates.push((Self::font_priority(&name), size, path));
+                }
+            }
+        }
+
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
         let mut fonts: Vec<Arc<FontVec>> = Vec::new();
@@ -93,14 +166,27 @@ impl FontBank {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            if let Ok(font) = FontVec::try_from_vec(bytes) {
+            let is_ttc = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("ttc"))
+                .unwrap_or(false);
+            let parsed = if is_ttc {
+                FontVec::try_from_vec_and_index(bytes, 0)
+            } else {
+                FontVec::try_from_vec(bytes)
+            };
+            if let Ok(font) = parsed {
                 total_bytes = total_bytes.saturating_add(sz);
                 fonts.push(Arc::new(font));
             }
         }
 
         if fonts.is_empty() {
-            return Err(format!("no valid .ttf/.otf fonts found in {}", dir.display()));
+            return Err(format!(
+                "no valid .ttf/.otf/.ttc fonts found in {}",
+                dir.display()
+            ));
         }
         Ok(Self { fonts })
     }
