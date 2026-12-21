@@ -737,6 +737,146 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+
+            // Line-level Japanese typography & script continuity priors:
+            // 1. Matched quote brackets: 「...」 and 『...』
+            let top1_chars: Vec<Option<char>> = batch_preds
+                .iter()
+                .map(|preds| preds.first().and_then(|p| p.ch.chars().next()))
+                .collect();
+            let has_open_single = top1_chars.contains(&Some('「'));
+            let has_open_double = top1_chars.contains(&Some('『'));
+            let has_close_single = top1_chars.contains(&Some('」'));
+            let has_close_double = top1_chars.contains(&Some('』'));
+
+            let is_hira = |c: char| ('\u{3041}'..='\u{3096}').contains(&c);
+            let is_kata = |c: char| ('\u{30A1}'..='\u{30FA}').contains(&c);
+
+            for idx in 0..batch_preds.len() {
+                let mut changed = false;
+                let prev = idx.checked_sub(1).and_then(|i| top1_chars[i]);
+                let next = top1_chars.get(idx + 1).copied().flatten();
+                let top = top1_chars[idx];
+
+                // Matched quotes
+                if has_open_single && !has_open_double && top == Some('』') {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "」" {
+                            p.score += 0.08;
+                            changed = true;
+                        }
+                    }
+                } else if has_open_double && !has_open_single && top == Some('」') {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "』" {
+                            p.score += 0.08;
+                            changed = true;
+                        }
+                    }
+                } else if has_close_single && !has_close_double && top == Some('『') {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "「" {
+                            p.score += 0.08;
+                            changed = true;
+                        }
+                    }
+                } else if has_close_double && !has_close_single && top == Some('「') {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "『" {
+                            p.score += 0.08;
+                            changed = true;
+                        }
+                    }
+                }
+
+                // Prolonged sound mark: 'ー' vs '一' after katakana, after 'ー', or before 'っ'/'！'/'？'/'…'/'ー'
+                let prolonged_ctx = prev.map(is_kata).unwrap_or(false)
+                    || prev == Some('ー')
+                    || matches!(next, Some('っ' | '！' | '？' | '…' | 'ー'));
+                if prolonged_ctx && top == Some('一') {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "ー" {
+                            p.score += 0.08;
+                            changed = true;
+                        }
+                    }
+                }
+
+                // Small 'ぃ' cannot follow kanji, opening/sentence punctuation, or start a line
+                let is_kanji = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c);
+                let after_boundary = prev.is_none()
+                    || matches!(prev, Some('「' | '『' | '（' | '、' | '。' | '！' | '？' | '…'));
+                if top == Some('ぃ') && (after_boundary || prev.map(is_kanji).unwrap_or(false)) {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "い" {
+                            p.score += 0.08;
+                            changed = true;
+                        }
+                    }
+                }
+
+                // Sentence-final '！' vs '／'
+                let at_clause_end = next.is_none()
+                    || matches!(next, Some('」' | '』' | '！' | '？' | '）' | '…'));
+                if at_clause_end && top == Some('／') {
+                    for p in &mut batch_preds[idx] {
+                        if p.ch == "！" {
+                            p.score += 0.10;
+                            changed = true;
+                        }
+                    }
+                }
+
+                // Visually identical/similar hiragana/katakana pairs resolved by local script continuity
+                let prev_hira = prev.map(is_hira).unwrap_or(false);
+                let next_hira = next.map(is_hira).unwrap_or(false);
+                let prev_kata = prev.map(is_kata).unwrap_or(false);
+                let next_kata = next.map(is_kata).unwrap_or(false);
+                let hira_ctx = (prev_hira || next_hira) && !prev_kata && !next_kata;
+                let kata_ctx = (prev_kata || next_kata) && !prev_hira && !next_hira;
+                if hira_ctx {
+                    let target = match top {
+                        Some('リ') => Some("り"),
+                        Some('ヘ') => Some("へ"),
+                        Some('ベ') => Some("べ"),
+                        Some('ペ') => Some("ぺ"),
+                        Some('レ') => Some("し"),
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        for p in &mut batch_preds[idx] {
+                            if p.ch == t {
+                                p.score += 0.06;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if kata_ctx {
+                    let target = match top {
+                        Some('り') => Some("リ"),
+                        Some('へ') => Some("ヘ"),
+                        Some('べ') => Some("ベ"),
+                        Some('ぺ') => Some("ペ"),
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        for p in &mut batch_preds[idx] {
+                            if p.ch == t {
+                                p.score += 0.06;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                if changed {
+                    batch_preds[idx].sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+            }
         }
         for (idx, preds) in batch_preds.iter().enumerate() {
             let gt = gt_chars[idx].to_string();

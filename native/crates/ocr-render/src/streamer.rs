@@ -373,6 +373,43 @@ impl BatchStreamer {
         } else {
             Vec::new()
         };
+        let vn_confusion_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    matches!(
+                        chars[idx],
+                        '」' | '』'
+                            | '「'
+                            | '『'
+                            | '！'
+                            | '／'
+                            | 'り'
+                            | 'リ'
+                            | 'ー'
+                            | '－'
+                            | '一'
+                            | '―'
+                            | 'て'
+                            | 'で'
+                            | 'と'
+                            | 'ど'
+                            | 'っ'
+                            | 'ぅ'
+                            | 'つ'
+                            | 'ゃ'
+                            | 'や'
+                            | '…'
+                            | '、'
+                            | '。'
+                            | '？'
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let vn_tricky_indices: Vec<usize> = if self.config.vn_heavy {
             supported_indices
                 .iter()
@@ -407,7 +444,9 @@ impl BatchStreamer {
                 let profile = self.config.profile_probs.sample(&mut rng);
                 let class_idx = if self.config.vn_heavy && profile == VnProfile::VnComposite {
                     let u: f32 = rng.gen();
-                    if u < 0.20 && !vn_tricky_indices.is_empty() {
+                    if u < 0.12 && !vn_confusion_indices.is_empty() {
+                        vn_confusion_indices[rng.gen_range(0..vn_confusion_indices.len())]
+                    } else if u < 0.30 && !vn_tricky_indices.is_empty() {
                         vn_tricky_indices[rng.gen_range(0..vn_tricky_indices.len())]
                     } else if u < 0.65 && !vn_priority_indices.is_empty() {
                         vn_priority_indices[rng.gen_range(0..vn_priority_indices.len())]
