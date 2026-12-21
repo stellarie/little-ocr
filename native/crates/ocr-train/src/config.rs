@@ -123,7 +123,8 @@ impl TrainConfig {
         let progress = ((step.saturating_sub(self.warmup_steps)) as f32 / decay_steps as f32)
             .clamp(0.0, 1.0);
         let cos_val = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
-        self.min_lr + (self.lr - self.min_lr) * cos_val
+        let min_lr = self.min_lr.min(self.lr * 0.1);
+        min_lr + (self.lr - min_lr) * cos_val
     }
 
     /// Linear CosFace margin schedule.
