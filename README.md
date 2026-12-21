@@ -2,7 +2,7 @@
 
 # ♡ little-ocr ♡
 
-**A tiny ternary & `q8` Pan-CJK character recogniser that runs on CPU without PyTorch~**
+**A 100% native zero-Python Rust Pan-CJK character recogniser and trainer that runs on CPU~**
 
 English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
@@ -12,14 +12,15 @@ English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [�
 
 ## What is this?
 
-`little-ocr` is a compact single-character OCR engine and text detector for Pan-CJK, Kana, alphanumerics, and historical scripts.
+`little-ocr` is a 100% native Rust single-character OCR engine and trainer for Pan-CJK, Kana, alphanumerics, and historical scripts, with zero Python and zero PyTorch dependencies.
 
-- **Backbone (`.locr`)**: A vision encoder (`32x32` grayscale -> `6x6` stride-4 pad-1 overlapping patches -> 4-layer RMSNorm/Attention/SwiGLU with final-block CLS-only -> 128-d L2 CosFace embedding) supporting both ternary (`t2`) and `q8` (`little_q8_gemm`) quantization in `nano`, `nano_wide`, and `base` widths.
+> All Python code (`little_ocr/`, `tests/`, `pyproject.toml`) has been removed. The previous Python baseline is frozen at git tag `v2-python-baseline-frozen`.
+
+- **Backbone (`.locr`)**: A vision encoder (`32x32` grayscale -> `6x6` stride-4 pad-1 overlapping patches -> 4-layer RMSNorm/Attention/SwiGLU with final-block CLS-only -> 128-d L2 CosFace embedding) supporting `fp32`, ternary (`t2`), and `q8` quantization in `nano`, `nano_wide`, and `base` widths.
 - **Modular prototype packs (`.q8pack`)**: Decoupled `q8` cosine-prototype tables (`136 B/prototype`) sliced into selectable packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) that you can load individually, combine, or extend with zero-shot characters without retraining.
-- **Text detector (`.ldet`)**: `det_nano_q8_v2` (`86.8 KB` `.ldet`) with furigana-aware line kernels and anime/VN/UI hard-negative training (`0.0000` hard-neg FP rate).
-- **Native Rust crates (`native/`)**: `ocr-formats` (`.locr` `t2`/`q8` + `.q8pack`), `ocr-infer` (`~1e-7` parity vs Python), and `ocr-render` (`16,000` glyphs/sec on-the-fly Rayon renderer).
+- **Native Rust workspace (`native/Cargo.toml`, 6 crates)**: `ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-render`, `ocr-train`, and `ocr-cli` compiled into a single native `little-ocr` binary.
 
-You load one `.locr` backbone and one or more `.q8pack` files in Python or Rust, and get top-k character predictions in milliseconds on CPU.
+You run the `little-ocr` binary or link `ocr-infer` in Rust to train, benchmark, export, and recognise characters in milliseconds on CPU.
 
 ### Architectures
 
@@ -31,162 +32,131 @@ You load one `.locr` backbone and one or more `.q8pack` files in Python or Rust,
 
 ## Verified numbers (´ ˘ `)
 
-All figures below come from verified CPU runs using `StandaloneRecogniser` with `little_gemm.dll` / `little_q8_gemm`. The new champion **`v2_nano_wide_10k_q8`** (`10,084` Pan-CJK + VN punct/alphanum classes) achieves **`97.03%`** fp32 (`0.367` loss) / **`96.81%`** q8 (`0.500` loss, `-0.22%` drop) on unseen-font validation (`30,252` samples across `37` fonts), while staying at **`3.93 MB`** disk (`1.75 MB` `.locr` + `2.18 MB` `pan_cjk.q8pack`, `<= 5 MB`) and **`3.62 MB`** resident RAM (`< 5 MB`).
+All figures below come from verified CPU runs using `little-ocr bench` (`StandaloneRecogniser` with `little_gemm.dll` / `liblittle_gemm.so`) on the 416-image, `7,192`-character multi-category benchmark.
 
-### `nano_wide` Pan-CJK & curriculum runs
+### 416-image benchmark (`7,192` chars, `little-ocr bench`)
 
-Training uses CJK fonts (including Noto Sans/Serif SC & TC, BIZ UDMincho, Shippori Mincho, and gyousho/sousho), hard-confusion pairs, and translucent VN-box plus 14–18 px low-res/JPEG augmentation (`render.py`).
-
-| Run | Classes & scope | Top-1 (fp32 / q8) | CPU p50 | Resident RAM | Disk footprint |
+| Run | Classes & scope | Top-1 / Top-5 | Throughput (Latency) | Memory | Disk footprint |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`v2_nano_wide_10k_q8`** | **10,084 Pan-CJK + VN punct/alphanum (`quant_mode="q8"`, 37 unseen-font val)** | **`97.03%`** (`0.367` loss) / **`96.81%`** (`0.500` loss, `-0.22%`) | **`3.10 ms`** | **`3.62 MB`** | **`3.93 MB`** (`1.75 MB` `.locr` + `2.18 MB` `.q8pack`) |
-| `v2_nano_wide_10k_playbook` | 10,000 Pan-CJK classes (`t2`, 41 CJK fonts + 8 hard-confusion pairs + VN-box aug) | `96.49%` (`0.306` loss) / `94.58%` (`96.35%` JP 3.2k core) | `2.72 ms` (`2.85 ms` p95) | `2.42 MiB` (`1.51 MiB` on `jp_core`) | `2.71 MiB` |
-| `v2_nano_wide_3200` | 3,200 classes (`t2`, 33 CJK fonts incl. Mincho/gyousho + 14–18 px low-res/JPEG) | `96.56%` / `96.06%` (`0.185` q8 loss) | `4.79 ms` | `1.52 MiB` | `1.31 MiB` |
+| **`v2_nano_wide_10k_q8`** | Frozen champion (10,084 Pan-CJK + VN punct/alphanum) | **`97.00%`** / **`99.81%`** | **`260.9 ch/s`** (`3.83 ms/char`) | **`3.62 MB`** inference RAM | **`3.93 MB`** |
+| **`v2_native_rust_10k_q8_clean`** | Native Rust 300-step fine-tune (10,084 classes; `kanken` `98.80%`, `articles` `95.71%`) | **`92.81%`** / **`99.21%`** | **`284.2 ch/s`** (`3.52 ms/char`) | **`74.53 MB`** peak training RAM (46× smaller than PyTorch) | **`3.76 MB`** |
 
-### 416-image multi-category benchmark & detector (`v2_nano_wide_10k_q8`, `7,192` chars)
+### Native pipeline highlights
 
-| Benchmark | Scope & framing | Measured result |
-| :--- | :--- | :--- |
-| 416-image multi-category overall | `7,192` chars, CPU `3.10 ms/char` p50 | **`97.22%`** char / **`72.84%`** exact line |
-| `kanken` | Printed kanji subset | **`99.04%`** char / **`97.12%`** exact line |
-| `orientations` | Horizontal, vertical & tilted text | **`98.45%`** char / **`84.62%`** exact line (`tilted` `99.45%` / `96.15%`) |
-| `articles_graded` | Graded articles | **`98.01%`** char / **`66.35%`** exact line |
-| `vn_scenes` | Visual novel scenes (`hd_pastel` / `lowres_crop`) | **`95.29%`** char (`hd_pastel` `98.68%`, `lowres_crop` `90.58%`) |
-| Detector (`det_nano_q8_v2`) | Furigana-aware line kernels + anime/VN/UI hard negatives | `86.8 KB` `.ldet`, **`0.0000`** hard-neg FP rate |
-
-### `nano` baseline & zero-shot (`runs/v2_nano_3200`)
-
-| Metric | Measured value |
+| Component | Measured performance & footprint |
 | :--- | :--- |
-| Disk footprint (3,200 classes) | `925.8 KB` (`235.5 KB` `.locr` + `690.3 KB` `.q8pack`) |
-| Resident RAM (3,200 classes) | `0.99 MB` |
-| CPU p50 latency (`little_gemm`) | `3.95 ms`–`5.21 ms` |
-| Top-1 on 4 unseen modern CJK fonts | `81.04%` |
-| Top-1 on unseen `glyph-atlas-kanji` historical books | `51.56%` |
-| Top-1 on `kmnist` test (`q8` drop `<= 0.01pp`) | `73.29%` |
-| Zero-shot 1,000 unseen CJK prototypes (top-1 / top-5) | `51.00%` / `63.70%` |
-| Live CPU p50 latency at 10,000 prototypes | `10.03 ms` (`1.90 MB` resident RAM) |
+| `ocr-infer` (`StandaloneRecogniser`) | `~3.5–3.8 ms/char` via `little_gemm`, `2.57–3.61 MB` resident RAM |
+| `ocr-render` (`ab_glyph` + `rayon`) | `16,000` glyphs/sec on-the-fly VN-box renderer, 32× `64×64` grayscale tiles = `128 KB` RAM |
+| `ocr-train` (`Nano-Wide` + `TrainArena`) | Bespoke 5-op trainer with fused CosFace, **`74.53 MB`** peak training RAM on 10,084 classes |
 
 ## Requirements
 
-- Python `>= 3.11`
-- `numpy`, `pillow >= 13`, `fonttools`, `pyarrow`
-- Optional: `little_gemm.dll` / `little_q8_gemm` for native C acceleration (falls back to chunked NumPy automatically)
-- Optional: Rust toolchain for `native/` crates (`ocr-formats`, `ocr-infer`, `ocr-render`)
-- Optional: `torch` for training and QAT export only (not needed at inference)
+- Rust toolchain (Edition 2021, `cargo`)
+- Optional: `little_gemm.dll` / `liblittle_gemm.so` for runtime-validated native C GEMM acceleration (falls back to pure Rust automatically)
+- Zero Python and zero PyTorch dependencies
 
 ## Install
 
-### 1. Install the package
+### 1. Build the native binary
 
 ```bash
-pip install -e .
+cd native && cargo build --release -p ocr-cli
 ```
 
-Pip installs `little-ocr` in editable mode along with its core runtime dependencies.
+Cargo compiles the workspace and outputs the standalone `native/target/release/little-ocr` binary.
 
 ### 2. Verify the test suite
 
 ```bash
-python -m pytest tests/ -v
+cd native && cargo test --release --workspace
 ```
 
-Pytest runs the v2 data, model, export, and standalone runtime tests and reports all passing.
+Cargo runs all workspace unit and integration tests and reports `13/13` passing.
 
-## API
+## Workspace & API
 
-`little_ocr.v2.runtime.StandaloneRecogniser` runs inference with zero PyTorch dependency, optional native GEMM FFI, and a bounded LRU crop cache.
-
-| Method | What it does |
-| :--- | :--- |
-| `encode(cell_u8, *, bypass_cache=False)` | Encodes a `32x32` `uint8` grayscale crop into a 128-d L2-normalized `float32` embedding. |
-| `predict_topk(cell_u8, top_k=5, *, bypass_cache=False)` | Scores all loaded `.q8pack` prototypes and returns the top-k characters with max-aggregation. |
-| `memory_footprint_bytes()` | Returns a breakdown of resident backbone, prototype, and scratch-buffer bytes. |
-| `benchmark(iters=100, warmup=10)` | Measures p50/p95 CPU latency in milliseconds on a synthetic crop. |
-| `clear_cache()` | Clears the bounded LRU embedding and top-k prediction caches. |
-
-### Native Rust crates (`native/`)
+### Native Rust crates (`native/Cargo.toml`)
 
 | Crate | What it does |
 | :--- | :--- |
-| `ocr-formats` | Binary parsers and writers for `.locr` (`t2` / `q8`) backbones and `.q8pack` prototype tables. |
-| `ocr-infer` | Zero-dependency Rust CPU inference runtime with `~1e-7` numerical parity vs Python. |
-| `ocr-render` | On-the-fly Rayon glyph renderer achieving `16,000` glyphs/sec for training and evaluation. |
+| `ocr-formats` | Binary parsers and writers for `.locr` (`fp32` / `t2` / `q8`), `.q8pack`, and `TaxonomyRegistry`. |
+| `ocr-ffi` | Runtime-validated dynamic FFI to `little_gemm.dll` / `liblittle_gemm.so`. |
+| `ocr-infer` | `StandaloneRecogniser` CPU inference runtime (`~3.5–3.8 ms/char`, `2.57–3.61 MB` RAM). |
+| `ocr-render` | On-the-fly `ab_glyph` + `rayon` VN-box renderer (`16k` glyphs/sec, `128 KB` tile RAM). |
+| `ocr-train` | Bespoke 5-op `Nano-Wide` trainer with fused CosFace and `TrainArena` (`74.53 MB` peak RAM). |
+| `ocr-cli` | Single native CLI binary `little-ocr` with `train`, `bench`, and `export` subcommands. |
+
+### `ocr_infer::StandaloneRecogniser`
+
+| Method | What it does |
+| :--- | :--- |
+| `StandaloneRecogniser::load(locr_path, q8pack_paths)` | Loads one `.locr` backbone and one or more `.q8pack` prototype tables. |
+| `encode(&mut self, cell_u8: &[u8; 1024])` | Encodes a `32x32` `u8` grayscale crop into a 128-d L2-normalized `f32` embedding. |
+| `predict_topk(&mut self, cell_u8: &[u8; 1024], k: usize)` | Scores all loaded `.q8pack` prototypes and returns the top-k `Prediction` hits. |
+| `memory_footprint_bytes(&self)` | Returns a `MemoryFootprint` breakdown of backbone, prototype, and scratch bytes. |
+| `using_native_gemm(&self)` | Reports whether the runtime-validated `little_gemm` library is active. |
 
 ### Worked example
 
-```python
-import numpy as np
-from little_ocr.v2.runtime import StandaloneRecogniser
+```rust
+use ocr_infer::StandaloneRecogniser;
 
-rec = StandaloneRecogniser(
-    locr_path="runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr",
-    q8pack_paths=[
-        "runs/v2_nano_wide_10k_q8/pan_cjk.q8pack",
-    ],
-)
+let mut rec = StandaloneRecogniser::load(
+    "runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr",
+    &["runs/v2_nano_wide_10k_q8/pan_cjk.q8pack"],
+)?;
 
-cell = np.zeros((32, 32), dtype=np.uint8)
-hits = rec.predict_topk(cell, top_k=5)
-print(hits[0])
+let cell = [0u8; 32 * 32];
+let hits = rec.predict_topk(&cell, 5);
+println!("{:?}", hits[0]);
 ```
 
 ## Configuration
 
 | Setting | Where | Default |
 | :--- | :--- | :--- |
-| `cache_size` | `StandaloneRecogniser.__init__` | `256` |
-| `use_little_gemm` | `StandaloneRecogniser.__init__` | `True` |
-| `q8_chunk_size` | `StandaloneRecogniser.__init__` | `1024` |
-| `--arch` | `train_full.py` (`nano`, `nano_wide`, `base`) | `nano` |
-| `--quant-mode` | `curriculum.py` (`t2`, `q8`) | `t2` |
-| `--vn-punct-alphanum` / `--no-vn-punct-alphanum` | `curriculum.py` | `False` |
-| `--margin-cooldown-frac` | `curriculum.py` | `0.0` |
-| `--qat-distill` / `--no-qat-distill` | `train_full.py` / `curriculum.py` | `False` |
-| `--modular-packs` / `--no-modular-packs` | `train_full.py` / `curriculum.py` | `False` |
-| `--kuzushiji-parquet-dir` | `train_full.py` / `curriculum.py` | `None` |
-| `--include-punct-alphanum` / `--no-include-punct-alphanum` | `curriculum.py` | `False` |
-| `--freeze-t2-frac` | `curriculum.py` | `0.15` |
-| `--jepa-lambda` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.0` |
-| `--jepa-mask-ratio` | `train_full.py` / `curriculum.py` / `shootout.py` | `0.25` |
-| `--jepa-cross-view` / `--no-jepa-cross-view` | `train_full.py` / `curriculum.py` / `shootout.py` | `True` |
+| `--preset` | `little-ocr train` (`nano`, `nano_wide`) | `nano_wide` |
+| `--fonts` | `little-ocr train` | `data/fonts` |
+| `--bgs` | `little-ocr train` | `None` |
+| `--steps` | `little-ocr train` | `500` |
+| `--batch-size` | `little-ocr train` | `64` |
+| `--micro-batch` | `little-ocr train` | `2` |
+| `--lr` | `little-ocr train` | `3e-4` |
+| `--margin-end` | `little-ocr train` | `0.0` (warm-start) / `0.15` (from-scratch) |
+| `--quant` | `little-ocr train` (`fp32`, `q8`, `t2`) | `q8` |
+| `--log-every` | `little-ocr train` | `10` |
+| `RAYON_NUM_THREADS` | Environment variable | `4` |
 
 ## Develop (｀ω´)ゞ
 
-Run the full test suite:
+Build the release binary:
 
 ```bash
-python -m pytest tests/ -v
+cd native && cargo build --release -p ocr-cli
 ```
 
-Train and export a `nano_wide` 3,200-class backbone with QAT distillation:
+Run the full workspace test suite (`13/13` passing):
 
 ```bash
-python -m little_ocr.v2.train_full --arch nano_wide --classes 3200 --qat-distill --out-dir runs/v2_nano_wide_3200
+cd native && cargo test --release --workspace
 ```
 
-Expand a 3,200-class run to 10,084 Pan-CJK + VN punct/alphanum classes in `q8` mode with modular `.q8pack` export:
+Fine-tune a 10,084-class `nano_wide` model in native Rust:
 
 ```bash
-python -m little_ocr.v2.curriculum --base-dir runs/v2_nano_wide_3200 --target-classes 10000 --quant-mode q8 --vn-punct-alphanum --qat-distill --modular-packs --out-dir runs/v2_nano_wide_10k_q8
+native/target/release/little-ocr train --init-locr runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr --init-pack runs/v2_nano_wide_10k_q8/pan_cjk.q8pack --fonts data/fonts --bgs runs/steam_vn_corpus/backgrounds --out runs/v2_native_rust_10k_q8_clean
 ```
 
-Export selectable modular `.q8pack` slices (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) from an existing run:
+Run the 416-image benchmark:
 
 ```bash
-python -m little_ocr.v2.export --run-dir runs/v2_nano_wide_10k_q8
+native/target/release/little-ocr bench --locr runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr --pack runs/v2_nano_wide_10k_q8/pan_cjk.q8pack --manifest runs/vn_benchmark/manifest.json
 ```
 
-Enable the opt-in JEPA auxiliary loss (masked + cross-view cosine latent prediction, zero inference or export overhead):
+Export selectable modular `.q8pack` slices:
 
 ```bash
-python -m little_ocr.v2.train_full --arch nano --classes 3200 --jepa-lambda 0.5 --jepa-mask-ratio 0.25 --out-dir runs/v2_nano_3200_jepa
-```
-
-Mint 1,000 zero-shot CJK prototypes and benchmark 10,000 prototypes on CPU:
-
-```bash
-python -m little_ocr.v2.mint_pack
+native/target/release/little-ocr export --in-q8pack runs/v2_nano_wide_10k_q8/pan_cjk.q8pack --out-dir runs/v2_nano_wide_10k_q8/packs
 ```
 
 ## License
