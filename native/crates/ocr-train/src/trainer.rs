@@ -1,0 +1,1079 @@
+use crate::arena::TrainArena;
+use crate::config::{QuantMode, TrainConfig};
+use crate::model::{AdamW, ModelGrads, TrainableModel};
+use crate::ops::{
+    l2_norm_backward, l2_norm_forward, matmul_nn, matmul_nn_add, matmul_nt, matmul_tn_add,
+    patchify_batch, quantize_dequantize_ste, rmsnorm_backward_add, rmsnorm_forward,
+    swiglu_backward, swiglu_forward,
+};
+use crate::rss::current_rss_mb;
+use ocr_render::BatchStreamer;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy)]
+pub struct StepMetrics {
+    pub step: usize,
+    pub loss: f32,
+    pub acc: f32,
+    pub lr: f32,
+    pub margin: f32,
+    pub samples_per_sec: f64,
+    pub rss_mb: f64,
+}
+
+pub struct Trainer {
+    pub model: TrainableModel,
+    pub grads: ModelGrads,
+    pub optim: AdamW,
+    pub arena: TrainArena,
+    pub cfg: TrainConfig,
+    pub step: usize,
+}
+
+impl Trainer {
+    pub fn new(model: TrainableModel, cfg: TrainConfig) -> Self {
+        let mb = cfg.micro_batch.max(1).min(cfg.batch_size.max(1));
+        let grads = ModelGrads::zeros_like(&model);
+        let optim = AdamW::new(&model);
+        let arena = TrainArena::new(&model, mb);
+        Self {
+            model,
+            grads,
+            optim,
+            arena,
+            cfg,
+            step: 0,
+        }
+    }
+
+    pub fn memory_summary_mb(&self) -> (f64, f64, f64, f64) {
+        let weights_mb = (self.model.param_count() * 4) as f64 / (1024.0 * 1024.0);
+        let grads_mb = weights_mb;
+        let optim_mb = self.optim.byte_len() as f64 / (1024.0 * 1024.0);
+        let arena_mb = self.arena.byte_len() as f64 / (1024.0 * 1024.0);
+        (weights_mb, grads_mb, optim_mb, arena_mb)
+    }
+
+    /// Run forward + backward on a single micro-batch, accumulating scaled gradients into `grads`.
+    /// Returns `(loss_sum, correct_count)`.
+    pub fn forward_backward_microbatch(
+        model: &TrainableModel,
+        arena: &mut TrainArena,
+        grads: &mut ModelGrads,
+        images: &[f32],
+        labels: &[u32],
+        teacher_logits: Option<&[f32]>,
+        total_batch: usize,
+        cos_scale: f32,
+        margin: f32,
+        quant_mode: QuantMode,
+        kl_temp: f32,
+        kl_alpha: f32,
+    ) -> (f32, usize) {
+        let mb = labels.len();
+        assert!(mb <= arena.mb && mb > 0);
+        let h = model.config.hidden;
+        let nh = model.config.n_heads;
+        let hd = model.head_dim;
+        let attn_scale = 1.0 / (hd as f32).sqrt();
+        let ffn = model.config.ffn;
+        let d = model.config.embed_dim;
+        let seq = model.seq_len;
+        let n_patches = model.n_patches;
+        let patch_dim = model.patch_dim;
+        let eps = model.config.eps;
+        let n_layers = model.layers.len();
+        let n_classes = model.n_classes;
+
+        // 1. Patchify
+        patchify_batch(
+            images,
+            mb,
+            model.config.img_size,
+            model.config.patch_size,
+            model.config.stride,
+            model.config.padding,
+            &mut arena.patches[..mb * n_patches * patch_dim],
+        );
+
+        // 2. Patch embed + CLS + pos_emb -> layers[0].x_in
+        {
+            let x0 = &mut arena.layers[0].x_in[..mb * seq * h];
+            let patches = &arena.patches[..mb * n_patches * patch_dim];
+            // Embed all patches: [mb * n_patches, patch_dim] @ [h, patch_dim]^T -> tmp
+            let mut emb_patches = &mut arena.d_tokens_tmp[..mb * n_patches * h];
+            matmul_nt(
+                patches,
+                &model.patch_embed_w,
+                &mut emb_patches,
+                mb * n_patches,
+                h,
+                patch_dim,
+            );
+            for b in 0..mb {
+                let dst = &mut x0[b * seq * h..(b + 1) * seq * h];
+                dst[..h].copy_from_slice(&model.cls_tok);
+                dst[h..seq * h].copy_from_slice(
+                    &emb_patches[b * n_patches * h..(b + 1) * n_patches * h],
+                );
+                for i in 0..seq * h {
+                    dst[i] += model.pos_emb[i];
+                }
+            }
+        }
+
+        // 3. Transformer blocks forward
+        for li in 0..n_layers {
+            let layer_w = &model.layers[li];
+            let cls_only = arena.layers[li].cls_only;
+
+            // RMSNorm 1
+            {
+                let la = &mut arena.layers[li];
+                rmsnorm_forward(
+                    &la.x_in[..mb * seq * h],
+                    &layer_w.n1,
+                    eps,
+                    mb * seq,
+                    h,
+                    &mut la.xn1[..mb * seq * h],
+                    &mut la.inv_rms1[..mb * seq],
+                );
+            }
+
+            // QKV projection (with STE)
+            quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
+            let w_qkv = &arena.wq_buf[..3 * h * h];
+
+            if cls_only {
+                let la = &mut arena.layers[li];
+                // For each sample b:
+                //   q_cls [1, h] = xn1[b, 0, :] @ w_qkv[0..h, :]^T
+                //   kv_all [seq, 2*h] = xn1[b, :, :] @ w_qkv[h..3*h, :]^T
+                let stride_b = h + seq * 2 * h;
+                for b in 0..mb {
+                    let xn1_b = &la.xn1[b * seq * h..(b + 1) * seq * h];
+                    let qkv_b = &mut la.qkv[b * stride_b..(b + 1) * stride_b];
+                    matmul_nt(&xn1_b[..h], &w_qkv[..h * h], &mut qkv_b[..h], 1, h, h);
+                    matmul_nt(
+                        xn1_b,
+                        &w_qkv[h * h..3 * h * h],
+                        &mut qkv_b[h..],
+                        seq,
+                        2 * h,
+                        h,
+                    );
+                }
+
+                // CLS-only attention
+                la.attn_ctx[..mb * h].fill(0.0);
+                for b in 0..mb {
+                    let qkv_b = &la.qkv[b * stride_b..(b + 1) * stride_b];
+                    let q_buf = &qkv_b[..h];
+                    let kv_buf = &qkv_b[h..];
+                    let ctx_b = &mut la.attn_ctx[b * h..(b + 1) * h];
+                    for head in 0..nh {
+                        let h_off = head * hd;
+                        let q_h = &q_buf[h_off..h_off + hd];
+                        let probs = &mut la.attn_probs[(b * nh + head) * seq..(b * nh + head + 1) * seq];
+                        let mut max_l = f32::NEG_INFINITY;
+                        for s in 0..seq {
+                            let k_h = &kv_buf[s * 2 * h + h_off..s * 2 * h + h_off + hd];
+                            let mut dot = 0.0f32;
+                            for dd in 0..hd {
+                                dot += q_h[dd] * k_h[dd];
+                            }
+                            let val = dot * attn_scale;
+                            probs[s] = val;
+                            if val > max_l {
+                                max_l = val;
+                            }
+                        }
+                        let mut sum_e = 0.0f32;
+                        for s in 0..seq {
+                            let e = (probs[s] - max_l).exp();
+                            probs[s] = e;
+                            sum_e += e;
+                        }
+                        let inv_s = 1.0 / sum_e;
+                        for s in 0..seq {
+                            let w = probs[s] * inv_s;
+                            probs[s] = w;
+                            let v_h = &kv_buf[s * 2 * h + h + h_off..s * 2 * h + h + h_off + hd];
+                            for dd in 0..hd {
+                                ctx_b[h_off + dd] += w * v_h[dd];
+                            }
+                        }
+                    }
+                }
+
+                // Attn out + residual on CLS
+                quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
+                let w_out = &arena.wq_buf[..h * h];
+                let la = &mut arena.layers[li];
+                matmul_nt(&la.attn_ctx[..mb * h], w_out, &mut la.x_mid[..mb * h], mb, h, h);
+                for b in 0..mb {
+                    for j in 0..h {
+                        la.x_mid[b * h + j] += la.x_in[b * seq * h + j];
+                    }
+                }
+
+                // RMSNorm 2 + SwiGLU MLP + residual on CLS
+                rmsnorm_forward(
+                    &la.x_mid[..mb * h],
+                    &layer_w.n2,
+                    eps,
+                    mb,
+                    h,
+                    &mut la.xn2[..mb * h],
+                    &mut la.inv_rms2[..mb],
+                );
+                quantize_dequantize_ste(&layer_w.gate_up, 2 * ffn, h, quant_mode, &mut arena.wq_buf);
+                let w_gu = &arena.wq_buf[..2 * ffn * h];
+                let la = &mut arena.layers[li];
+                matmul_nt(&la.xn2[..mb * h], w_gu, &mut la.gate_up[..mb * 2 * ffn], mb, 2 * ffn, h);
+                swiglu_forward(&la.gate_up[..mb * 2 * ffn], mb, ffn, &mut la.mlp_act[..mb * ffn]);
+
+                quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
+                let w_down = &arena.wq_buf[..h * ffn];
+                let la = &mut arena.layers[li];
+                matmul_nt(
+                    &la.mlp_act[..mb * ffn],
+                    w_down,
+                    &mut arena.final_cls_in[..mb * h],
+                    mb,
+                    h,
+                    ffn,
+                );
+                for i in 0..mb * h {
+                    arena.final_cls_in[i] += la.x_mid[i];
+                }
+            } else {
+                // Full-sequence layer
+                {
+                    let la = &mut arena.layers[li];
+                    matmul_nt(
+                        &la.xn1[..mb * seq * h],
+                        w_qkv,
+                        &mut la.qkv[..mb * seq * 3 * h],
+                        mb * seq,
+                        3 * h,
+                        h,
+                    );
+                }
+
+                // Multi-head self-attention
+                {
+                    let la = &mut arena.layers[li];
+                    la.attn_ctx[..mb * seq * h].fill(0.0);
+                    for b in 0..mb {
+                        let qkv_b = &la.qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                        let ctx_b = &mut la.attn_ctx[b * seq * h..(b + 1) * seq * h];
+                        for head in 0..nh {
+                            let h_off = head * hd;
+                            for qi in 0..seq {
+                                let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
+                                let p_off = ((b * nh + head) * seq + qi) * seq;
+                                let probs = &mut la.attn_probs[p_off..p_off + seq];
+                                let mut max_l = f32::NEG_INFINITY;
+                                for ki in 0..seq {
+                                    let k_h =
+                                        &qkv_b[ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
+                                    let mut dot = 0.0f32;
+                                    for dd in 0..hd {
+                                        dot += q_h[dd] * k_h[dd];
+                                    }
+                                    let val = dot * attn_scale;
+                                    probs[ki] = val;
+                                    if val > max_l {
+                                        max_l = val;
+                                    }
+                                }
+                                let mut sum_e = 0.0f32;
+                                for ki in 0..seq {
+                                    let e = (probs[ki] - max_l).exp();
+                                    probs[ki] = e;
+                                    sum_e += e;
+                                }
+                                let inv_s = 1.0 / sum_e;
+                                let out_h = &mut ctx_b[qi * h + h_off..qi * h + h_off + hd];
+                                for ki in 0..seq {
+                                    let w = probs[ki] * inv_s;
+                                    probs[ki] = w;
+                                    let v_h = &qkv_b
+                                        [ki * 3 * h + 2 * h + h_off..ki * 3 * h + 2 * h + h_off + hd];
+                                    for dd in 0..hd {
+                                        out_h[dd] += w * v_h[dd];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Attn out + residual
+                quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
+                let w_out = &arena.wq_buf[..h * h];
+                {
+                    let la = &mut arena.layers[li];
+                    matmul_nt(
+                        &la.attn_ctx[..mb * seq * h],
+                        w_out,
+                        &mut la.x_mid[..mb * seq * h],
+                        mb * seq,
+                        h,
+                        h,
+                    );
+                    for i in 0..mb * seq * h {
+                        la.x_mid[i] += la.x_in[i];
+                    }
+                    rmsnorm_forward(
+                        &la.x_mid[..mb * seq * h],
+                        &layer_w.n2,
+                        eps,
+                        mb * seq,
+                        h,
+                        &mut la.xn2[..mb * seq * h],
+                        &mut la.inv_rms2[..mb * seq],
+                    );
+                }
+
+                // SwiGLU MLP + residual
+                quantize_dequantize_ste(&layer_w.gate_up, 2 * ffn, h, quant_mode, &mut arena.wq_buf);
+                let w_gu = &arena.wq_buf[..2 * ffn * h];
+                {
+                    let la = &mut arena.layers[li];
+                    matmul_nt(
+                        &la.xn2[..mb * seq * h],
+                        w_gu,
+                        &mut la.gate_up[..mb * seq * 2 * ffn],
+                        mb * seq,
+                        2 * ffn,
+                        h,
+                    );
+                    swiglu_forward(
+                        &la.gate_up[..mb * seq * 2 * ffn],
+                        mb * seq,
+                        ffn,
+                        &mut la.mlp_act[..mb * seq * ffn],
+                    );
+                }
+
+                quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
+                let w_down = &arena.wq_buf[..h * ffn];
+                if li + 1 < n_layers {
+                    let (left, right) = arena.layers.split_at_mut(li + 1);
+                    let la = &left[li];
+                    let next_la = &mut right[0];
+                    matmul_nt(
+                        &la.mlp_act[..mb * seq * ffn],
+                        w_down,
+                        &mut next_la.x_in[..mb * seq * h],
+                        mb * seq,
+                        h,
+                        ffn,
+                    );
+                    for i in 0..mb * seq * h {
+                        next_la.x_in[i] += la.x_mid[i];
+                    }
+                } else {
+                    let la = &arena.layers[li];
+                    matmul_nt(
+                        &la.mlp_act[..mb * seq * ffn],
+                        w_down,
+                        &mut arena.d_tokens_tmp[..mb * seq * h],
+                        mb * seq,
+                        h,
+                        ffn,
+                    );
+                    for b in 0..mb {
+                        for j in 0..h {
+                            arena.final_cls_in[b * h + j] =
+                                arena.d_tokens_tmp[b * seq * h + j] + la.x_mid[b * seq * h + j];
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Final RMSNorm + optional embed_proj + L2 normalize
+        rmsnorm_forward(
+            &arena.final_cls_in[..mb * h],
+            &model.norm_w,
+            eps,
+            mb,
+            h,
+            &mut arena.final_xn[..mb * h],
+            &mut arena.final_inv_rms[..mb],
+        );
+
+        if let Some(proj) = &model.embed_proj_w {
+            matmul_nt(
+                &arena.final_xn[..mb * h],
+                proj,
+                &mut arena.emb_pre[..mb * d],
+                mb,
+                d,
+                h,
+            );
+        } else {
+            arena.emb_pre[..mb * d].copy_from_slice(&arena.final_xn[..mb * d]);
+        }
+
+        l2_norm_forward(
+            &arena.emb_pre[..mb * d],
+            mb,
+            d,
+            &mut arena.emb_norm[..mb * d],
+            &mut arena.emb_inv_norm[..mb],
+        );
+
+        // 5. Prototype L2-norm + CosFace + Cross-Entropy (+ optional KL)
+        l2_norm_forward(
+            &model.prototypes,
+            n_classes,
+            d,
+            &mut arena.proto_norm,
+            &mut arena.proto_inv_norm,
+        );
+        matmul_nt(
+            &arena.emb_norm[..mb * d],
+            &arena.proto_norm,
+            &mut arena.cos_sim[..mb * n_classes],
+            mb,
+            n_classes,
+            d,
+        );
+
+        let inv_total_b = 1.0 / total_batch as f32;
+        let use_kl = teacher_logits.is_some() && kl_alpha > 0.0;
+        let ce_weight = if use_kl { 1.0 - kl_alpha } else { 1.0 };
+
+        let mut loss_sum = 0.0f32;
+        let mut correct = 0usize;
+
+        for b in 0..mb {
+            let label = labels[b] as usize;
+            let cos_row = &arena.cos_sim[b * n_classes..(b + 1) * n_classes];
+            let dcos_row = &mut arena.d_cos[b * n_classes..(b + 1) * n_classes];
+
+            // Top-1 accuracy on raw cosine similarity
+            let mut best_c = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (c, &v) in cos_row.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_c = c;
+                }
+            }
+            if best_c == label {
+                correct += 1;
+            }
+
+            // CosFace logits + softmax
+            let mut max_l = f32::NEG_INFINITY;
+            for c in 0..n_classes {
+                let m = if c == label { margin } else { 0.0 };
+                let l = cos_scale * (cos_row[c] - m);
+                dcos_row[c] = l;
+                if l > max_l {
+                    max_l = l;
+                }
+            }
+            let mut sum_e = 0.0f32;
+            for c in 0..n_classes {
+                let e = (dcos_row[c] - max_l).exp();
+                dcos_row[c] = e;
+                sum_e += e;
+            }
+            let inv_sum = 1.0 / sum_e;
+            let ce_loss = -((dcos_row[label] * inv_sum).max(1e-30).ln());
+            loss_sum += ce_weight * ce_loss;
+
+            let ce_grad_scale = ce_weight * cos_scale * inv_total_b;
+            for c in 0..n_classes {
+                let p = dcos_row[c] * inv_sum;
+                let target = if c == label { 1.0 } else { 0.0 };
+                dcos_row[c] = (p - target) * ce_grad_scale;
+            }
+
+            // Optional KL distillation
+            if let Some(t_all) = teacher_logits {
+                if kl_alpha > 0.0 {
+                    let t_row = &t_all[b * n_classes..(b + 1) * n_classes];
+                    let inv_t = 1.0 / kl_temp;
+                    let mut max_t = f32::NEG_INFINITY;
+                    let mut max_s = f32::NEG_INFINITY;
+                    for c in 0..n_classes {
+                        max_t = max_t.max(t_row[c] * inv_t);
+                        max_s = max_s.max(cos_row[c] * cos_scale * inv_t);
+                    }
+                    let mut sum_t = 0.0f32;
+                    let mut sum_s = 0.0f32;
+                    for c in 0..n_classes {
+                        sum_t += (t_row[c] * inv_t - max_t).exp();
+                        sum_s += (cos_row[c] * cos_scale * inv_t - max_s).exp();
+                    }
+                    let log_sum_t = sum_t.ln();
+                    let log_sum_s = sum_s.ln();
+                    let mut kl_b = 0.0f32;
+                    let kl_grad_scale = kl_alpha * kl_temp * cos_scale * inv_total_b;
+                    for c in 0..n_classes {
+                        let log_pt = (t_row[c] * inv_t - max_t) - log_sum_t;
+                        let log_ps = (cos_row[c] * cos_scale * inv_t - max_s) - log_sum_s;
+                        let pt = log_pt.exp();
+                        let ps = log_ps.exp();
+                        kl_b += pt * (log_pt - log_ps);
+                        dcos_row[c] += (ps - pt) * kl_grad_scale;
+                    }
+                    loss_sum += kl_alpha * kl_temp * kl_temp * kl_b;
+                }
+            }
+        }
+
+        // 6. Backward through CosFace matmul
+        matmul_nn(
+            &arena.d_cos[..mb * n_classes],
+            &arena.proto_norm,
+            &mut arena.d_emb_norm[..mb * d],
+            mb,
+            d,
+            n_classes,
+        );
+        arena.d_proto_norm.fill(0.0);
+        matmul_tn_add(
+            &arena.d_cos[..mb * n_classes],
+            &arena.emb_norm[..mb * d],
+            &mut arena.d_proto_norm,
+            n_classes,
+            d,
+            mb,
+        );
+        l2_norm_backward(
+            &arena.d_proto_norm,
+            &arena.proto_norm,
+            &arena.proto_inv_norm,
+            n_classes,
+            d,
+            &mut grads.prototypes,
+            true,
+        );
+
+        // 7. Backward through L2-norm + embed_proj + final RMSNorm
+        l2_norm_backward(
+            &arena.d_emb_norm[..mb * d],
+            &arena.emb_norm[..mb * d],
+            &arena.emb_inv_norm[..mb],
+            mb,
+            d,
+            &mut arena.d_emb_pre[..mb * d],
+            false,
+        );
+
+        if let Some(proj) = &model.embed_proj_w {
+            matmul_nn(
+                &arena.d_emb_pre[..mb * d],
+                proj,
+                &mut arena.d_final_xn[..mb * h],
+                mb,
+                h,
+                d,
+            );
+            if let Some(d_proj) = &mut grads.embed_proj_w {
+                matmul_tn_add(
+                    &arena.d_emb_pre[..mb * d],
+                    &arena.final_xn[..mb * h],
+                    d_proj,
+                    d,
+                    h,
+                    mb,
+                );
+            }
+        } else {
+            arena.d_final_xn[..mb * h].copy_from_slice(&arena.d_emb_pre[..mb * h]);
+        }
+
+        // Backprop into d_tokens (only CLS token has non-zero grad at the top!)
+        arena.d_tokens[..mb * seq * h].fill(0.0);
+        // Temporary buffer for d_final_cls_in: reuse d_tokens_tmp[..mb*h]
+        arena.d_tokens_tmp[..mb * h].fill(0.0);
+        rmsnorm_backward_add(
+            &arena.d_final_xn[..mb * h],
+            &arena.final_cls_in[..mb * h],
+            &model.norm_w,
+            &arena.final_inv_rms[..mb],
+            mb,
+            h,
+            &mut arena.d_tokens_tmp[..mb * h],
+            &mut grads.norm_w,
+        );
+        for b in 0..mb {
+            arena.d_tokens[b * seq * h..b * seq * h + h]
+                .copy_from_slice(&arena.d_tokens_tmp[b * h..(b + 1) * h]);
+        }
+
+        // 8. Transformer blocks backward (reverse order)
+        for li in (0..n_layers).rev() {
+            let layer_w = &model.layers[li];
+            let layer_g = &mut grads.layers[li];
+            let cls_only = arena.layers[li].cls_only;
+
+            if cls_only {
+                // Collect d_cls [mb, h] from d_tokens[b, 0, :]
+                for b in 0..mb {
+                    arena.d_final_xn[b * h..(b + 1) * h]
+                        .copy_from_slice(&arena.d_tokens[b * seq * h..b * seq * h + h]);
+                }
+                // MLP down backward
+                quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
+                let w_down = &arena.wq_buf[..h * ffn];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_final_xn[..mb * h],
+                    w_down,
+                    &mut arena.d_mlp_act[..mb * ffn],
+                    mb,
+                    ffn,
+                    h,
+                );
+                matmul_tn_add(
+                    &arena.d_final_xn[..mb * h],
+                    &la.mlp_act[..mb * ffn],
+                    &mut layer_g.down,
+                    h,
+                    ffn,
+                    mb,
+                );
+
+                // SwiGLU backward
+                swiglu_backward(
+                    &arena.d_mlp_act[..mb * ffn],
+                    &la.gate_up[..mb * 2 * ffn],
+                    mb,
+                    ffn,
+                    &mut arena.d_gate_up[..mb * 2 * ffn],
+                );
+
+                // gate_up backward
+                quantize_dequantize_ste(&layer_w.gate_up, 2 * ffn, h, quant_mode, &mut arena.wq_buf);
+                let w_gu = &arena.wq_buf[..2 * ffn * h];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_gate_up[..mb * 2 * ffn],
+                    w_gu,
+                    &mut arena.d_attn_ctx[..mb * h], // temp for d_xn2
+                    mb,
+                    h,
+                    2 * ffn,
+                );
+                matmul_tn_add(
+                    &arena.d_gate_up[..mb * 2 * ffn],
+                    &la.xn2[..mb * h],
+                    &mut layer_g.gate_up,
+                    2 * ffn,
+                    h,
+                    mb,
+                );
+
+                // RMSNorm 2 backward + residual into d_x_mid (stored in d_final_xn[..mb*h])
+                rmsnorm_backward_add(
+                    &arena.d_attn_ctx[..mb * h],
+                    &la.x_mid[..mb * h],
+                    &layer_w.n2,
+                    &la.inv_rms2[..mb],
+                    mb,
+                    h,
+                    &mut arena.d_final_xn[..mb * h],
+                    &mut layer_g.n2,
+                );
+
+                // Attn out backward
+                quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
+                let w_out = &arena.wq_buf[..h * h];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_final_xn[..mb * h],
+                    w_out,
+                    &mut arena.d_attn_ctx[..mb * h],
+                    mb,
+                    h,
+                    h,
+                );
+                matmul_tn_add(
+                    &arena.d_final_xn[..mb * h],
+                    &la.attn_ctx[..mb * h],
+                    &mut layer_g.out,
+                    h,
+                    h,
+                    mb,
+                );
+
+                // CLS-only attention backward
+                let stride_b = h + seq * 2 * h;
+                arena.d_qkv[..mb * stride_b].fill(0.0);
+                for b in 0..mb {
+                    let qkv_b = &la.qkv[b * stride_b..(b + 1) * stride_b];
+                    let q_buf = &qkv_b[..h];
+                    let kv_buf = &qkv_b[h..];
+                    let dqkv_b = &mut arena.d_qkv[b * stride_b..(b + 1) * stride_b];
+                    let (dq_buf, dkv_buf) = dqkv_b.split_at_mut(h);
+                    let dctx_b = &arena.d_attn_ctx[b * h..(b + 1) * h];
+
+                    for head in 0..nh {
+                        let h_off = head * hd;
+                        let q_h = &q_buf[h_off..h_off + hd];
+                        let dq_h = &mut dq_buf[h_off..h_off + hd];
+                        let dctx_h = &dctx_b[h_off..h_off + hd];
+                        let probs = &la.attn_probs[(b * nh + head) * seq..(b * nh + head + 1) * seq];
+
+                        // d_probs[s] = dot(dctx_h, v_h[s]); d_v_h[s] += probs[s] * dctx_h
+                        let mut dot_pw = 0.0f32;
+                        let mut dp = vec![0.0f32; seq];
+                        for s in 0..seq {
+                            let v_h = &kv_buf[s * 2 * h + h + h_off..s * 2 * h + h + h_off + hd];
+                            let dv_h =
+                                &mut dkv_buf[s * 2 * h + h + h_off..s * 2 * h + h + h_off + hd];
+                            let p = probs[s];
+                            let mut dval = 0.0f32;
+                            for dd in 0..hd {
+                                dval += dctx_h[dd] * v_h[dd];
+                                dv_h[dd] += p * dctx_h[dd];
+                            }
+                            dp[s] = dval;
+                            dot_pw += p * dval;
+                        }
+                        // Softmax backward: d_score[s] = probs[s] * (dp[s] - dot_pw) * attn_scale
+                        for s in 0..seq {
+                            let ds = probs[s] * (dp[s] - dot_pw) * attn_scale;
+                            let k_h = &kv_buf[s * 2 * h + h_off..s * 2 * h + h_off + hd];
+                            let dk_h = &mut dkv_buf[s * 2 * h + h_off..s * 2 * h + h_off + hd];
+                            for dd in 0..hd {
+                                dq_h[dd] += ds * k_h[dd];
+                                dk_h[dd] += ds * q_h[dd];
+                            }
+                        }
+                    }
+                }
+
+                // QKV backward into d_xn1 (in d_tokens_tmp[..mb*seq*h]) and layer_g.qkv
+                quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
+                let w_qkv = &arena.wq_buf[..3 * h * h];
+                let la = &arena.layers[li];
+                arena.d_tokens_tmp[..mb * seq * h].fill(0.0);
+                for b in 0..mb {
+                    let xn1_b = &la.xn1[b * seq * h..(b + 1) * seq * h];
+                    let dqkv_b = &arena.d_qkv[b * stride_b..(b + 1) * stride_b];
+                    let dxn1_b = &mut arena.d_tokens_tmp[b * seq * h..(b + 1) * seq * h];
+                    // Q part on CLS
+                    matmul_nn_add(&dqkv_b[..h], &w_qkv[..h * h], &mut dxn1_b[..h], 1, h, h);
+                    matmul_tn_add(
+                        &dqkv_b[..h],
+                        &xn1_b[..h],
+                        &mut layer_g.qkv[..h * h],
+                        h,
+                        h,
+                        1,
+                    );
+                    // KV part on all seq
+                    matmul_nn_add(
+                        &dqkv_b[h..],
+                        &w_qkv[h * h..3 * h * h],
+                        dxn1_b,
+                        seq,
+                        h,
+                        2 * h,
+                    );
+                    matmul_tn_add(
+                        &dqkv_b[h..],
+                        xn1_b,
+                        &mut layer_g.qkv[h * h..3 * h * h],
+                        2 * h,
+                        h,
+                        seq,
+                    );
+                }
+
+                // Residual from attn + RMSNorm 1 backward into d_tokens
+                arena.d_tokens[..mb * seq * h].fill(0.0);
+                for b in 0..mb {
+                    arena.d_tokens[b * seq * h..b * seq * h + h]
+                        .copy_from_slice(&arena.d_final_xn[b * h..(b + 1) * h]);
+                }
+                rmsnorm_backward_add(
+                    &arena.d_tokens_tmp[..mb * seq * h],
+                    &la.x_in[..mb * seq * h],
+                    &layer_w.n1,
+                    &la.inv_rms1[..mb * seq],
+                    mb * seq,
+                    h,
+                    &mut arena.d_tokens[..mb * seq * h],
+                    &mut layer_g.n1,
+                );
+            } else {
+                // Full-sequence layer backward
+                // MLP down backward
+                quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
+                let w_down = &arena.wq_buf[..h * ffn];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_tokens[..mb * seq * h],
+                    w_down,
+                    &mut arena.d_mlp_act[..mb * seq * ffn],
+                    mb * seq,
+                    ffn,
+                    h,
+                );
+                matmul_tn_add(
+                    &arena.d_tokens[..mb * seq * h],
+                    &la.mlp_act[..mb * seq * ffn],
+                    &mut layer_g.down,
+                    h,
+                    ffn,
+                    mb * seq,
+                );
+
+                // SwiGLU backward
+                swiglu_backward(
+                    &arena.d_mlp_act[..mb * seq * ffn],
+                    &la.gate_up[..mb * seq * 2 * ffn],
+                    mb * seq,
+                    ffn,
+                    &mut arena.d_gate_up[..mb * seq * 2 * ffn],
+                );
+
+                // gate_up backward
+                quantize_dequantize_ste(&layer_w.gate_up, 2 * ffn, h, quant_mode, &mut arena.wq_buf);
+                let w_gu = &arena.wq_buf[..2 * ffn * h];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_gate_up[..mb * seq * 2 * ffn],
+                    w_gu,
+                    &mut arena.d_tokens_tmp[..mb * seq * h], // d_xn2
+                    mb * seq,
+                    h,
+                    2 * ffn,
+                );
+                matmul_tn_add(
+                    &arena.d_gate_up[..mb * seq * 2 * ffn],
+                    &la.xn2[..mb * seq * h],
+                    &mut layer_g.gate_up,
+                    2 * ffn,
+                    h,
+                    mb * seq,
+                );
+
+                // RMSNorm 2 backward + residual into d_tokens (now holds d_x_mid)
+                rmsnorm_backward_add(
+                    &arena.d_tokens_tmp[..mb * seq * h],
+                    &la.x_mid[..mb * seq * h],
+                    &layer_w.n2,
+                    &la.inv_rms2[..mb * seq],
+                    mb * seq,
+                    h,
+                    &mut arena.d_tokens[..mb * seq * h],
+                    &mut layer_g.n2,
+                );
+
+                // Attn out backward
+                quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
+                let w_out = &arena.wq_buf[..h * h];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_tokens[..mb * seq * h],
+                    w_out,
+                    &mut arena.d_attn_ctx[..mb * seq * h],
+                    mb * seq,
+                    h,
+                    h,
+                );
+                matmul_tn_add(
+                    &arena.d_tokens[..mb * seq * h],
+                    &la.attn_ctx[..mb * seq * h],
+                    &mut layer_g.out,
+                    h,
+                    h,
+                    mb * seq,
+                );
+
+                // Full-sequence attention backward
+                arena.d_qkv[..mb * seq * 3 * h].fill(0.0);
+                let mut dp = vec![0.0f32; seq];
+                for b in 0..mb {
+                    let qkv_b = &la.qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                    let dqkv_b = &mut arena.d_qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                    let dctx_b = &arena.d_attn_ctx[b * seq * h..(b + 1) * seq * h];
+                    for head in 0..nh {
+                        let h_off = head * hd;
+                        for qi in 0..seq {
+                            let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
+                            let dctx_h = &dctx_b[qi * h + h_off..qi * h + h_off + hd];
+                            let p_off = ((b * nh + head) * seq + qi) * seq;
+                            let probs = &la.attn_probs[p_off..p_off + seq];
+
+                            let mut dot_pw = 0.0f32;
+                            for ki in 0..seq {
+                                let v_h =
+                                    &qkv_b[ki * 3 * h + 2 * h + h_off..ki * 3 * h + 2 * h + h_off + hd];
+                                let dv_h = &mut dqkv_b
+                                    [ki * 3 * h + 2 * h + h_off..ki * 3 * h + 2 * h + h_off + hd];
+                                let p = probs[ki];
+                                let mut dval = 0.0f32;
+                                for dd in 0..hd {
+                                    dval += dctx_h[dd] * v_h[dd];
+                                    dv_h[dd] += p * dctx_h[dd];
+                                }
+                                dp[ki] = dval;
+                                dot_pw += p * dval;
+                            }
+                            for ki in 0..seq {
+                                let ds = probs[ki] * (dp[ki] - dot_pw) * attn_scale;
+                                let k_h =
+                                    &qkv_b[ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
+                                for dd in 0..hd {
+                                    dqkv_b[qi * 3 * h + h_off + dd] += ds * k_h[dd];
+                                    dqkv_b[ki * 3 * h + h + h_off + dd] += ds * q_h[dd];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // QKV backward into d_xn1 (d_tokens_tmp) and layer_g.qkv
+                quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
+                let w_qkv = &arena.wq_buf[..3 * h * h];
+                let la = &arena.layers[li];
+                matmul_nn(
+                    &arena.d_qkv[..mb * seq * 3 * h],
+                    w_qkv,
+                    &mut arena.d_tokens_tmp[..mb * seq * h],
+                    mb * seq,
+                    h,
+                    3 * h,
+                );
+                matmul_tn_add(
+                    &arena.d_qkv[..mb * seq * 3 * h],
+                    &la.xn1[..mb * seq * h],
+                    &mut layer_g.qkv,
+                    3 * h,
+                    h,
+                    mb * seq,
+                );
+
+                // RMSNorm 1 backward + residual into d_tokens
+                rmsnorm_backward_add(
+                    &arena.d_tokens_tmp[..mb * seq * h],
+                    &la.x_in[..mb * seq * h],
+                    &layer_w.n1,
+                    &la.inv_rms1[..mb * seq],
+                    mb * seq,
+                    h,
+                    &mut arena.d_tokens[..mb * seq * h],
+                    &mut layer_g.n1,
+                );
+            }
+        }
+
+        // 9. Backward through pos_emb, cls_tok, patch_embed_w
+        let d_tok = &arena.d_tokens[..mb * seq * h];
+        for b in 0..mb {
+            let dt_b = &d_tok[b * seq * h..(b + 1) * seq * h];
+            for i in 0..seq * h {
+                grads.pos_emb[i] += dt_b[i];
+            }
+            for j in 0..h {
+                grads.cls_tok[j] += dt_b[j];
+            }
+            // Copy patch token grads contiguously into d_tokens_tmp[b * n_patches * h..]
+            arena.d_tokens_tmp[b * n_patches * h..(b + 1) * n_patches * h]
+                .copy_from_slice(&dt_b[h..seq * h]);
+        }
+        matmul_tn_add(
+            &arena.d_tokens_tmp[..mb * n_patches * h],
+            &arena.patches[..mb * n_patches * patch_dim],
+            &mut grads.patch_embed_w,
+            h,
+            patch_dim,
+            mb * n_patches,
+        );
+
+        (loss_sum, correct)
+    }
+
+    /// Execute one full training step on an in-memory batch `(images, labels)` using micro-batching.
+    pub fn train_step_batch(
+        &mut self,
+        images: &[f32],
+        labels: &[u32],
+        teacher_logits: Option<&[f32]>,
+    ) -> StepMetrics {
+        let t0 = Instant::now();
+        let total_b = labels.len();
+        let img_area = self.model.config.img_size * self.model.config.img_size;
+        let mb_cap = self.arena.mb;
+        let n_classes = self.model.n_classes;
+
+        let lr = self.cfg.lr_at(self.step);
+        let margin = self.cfg.margin_at(self.step);
+
+        self.grads.zero_in_place();
+
+        let mut total_loss = 0.0f32;
+        let mut total_correct = 0usize;
+        let mut start = 0usize;
+        while start < total_b {
+            let end = (start + mb_cap).min(total_b);
+            let t_slice = teacher_logits
+                .map(|t| &t[start * n_classes..end * n_classes]);
+            let (l_sum, corr) = Self::forward_backward_microbatch(
+                &self.model,
+                &mut self.arena,
+                &mut self.grads,
+                &images[start * img_area..end * img_area],
+                &labels[start..end],
+                t_slice,
+                total_b,
+                self.cfg.cos_scale,
+                margin,
+                self.cfg.quant_mode,
+                self.cfg.kl_temp,
+                self.cfg.kl_alpha,
+            );
+            total_loss += l_sum;
+            total_correct += corr;
+            start = end;
+        }
+
+        self.optim.update(
+            &mut self.model,
+            &mut self.grads,
+            lr,
+            self.cfg.weight_decay,
+            self.cfg.beta1,
+            self.cfg.beta2,
+            self.cfg.adam_eps,
+            self.cfg.grad_clip,
+        );
+
+        self.step += 1;
+        let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+        StepMetrics {
+            step: self.step,
+            loss: total_loss / total_b as f32,
+            acc: total_correct as f32 / total_b as f32,
+            lr,
+            margin,
+            samples_per_sec: total_b as f64 / elapsed,
+            rss_mb: current_rss_mb(),
+        }
+    }
+
+    /// Stream one on-the-fly batch from `ocr-render::BatchStreamer` and run a training step.
+    pub fn train_step_stream(&mut self, streamer: &BatchStreamer, chars: &[char]) -> StepMetrics {
+        let seed = self
+            .cfg
+            .seed
+            .wrapping_add((self.step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (pixels, labels) = streamer.render_batch(chars, self.cfg.batch_size, seed);
+        self.train_step_batch(&pixels, &labels, None)
+    }
+}

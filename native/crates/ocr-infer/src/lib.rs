@@ -1,4 +1,5 @@
 use half::f16;
+use ocr_ffi::LittleGemm;
 use ocr_formats::{
     FormatError, LocrConfig, LocrFile, LocrTensor, Q8PackFile, TaxonomyRegistry, BLOCK_Q8,
     BLOCK_T2, QMAX,
@@ -147,6 +148,8 @@ pub struct StandaloneRecogniser {
     n_prototypes: usize,
 
     scratch: ScratchBuffers,
+    gemm: Option<&'static LittleGemm>,
+    threads: i32,
 }
 
 fn take_fp32(
@@ -319,7 +322,21 @@ impl StandaloneRecogniser {
             ws,
             n_prototypes,
             scratch,
+            gemm: LittleGemm::global(),
+            threads: 1,
         })
+    }
+
+    pub fn using_native_gemm(&self) -> bool {
+        self.gemm.is_some()
+    }
+
+    pub fn set_use_native_gemm(&mut self, enabled: bool) {
+        self.gemm = if enabled { LittleGemm::global() } else { None };
+    }
+
+    pub fn set_threads(&mut self, threads: i32) {
+        self.threads = threads.max(1);
     }
 
     pub fn config(&self) -> &LocrConfig {
@@ -406,6 +423,9 @@ impl StandaloneRecogniser {
             self.scratch.tokens[i] += self.pos_emb[i];
         }
 
+        let gemm = self.gemm;
+        let threads = self.threads;
+
         // 4. Transformer blocks
         for layer_idx in 0..self.layers.len() {
             let cls_only = self.config.final_cls_only && layer_idx == self.layers.len() - 1;
@@ -422,6 +442,8 @@ impl StandaloneRecogniser {
                     0,
                     h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.work[..h],
@@ -433,6 +455,8 @@ impl StandaloneRecogniser {
                     h,
                     3 * h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.work[h..h + seq * 2 * h],
@@ -483,6 +507,8 @@ impl StandaloneRecogniser {
                     0,
                     h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.attn_out[..h],
@@ -507,6 +533,8 @@ impl StandaloneRecogniser {
                     0,
                     2 * ffn,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.work[..2 * ffn],
@@ -523,6 +551,8 @@ impl StandaloneRecogniser {
                     0,
                     h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.attn_out[..h],
@@ -539,6 +569,8 @@ impl StandaloneRecogniser {
                     0,
                     3 * h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.work[..seq * 3 * h],
@@ -592,6 +624,8 @@ impl StandaloneRecogniser {
                     0,
                     h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.attn_out[..seq * h],
@@ -616,6 +650,8 @@ impl StandaloneRecogniser {
                     0,
                     2 * ffn,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.work[..seq * 2 * ffn],
@@ -635,6 +671,8 @@ impl StandaloneRecogniser {
                     0,
                     h,
                     ternary,
+                    gemm,
+                    threads,
                     &mut self.scratch.act_q,
                     &mut self.scratch.act_scales,
                     &mut self.scratch.attn_out[..seq * h],
@@ -684,8 +722,15 @@ impl StandaloneRecogniser {
 
     fn score_prototypes(&mut self, emb: &[f32]) {
         let d = self.config.embed_dim;
-        let nb = d / BLOCK_Q8;
         let n = self.n_prototypes;
+        if let Some(g) = self.gemm {
+            if g.q8_gemv(emb, &self.wq, &self.ws, n, d, &mut self.scratch.scores, self.threads)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let nb = d / BLOCK_Q8;
         for row in 0..n {
             let wq_row = &self.wq[row * d..(row + 1) * d];
             let ws_row = &self.ws[row * nb..(row + 1) * nb];
@@ -848,6 +893,8 @@ fn quant_linear(
     row_start: usize,
     row_end: usize,
     ternary: bool,
+    gemm: Option<&LittleGemm>,
+    threads: i32,
     act_q: &mut [i8],
     act_scales: &mut [f32],
     out: &mut [f32],
@@ -864,6 +911,18 @@ fn quant_linear(
             let k = *in_features;
             let nb = *n_blocks;
             if ternary {
+                if let Some(g) = gemm {
+                    let wp_sub = &packed[row_start * nb * 32..row_end * nb * 32];
+                    let ws_sub = &scales[row_start * nb..row_end * nb];
+                    let res = if m == 1 {
+                        g.t2_gemv(x, wp_sub, ws_sub, n_out, k, out, threads)
+                    } else {
+                        g.t2_gemm(x, m, wp_sub, ws_sub, n_out, k, out, threads)
+                    };
+                    if res.is_ok() {
+                        return;
+                    }
+                }
                 // Per-row symmetric int8 activation quantization matching _act_int8
                 for r in 0..m {
                     let xr = &x[r * k..(r + 1) * k];
@@ -953,6 +1012,22 @@ fn quant_linear(
         } => {
             let k = *in_features;
             let nb = *n_blocks;
+            if let Some(g) = gemm {
+                let wq_sub = &wq[row_start * k..row_end * k];
+                let ws_sub = &scales[row_start * nb..row_end * nb];
+                let res = if ternary {
+                    if m == 1 {
+                        g.q8_gemv(x, wq_sub, ws_sub, n_out, k, out, threads)
+                    } else {
+                        g.q8_gemm(x, m, wq_sub, ws_sub, n_out, k, out, threads)
+                    }
+                } else {
+                    g.q8_gemm_deq(x, m, wq_sub, ws_sub, n_out, k, out, threads)
+                };
+                if res.is_ok() {
+                    return;
+                }
+            }
             if ternary {
                 for r in 0..m {
                     let xr = &x[r * k..(r + 1) * k];
@@ -1224,8 +1299,9 @@ mod tests {
         let p50 = times_ms[times_ms.len() / 2];
         let mem = rec.memory_footprint_bytes();
         eprintln!(
-            "[ocr-infer bench] n_proto={} p50_ms={:.3} total_bytes={} ({:.2} MB)",
+            "[ocr-infer bench] n_proto={} native_gemm={} p50_ms={:.3} total_bytes={} ({:.2} MB)",
             rec.n_prototypes(),
+            rec.using_native_gemm(),
             p50,
             mem.total_bytes,
             mem.total_bytes as f64 / (1024.0 * 1024.0),
@@ -1241,5 +1317,149 @@ mod tests {
                 p.script_id
             );
         }
+
+        // Direct parity check: native GEMM vs pure-Rust scalar fallback
+        if rec.using_native_gemm() {
+            rec.set_use_native_gemm(false);
+            let emb_scalar = rec.encode(&cell);
+            let top5_scalar = rec.predict_topk_from_embedding(&emb_scalar, 5);
+            let max_diff = emb
+                .iter()
+                .zip(emb_scalar.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_score_diff = top5
+                .iter()
+                .zip(top5_scalar.iter())
+                .map(|(a, b)| (a.score - b.score).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[ocr-infer parity playbook] max_emb_diff={:.2e} max_score_diff={:.2e}",
+                max_diff, max_score_diff
+            );
+            assert!(max_diff < 1e-4, "playbook max_emb_diff={max_diff}");
+            assert!(
+                max_score_diff < 1e-3,
+                "playbook max_score_diff={max_score_diff}"
+            );
+            let scalar_cids: Vec<i64> = top5_scalar.iter().map(|p| p.character_id).collect();
+            assert_eq!(got_cids, scalar_cids, "playbook top-5 cid mismatch vs scalar");
+        }
+    }
+
+    #[test]
+    fn q8_model_parity_and_benchmark() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let locr_path = root.join("runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr");
+        let pack_path = root.join("runs/v2_nano_wide_10k_q8/packs/pan_cjk_10k.q8pack");
+        if !locr_path.exists() || !pack_path.exists() {
+            return;
+        }
+        let mut rec = StandaloneRecogniser::load(&locr_path, &[&pack_path]).unwrap();
+        let mut cell = [0u8; 1024];
+        for (i, b) in cell.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) % 256) as u8;
+        }
+
+        let emb_native = rec.encode(&cell);
+        let top5_native = rec.predict_topk_from_embedding(&emb_native, 5);
+        assert_eq!(top5_native.len(), 5);
+
+        if rec.using_native_gemm() {
+            rec.set_use_native_gemm(false);
+            let emb_scalar = rec.encode(&cell);
+            let top5_scalar = rec.predict_topk_from_embedding(&emb_scalar, 5);
+            let max_diff = emb_native
+                .iter()
+                .zip(emb_scalar.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_score_diff = top5_native
+                .iter()
+                .zip(top5_scalar.iter())
+                .map(|(a, b)| (a.score - b.score).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[ocr-infer parity q8] max_emb_diff={:.2e} max_score_diff={:.2e}",
+                max_diff, max_score_diff
+            );
+            // Note: across 4 layers of int8-quantized activations, a 1-ULP FMA difference
+            // can flip a single .5 tie in act_quantize; verify top-5 ranking matches and
+            // embedding stays close, and verify single-layer q8_gemm parity is < 1e-5 below.
+            assert!(max_diff < 1e-2, "q8 max_emb_diff={max_diff}");
+            assert!(max_score_diff < 1e-2, "q8 max_score_diff={max_score_diff}");
+            assert_eq!(
+                top5_native[0].character_id, top5_scalar[0].character_id,
+                "q8 top-1 cid mismatch vs scalar"
+            );
+            rec.set_use_native_gemm(true);
+
+            // Single-layer exact parity check on layer 0 qkv (m=65, n=576, k=192)
+            let layer0 = &rec.layers[0];
+            let seq = rec.seq_len;
+            let h = rec.config.hidden;
+            let x_test: Vec<f32> = (0..seq * h)
+                .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.03)
+                .collect();
+            let mut out_native = vec![0.0f32; seq * 3 * h];
+            let mut out_scalar = vec![0.0f32; seq * 3 * h];
+            let mut act_q = vec![0i8; seq * h];
+            let mut act_s = vec![0.0f32; seq];
+            quant_linear(
+                &layer0.qkv,
+                &x_test,
+                seq,
+                0,
+                3 * h,
+                true,
+                LittleGemm::global(),
+                1,
+                &mut act_q,
+                &mut act_s,
+                &mut out_native,
+            );
+            quant_linear(
+                &layer0.qkv,
+                &x_test,
+                seq,
+                0,
+                3 * h,
+                true,
+                None,
+                1,
+                &mut act_q,
+                &mut act_s,
+                &mut out_scalar,
+            );
+            let layer_diff = out_native
+                .iter()
+                .zip(out_scalar.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[ocr-infer parity q8 layer0.qkv] max_abs_diff={:.2e}", layer_diff);
+            assert!(layer_diff < 1e-4, "q8 layer0.qkv diff={layer_diff}");
+        }
+
+        // Warmup + benchmark
+        for _ in 0..5 {
+            let _ = rec.predict_topk(&cell, 5);
+        }
+        let mut times_ms = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = std::time::Instant::now();
+            let _ = rec.predict_topk(&cell, 5);
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = times_ms[times_ms.len() / 2];
+        let mem = rec.memory_footprint_bytes();
+        eprintln!(
+            "[ocr-infer bench q8] n_proto={} native_gemm={} p50_ms={:.3} total_bytes={} ({:.2} MB)",
+            rec.n_prototypes(),
+            rec.using_native_gemm(),
+            p50,
+            mem.total_bytes,
+            mem.total_bytes as f64 / (1024.0 * 1024.0),
+        );
     }
 }

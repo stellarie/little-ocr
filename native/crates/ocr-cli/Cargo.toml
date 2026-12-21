@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "ocr-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Single native CLI binary (train, bench, export) for little-ocr"
+
+[[bin]]
+name = "little-ocr"
+path = "src/main.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ocr-formats = { path = "../ocr-formats" }
+ocr-infer = { path = "../ocr-infer" }
+ocr-render = { path = "../ocr-render" }
+ocr-train = { path = "../ocr-train" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

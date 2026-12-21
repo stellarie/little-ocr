@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/ocr-ffi",
     "crates/ocr-formats",
     "crates/ocr-infer",
 ]

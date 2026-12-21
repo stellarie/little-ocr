@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 half.workspace = true
+ocr-ffi = { path = "../ocr-ffi" }
 ocr-formats = { path = "../ocr-formats" }
