@@ -28,6 +28,8 @@ pub struct Trainer {
     pub arena: TrainArena,
     pub cfg: TrainConfig,
     pub step: usize,
+    pub ema_shadow: Option<Vec<f32>>,
+    pub quant_frozen: bool,
 }
 
 impl Trainer {
@@ -36,6 +38,11 @@ impl Trainer {
         let grads = ModelGrads::zeros_like(&model);
         let optim = AdamW::new(&model);
         let arena = TrainArena::new(&model, mb);
+        let ema_shadow = if cfg.ema_decay > 0.0 {
+            Some(model.flat_weights())
+        } else {
+            None
+        };
         Self {
             model,
             grads,
@@ -43,6 +50,15 @@ impl Trainer {
             arena,
             cfg,
             step: 0,
+            ema_shadow,
+            quant_frozen: false,
+        }
+    }
+
+    /// Apply EMA shadow weights to `self.model` (no-op if EMA is disabled).
+    pub fn apply_ema(&mut self) {
+        if let Some(ref shadow) = self.ema_shadow {
+            self.model.load_flat_weights(shadow);
         }
     }
 
@@ -1433,6 +1449,17 @@ impl Trainer {
         let lr = self.cfg.lr_at(self.step);
         let margin = self.cfg.margin_at(self.step);
 
+        if !self.quant_frozen {
+            if let Some(freeze_start) = self.cfg.freeze_start_step() {
+                if self.step >= freeze_start {
+                    if let Some(ref shadow) = self.ema_shadow {
+                        self.model.load_quant_linear_weights(shadow);
+                    }
+                    self.quant_frozen = true;
+                }
+            }
+        }
+
         self.grads.zero_in_place();
 
         let mut total_loss = 0.0f32;
@@ -1484,7 +1511,13 @@ impl Trainer {
             self.cfg.beta2,
             self.cfg.adam_eps,
             self.cfg.grad_clip,
+            self.quant_frozen,
         );
+
+        if let Some(ref mut shadow) = self.ema_shadow {
+            self.model
+                .update_ema_shadow(shadow, self.cfg.ema_decay, self.quant_frozen);
+        }
 
         self.step += 1;
         let elapsed = t0.elapsed().as_secs_f64().max(1e-9);

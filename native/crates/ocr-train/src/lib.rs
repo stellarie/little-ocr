@@ -17,6 +17,9 @@ mod tests {
     use super::*;
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
+    use std::sync::Mutex;
+
+    static DEVICE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Helper: compute scalar loss on a fixed batch without updating weights.
     fn eval_loss_only(
@@ -168,6 +171,7 @@ mod tests {
         let locr_cfg = preset_config("nano", QuantMode::Q8);
         let model = TrainableModel::from_random(locr_cfg.clone(), n_classes, 42);
 
+        let _dev_guard = DEVICE_TEST_LOCK.lock().unwrap();
         let prev_dev = compute_device();
         set_compute_device(ComputeDevice::Cpu);
         let train_cfg = TrainConfig {
@@ -264,5 +268,111 @@ mod tests {
         assert_eq!(pack.entries[1].script_id, "ascii");
         assert_eq!(pack.entries[2].script_id, "jp");
         assert_eq!(pack.entries[3].script_id, "jp");
+    }
+
+    #[test]
+    fn ema_and_freeze_quant_frac_freezes_quant_linears_and_reduces_loss() {
+        let mut locr_cfg = preset_config("tiny", QuantMode::Q8);
+        locr_cfg.embed_dim = 24; // exercise embed_proj_w too
+        let n_classes = 8usize;
+        let model = TrainableModel::from_random(locr_cfg, n_classes, 777);
+
+        let _dev_guard = DEVICE_TEST_LOCK.lock().unwrap();
+        let prev_dev = compute_device();
+        set_compute_device(ComputeDevice::Cpu);
+        let total_steps = 40usize;
+        let freeze_quant_frac = 0.5f32;
+        let freeze_start = ((1.0 - freeze_quant_frac) * total_steps as f32) as usize; // 20
+
+        let train_cfg = TrainConfig {
+            batch_size: n_classes,
+            micro_batch: 4,
+            total_steps,
+            warmup_steps: 2,
+            lr: 5e-3,
+            min_lr: 1e-3,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            cos_scale: 16.0,
+            margin_start: 0.0,
+            margin_end: 0.0,
+            quant_mode: QuantMode::Q8,
+            ema_decay: 0.9,
+            freeze_quant_frac,
+            seed: 777,
+            ..Default::default()
+        };
+
+        let mut trainer = Trainer::new(model, train_cfg);
+
+        // Build 8 distinct deterministic 32x32 patterns
+        let mut images = vec![-1.0f32; n_classes * 32 * 32];
+        let mut labels = Vec::with_capacity(n_classes);
+        for c in 0..n_classes {
+            labels.push(c as u32);
+            let r0 = (c / 4) * 12 + 4;
+            let c0 = (c % 4) * 7 + 2;
+            for dr in 0..6 {
+                for dc in 0..6 {
+                    images[c * 1024 + (r0 + dr) * 32 + (c0 + dc)] = 1.0;
+                }
+            }
+        }
+
+        let init_qkv = trainer.model.layers[0].qkv.clone();
+
+        // Phase 1: unfrozen steps [0..freeze_start)
+        for _ in 0..freeze_start {
+            let _ = trainer.train_step_batch(&images, &labels, None);
+            assert!(!trainer.quant_frozen, "should not freeze before freeze_start");
+        }
+        assert_ne!(
+            trainer.model.layers[0].qkv, init_qkv,
+            "quant linears should update during unfrozen phase"
+        );
+
+        // First frozen step: snaps quant linears to EMA shadow and freezes them
+        let first_frozen_metrics = trainer.train_step_batch(&images, &labels, None);
+        assert!(trainer.quant_frozen, "should freeze at freeze_start");
+
+        let frozen_qkv: Vec<Vec<f32>> = trainer.model.layers.iter().map(|l| l.qkv.clone()).collect();
+        let frozen_out: Vec<Vec<f32>> = trainer.model.layers.iter().map(|l| l.out.clone()).collect();
+        let frozen_gu: Vec<Vec<f32>> = trainer.model.layers.iter().map(|l| l.gate_up.clone()).collect();
+        let frozen_down: Vec<Vec<f32>> = trainer.model.layers.iter().map(|l| l.down.clone()).collect();
+        let pre_polish_norm = trainer.model.norm_w.clone();
+        let pre_polish_proto = trainer.model.prototypes.clone();
+
+        // Remaining frozen steps
+        let mut last_metrics = first_frozen_metrics;
+        for _ in (freeze_start + 1)..total_steps {
+            last_metrics = trainer.train_step_batch(&images, &labels, None);
+            for (li, l) in trainer.model.layers.iter().enumerate() {
+                assert_eq!(l.qkv, frozen_qkv[li], "layer {li} qkv mutated while frozen");
+                assert_eq!(l.out, frozen_out[li], "layer {li} out mutated while frozen");
+                assert_eq!(l.gate_up, frozen_gu[li], "layer {li} gate_up mutated while frozen");
+                assert_eq!(l.down, frozen_down[li], "layer {li} down mutated while frozen");
+            }
+        }
+
+        // Non-quantized params must have continued polishing, and loss must decrease
+        assert_ne!(trainer.model.norm_w, pre_polish_norm, "norm_w should keep polishing");
+        assert_ne!(trainer.model.prototypes, pre_polish_proto, "prototypes should keep polishing");
+        assert!(
+            last_metrics.loss < first_frozen_metrics.loss,
+            "expected loss to decrease during frozen polish phase: {} -> {}",
+            first_frozen_metrics.loss,
+            last_metrics.loss
+        );
+
+        // Applying EMA shadow must preserve frozen quant linears bit-exact
+        trainer.apply_ema();
+        for (li, l) in trainer.model.layers.iter().enumerate() {
+            assert_eq!(l.qkv, frozen_qkv[li], "apply_ema altered frozen layer {li} qkv");
+            assert_eq!(l.out, frozen_out[li], "apply_ema altered frozen layer {li} out");
+            assert_eq!(l.gate_up, frozen_gu[li], "apply_ema altered frozen layer {li} gate_up");
+            assert_eq!(l.down, frozen_down[li], "apply_ema altered frozen layer {li} down");
+        }
+
+        set_compute_device(prev_dev);
     }
 }

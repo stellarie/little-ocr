@@ -76,6 +76,8 @@ pub struct TrainConfig {
     pub kl_alpha: f32,
     pub cos_weight: f32,
     pub label_smoothing: f32,
+    pub ema_decay: f32,
+    pub freeze_quant_frac: f32,
     pub seed: u64,
 }
 
@@ -101,6 +103,8 @@ impl Default for TrainConfig {
             kl_alpha: 0.0,
             cos_weight: 0.0,
             label_smoothing: 0.0,
+            ema_decay: 0.0,
+            freeze_quant_frac: 0.0,
             seed: 42,
         }
     }
@@ -129,5 +133,15 @@ impl TrainConfig {
         }
         let progress = (step as f32 / (self.total_steps - 1) as f32).clamp(0.0, 1.0);
         self.margin_start + (self.margin_end - self.margin_start) * progress
+    }
+
+    /// Step index at which quantized linear weights freeze (if `freeze_quant_frac > 0.0`).
+    pub fn freeze_start_step(&self) -> Option<usize> {
+        if self.freeze_quant_frac > 0.0 && self.total_steps > 0 {
+            let frac = self.freeze_quant_frac.clamp(0.0, 1.0);
+            Some(((1.0 - frac) * self.total_steps as f32) as usize)
+        } else {
+            None
+        }
     }
 }

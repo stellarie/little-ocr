@@ -41,6 +41,8 @@ fn usage() {
          \t--kl-weight <F32>    KL loss weight (default: 0.35 when teacher set, else 0.0)\n\
          \t--cos-weight <F32>   Cosine embedding distillation weight (default: 0.5 when teacher set)\n\
          \t--label-smoothing <F> Label smoothing epsilon (default: 0.0)\n\
+         \t--ema-decay <F32>    EMA shadow weight decay (default: 0.0 = disabled)\n\
+         \t--freeze-quant-frac <F> Fraction of final steps to freeze quant linears (default: 0.0)\n\
          \t--log-every <N>      Log interval (default: 10)\n\
          \t--out-locr <PATH>    Output .locr path\n\
          \t--out-q8pack <PATH>  Output .q8pack path\n"
@@ -170,6 +172,16 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
                 cfg.label_smoothing = next_arg(args, &mut i, "--label-smoothing")?
                     .parse()
                     .map_err(|_| "Invalid --label-smoothing")?
+            }
+            "--ema-decay" => {
+                cfg.ema_decay = next_arg(args, &mut i, "--ema-decay")?
+                    .parse()
+                    .map_err(|_| "Invalid --ema-decay")?
+            }
+            "--freeze-quant-frac" => {
+                cfg.freeze_quant_frac = next_arg(args, &mut i, "--freeze-quant-frac")?
+                    .parse()
+                    .map_err(|_| "Invalid --freeze-quant-frac")?
             }
             "--log-every" => {
                 log_every = next_arg(args, &mut i, "--log-every")?
@@ -339,6 +351,11 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     }
 
     println!("Peak RSS: {:.2} MB", peak_rss_mb());
+
+    if cfg.ema_decay > 0.0 {
+        trainer.apply_ema();
+        println!("Applied EMA shadow weights (decay={})", cfg.ema_decay);
+    }
 
     if let Some(path) = out_locr {
         let locr = trainer.model.export_locr(cfg.quant_mode);

@@ -408,26 +408,87 @@ impl TrainableModel {
         }
     }
 
-    /// Iterate over all mutable parameter slices paired with weight-decay flag.
-    pub fn iter_params_mut(&mut self) -> Vec<(&mut [f32], bool)> {
-        let mut v: Vec<(&mut [f32], bool)> = Vec::new();
-        v.push((&mut self.patch_embed_w, true));
-        v.push((&mut self.cls_tok, false));
-        v.push((&mut self.pos_emb, false));
+    /// Iterate over all mutable parameter slices paired with `(use_weight_decay, is_quant_linear)`.
+    pub fn iter_params_mut(&mut self) -> Vec<(&mut [f32], bool, bool)> {
+        let mut v: Vec<(&mut [f32], bool, bool)> = Vec::new();
+        v.push((&mut self.patch_embed_w, true, false));
+        v.push((&mut self.cls_tok, false, false));
+        v.push((&mut self.pos_emb, false, false));
         for l in &mut self.layers {
-            v.push((&mut l.n1, false));
-            v.push((&mut l.n2, false));
-            v.push((&mut l.qkv, true));
-            v.push((&mut l.out, true));
-            v.push((&mut l.gate_up, true));
-            v.push((&mut l.down, true));
+            v.push((&mut l.n1, false, false));
+            v.push((&mut l.n2, false, false));
+            v.push((&mut l.qkv, true, true));
+            v.push((&mut l.out, true, true));
+            v.push((&mut l.gate_up, true, true));
+            v.push((&mut l.down, true, true));
         }
-        v.push((&mut self.norm_w, false));
+        v.push((&mut self.norm_w, false, false));
         if let Some(p) = &mut self.embed_proj_w {
-            v.push((p, true));
+            v.push((p, true, false));
         }
-        v.push((&mut self.prototypes, true));
+        v.push((&mut self.prototypes, true, false));
         v
+    }
+
+    /// Copy all parameter values into a flat `Vec<f32>` matching `iter_params_mut` order.
+    pub fn flat_weights(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.param_count());
+        out.extend_from_slice(&self.patch_embed_w);
+        out.extend_from_slice(&self.cls_tok);
+        out.extend_from_slice(&self.pos_emb);
+        for l in &self.layers {
+            out.extend_from_slice(&l.n1);
+            out.extend_from_slice(&l.n2);
+            out.extend_from_slice(&l.qkv);
+            out.extend_from_slice(&l.out);
+            out.extend_from_slice(&l.gate_up);
+            out.extend_from_slice(&l.down);
+        }
+        out.extend_from_slice(&self.norm_w);
+        if let Some(p) = &self.embed_proj_w {
+            out.extend_from_slice(p);
+        }
+        out.extend_from_slice(&self.prototypes);
+        out
+    }
+
+    /// Update a flat EMA shadow buffer in place: `shadow = d * shadow + (1 - d) * w`.
+    /// When `skip_quant_linear` is true, quantized linear slices are left untouched.
+    pub fn update_ema_shadow(&mut self, shadow: &mut [f32], decay: f32, skip_quant_linear: bool) {
+        let one_minus = 1.0 - decay;
+        let mut offset = 0usize;
+        for (p_slice, _use_wd, is_quant) in self.iter_params_mut() {
+            let len = p_slice.len();
+            if !(skip_quant_linear && is_quant) {
+                let s_slice = &mut shadow[offset..offset + len];
+                for i in 0..len {
+                    s_slice[i] = decay * s_slice[i] + one_minus * p_slice[i];
+                }
+            }
+            offset += len;
+        }
+    }
+
+    /// Copy all weights from a flat EMA shadow buffer into the model.
+    pub fn load_flat_weights(&mut self, shadow: &[f32]) {
+        let mut offset = 0usize;
+        for (p_slice, _use_wd, _is_quant) in self.iter_params_mut() {
+            let len = p_slice.len();
+            p_slice.copy_from_slice(&shadow[offset..offset + len]);
+            offset += len;
+        }
+    }
+
+    /// Copy only quantized linear weights (`qkv`, `out`, `gate_up`, `down`) from a flat EMA shadow buffer.
+    pub fn load_quant_linear_weights(&mut self, shadow: &[f32]) {
+        let mut offset = 0usize;
+        for (p_slice, _use_wd, is_quant) in self.iter_params_mut() {
+            let len = p_slice.len();
+            if is_quant {
+                p_slice.copy_from_slice(&shadow[offset..offset + len]);
+            }
+            offset += len;
+        }
     }
 }
 
@@ -520,6 +581,15 @@ impl ModelGrads {
         ss.sqrt() as f32
     }
 
+    pub fn zero_quant_linears(&mut self) {
+        for l in &mut self.layers {
+            l.qkv.fill(0.0);
+            l.out.fill(0.0);
+            l.gate_up.fill(0.0);
+            l.down.fill(0.0);
+        }
+    }
+
     pub fn scale(&mut self, factor: f32) {
         for g in self.iter_grads_mut() {
             for v in g.iter_mut() {
@@ -550,6 +620,7 @@ impl AdamW {
         (self.m.len() + self.v.len()) * 4
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         model: &mut TrainableModel,
@@ -560,7 +631,11 @@ impl AdamW {
         beta2: f32,
         eps: f32,
         grad_clip: f32,
+        freeze_quant: bool,
     ) {
+        if freeze_quant {
+            grads.zero_quant_linears();
+        }
         if grad_clip > 0.0 {
             let norm = grads.global_l2_norm();
             if norm > grad_clip && norm.is_finite() {
@@ -579,19 +654,21 @@ impl AdamW {
         let mut grad_slices = grads.iter_grads_mut();
         let mut offset = 0usize;
 
-        for ((p_slice, use_wd), g_slice) in params.iter_mut().zip(grad_slices.iter_mut()) {
+        for ((p_slice, use_wd, is_quant), g_slice) in params.iter_mut().zip(grad_slices.iter_mut()) {
             let len = p_slice.len();
-            let m_slice = &mut self.m[offset..offset + len];
-            let v_slice = &mut self.v[offset..offset + len];
-            let wd_mult = if *use_wd { 1.0 - lr * weight_decay } else { 1.0 };
-            for i in 0..len {
-                let g = g_slice[i];
-                let mi = beta1 * m_slice[i] + (1.0 - beta1) * g;
-                let vi = beta2 * v_slice[i] + (1.0 - beta2) * g * g;
-                m_slice[i] = mi;
-                v_slice[i] = vi;
-                let p = p_slice[i] * wd_mult;
-                p_slice[i] = p - step_size * mi / (vi.sqrt() * inv_bc2_sqrt + eps);
+            if !(freeze_quant && *is_quant) {
+                let m_slice = &mut self.m[offset..offset + len];
+                let v_slice = &mut self.v[offset..offset + len];
+                let wd_mult = if *use_wd { 1.0 - lr * weight_decay } else { 1.0 };
+                for i in 0..len {
+                    let g = g_slice[i];
+                    let mi = beta1 * m_slice[i] + (1.0 - beta1) * g;
+                    let vi = beta2 * v_slice[i] + (1.0 - beta2) * g * g;
+                    m_slice[i] = mi;
+                    v_slice[i] = vi;
+                    let p = p_slice[i] * wd_mult;
+                    p_slice[i] = p - step_size * mi / (vi.sqrt() * inv_bc2_sqrt + eps);
+                }
             }
             offset += len;
         }
