@@ -1,5 +1,5 @@
 use crate::compositor::{render_glyph_u8, AugmentConfig, GrayBackground};
-use fontdue::{Font, FontSettings};
+use ab_glyph::{Font, FontVec};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -10,16 +10,32 @@ use std::sync::Arc;
 /// Collection of parsed fonts shared lock-free across Rayon worker threads.
 #[derive(Clone)]
 pub struct FontBank {
-    fonts: Vec<Arc<Font>>,
+    fonts: Vec<Arc<FontVec>>,
 }
 
 impl FontBank {
-    /// Load all `.ttf` and `.otf` fonts from `dir` (sorted deterministically by filename).
+    /// Default maximum number of fonts loaded by `from_dir`.
+    pub const DEFAULT_MAX_FONTS: usize = 8;
+    /// Default total raw TTF/OTF byte budget (10 MB) loaded by `from_dir`.
+    pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+    /// Load up to `DEFAULT_MAX_FONTS` diverse fonts within `DEFAULT_MAX_BYTES` from `dir`.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::from_dir_limited(dir, Self::DEFAULT_MAX_FONTS, Self::DEFAULT_MAX_BYTES)
+    }
+
+    /// Load up to `max_fonts` `.ttf`/`.otf` fonts from `dir` within a `max_bytes` raw-file budget.
+    /// Prioritizes diverse CJK regular faces over redundant bold/heavy variants and loads
+    /// sequentially to keep peak RSS low.
+    pub fn from_dir_limited(
+        dir: impl AsRef<Path>,
+        max_fonts: usize,
+        max_bytes: usize,
+    ) -> Result<Self, String> {
         let dir = dir.as_ref();
         let entries = fs::read_dir(dir)
             .map_err(|e| format!("failed to read font dir {}: {e}", dir.display()))?;
-        let mut paths: Vec<PathBuf> = entries
+        let mut candidates: Vec<(usize, u64, PathBuf)> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
                 p.is_file()
@@ -28,18 +44,57 @@ impl FontBank {
                         .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf"))
                         .unwrap_or(false)
             })
-            .collect();
-        paths.sort();
-
-        let fonts: Vec<Arc<Font>> = paths
-            .par_iter()
-            .filter_map(|p| {
-                let bytes = fs::read(p).ok()?;
-                Font::from_bytes(bytes, FontSettings::default())
-                    .ok()
-                    .map(Arc::new)
+            .map(|p| {
+                let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX);
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let priority = if name.starts_with("bizudmincho-regular") {
+                    0
+                } else if name.starts_with("notosansjp-regular") {
+                    1
+                } else if name.starts_with("zenmarugothic-regular") {
+                    2
+                } else if name.starts_with("kleeone-regular") {
+                    3
+                } else if name.starts_with("shipporimincho-regular") {
+                    4
+                } else if name.starts_with("yujisyuku-regular") {
+                    5
+                } else if name.starts_with("notosanssc-regular") {
+                    6
+                } else if name.contains("bold") || name.contains("heavy") {
+                    20
+                } else {
+                    10
+                };
+                (priority, size, p)
             })
             .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        let mut fonts: Vec<Arc<FontVec>> = Vec::new();
+        let mut total_bytes: usize = 0;
+        let max_fonts = max_fonts.max(1);
+
+        for (_, file_size, path) in candidates {
+            if fonts.len() >= max_fonts {
+                break;
+            }
+            let sz = file_size as usize;
+            if !fonts.is_empty() && total_bytes.saturating_add(sz) > max_bytes {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if let Ok(font) = FontVec::try_from_vec(bytes) {
+                total_bytes = total_bytes.saturating_add(sz);
+                fonts.push(Arc::new(font));
+            }
+        }
 
         if fonts.is_empty() {
             return Err(format!("no valid .ttf/.otf fonts found in {}", dir.display()));
@@ -47,7 +102,7 @@ impl FontBank {
         Ok(Self { fonts })
     }
 
-    pub fn from_fonts(fonts: Vec<Arc<Font>>) -> Self {
+    pub fn from_fonts(fonts: Vec<Arc<FontVec>>) -> Self {
         Self { fonts }
     }
 
@@ -59,17 +114,17 @@ impl FontBank {
         self.fonts.is_empty()
     }
 
-    pub fn get(&self, idx: usize) -> &Font {
+    pub fn get(&self, idx: usize) -> &FontVec {
         &self.fonts[idx]
     }
 
     /// Pick a font deterministically, preferring one that contains `ch`.
-    pub fn pick_for_char<R: Rng>(&self, ch: char, rng: &mut R) -> &Font {
+    pub fn pick_for_char<R: Rng>(&self, ch: char, rng: &mut R) -> &FontVec {
         let n = self.fonts.len();
         let start = rng.gen_range(0..n);
         for offset in 0..n.min(8) {
             let f = &self.fonts[(start + offset) % n];
-            if f.lookup_glyph_index(ch) != 0 {
+            if f.glyph_id(ch).0 != 0 {
                 return f;
             }
         }
@@ -103,21 +158,30 @@ impl BackgroundBank {
             })
             .collect();
         paths.sort();
-        paths.truncate(max_images);
+        paths.truncate(max_images.min(32));
 
-        let backgrounds: Vec<Arc<GrayBackground>> = paths
-            .par_iter()
-            .filter_map(|p| {
-                let img = image::open(p).ok()?.to_luma8();
-                let (w, h) = img.dimensions();
-                let pixels: Vec<f32> = img.into_raw().into_iter().map(|v| v as f32).collect();
-                Some(Arc::new(GrayBackground {
-                    width: w as usize,
-                    height: h as usize,
-                    pixels,
-                }))
-            })
-            .collect();
+        // Decode sequentially and immediately downsample to a tiny 64x64 grayscale u8 tile
+        // (4,096 bytes each; 32 tiles = 128 KB total) so decoded HD RGB frames are dropped at once.
+        let mut backgrounds: Vec<Arc<GrayBackground>> = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let Ok(img) = image::open(p) else {
+                continue;
+            };
+            let gray = img.to_luma8();
+            drop(img);
+            let tile = image::imageops::resize(
+                &gray,
+                64,
+                64,
+                image::imageops::FilterType::Triangle,
+            );
+            drop(gray);
+            backgrounds.push(Arc::new(GrayBackground {
+                width: 64,
+                height: 64,
+                pixels: tile.into_raw(),
+            }));
+        }
 
         Self { backgrounds }
     }

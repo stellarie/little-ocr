@@ -29,7 +29,7 @@ fn usage() {
          \t--bgs <DIR>          Optional background images dir\n\
          \t--steps <N>          Total training steps (default: 500)\n\
          \t--batch-size <B>     Logical batch size (default: 64)\n\
-         \t--micro-batch <MB>   Arena micro-batch size (default: 16)\n\
+         \t--micro-batch <MB>   Arena micro-batch size (default: 4)\n\
          \t--lr <F32>           Peak learning rate (default: 3e-4)\n\
          \t--quant <MODE>       STE & export quant mode: fp32 | q8 | t2 (default: q8)\n\
          \t--log-every <N>      Log interval (default: 10)\n\
@@ -78,8 +78,12 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--locr" => locr_in = Some(PathBuf::from(next_arg(args, &mut i, "--locr")?)),
-            "--q8pack" => q8pack_in.push(PathBuf::from(next_arg(args, &mut i, "--q8pack")?)),
+            "--locr" | "--init-locr" => {
+                locr_in = Some(PathBuf::from(next_arg(args, &mut i, "--locr")?))
+            }
+            "--q8pack" | "--init-pack" => {
+                q8pack_in.push(PathBuf::from(next_arg(args, &mut i, "--q8pack")?))
+            }
             "--preset" => preset = next_arg(args, &mut i, "--preset")?,
             "--chars" => chars_arg = Some(next_arg(args, &mut i, "--chars")?),
             "--fonts" => fonts_dir = PathBuf::from(next_arg(args, &mut i, "--fonts")?),
@@ -114,10 +118,26 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
             "--out-q8pack" => {
                 out_q8pack = Some(PathBuf::from(next_arg(args, &mut i, "--out-q8pack")?))
             }
+            "--out" => {
+                let dir = PathBuf::from(next_arg(args, &mut i, "--out")?);
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                out_locr = Some(dir.join("model.locr"));
+                out_q8pack = Some(dir.join("pack.q8pack"));
+            }
             other => return Err(format!("Unknown train flag: {other}")),
         }
         i += 1;
     }
+
+    // Load fonts & backgrounds BEFORE Trainer::new so temporary image decode buffers
+    // are freed before grads/adam/arena are allocated (keeps Peak RSS minimal).
+    let fonts = FontBank::from_dir(&fonts_dir)
+        .map_err(|e| format!("Failed to load fonts from {}: {e}", fonts_dir.display()))?;
+    let bgs = match bgs_dir {
+        Some(dir) => BackgroundBank::from_dir(&dir, 32),
+        None => BackgroundBank::from_dir(Path::new("__nonexistent_bg_dir__"), 0),
+    };
+    let streamer = BatchStreamer::new(fonts, bgs, AugmentConfig::default());
 
     let (model, entries): (TrainableModel, Vec<Q8PackEntry>) =
         if let Some(locr_path) = locr_in {
@@ -171,14 +191,6 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     if chars.len() != entries.len() {
         return Err("Every prototype entry must have a non-empty char".into());
     }
-
-    let fonts = FontBank::from_dir(&fonts_dir)
-        .map_err(|e| format!("Failed to load fonts from {}: {e}", fonts_dir.display()))?;
-    let bgs = match bgs_dir {
-        Some(dir) => BackgroundBank::from_dir(&dir, 64),
-        None => BackgroundBank::from_dir(Path::new("__nonexistent_bg_dir__"), 0),
-    };
-    let streamer = BatchStreamer::new(fonts, bgs, AugmentConfig::default());
 
     let mut trainer = Trainer::new(model, cfg.clone());
     let (w_mb, g_mb, o_mb, a_mb) = trainer.memory_summary_mb();

@@ -3,7 +3,7 @@ use crate::image_ops::{
     resize_bilinear, rotate_bilinear, sample_normal,
 };
 use crate::punct::map_vertical_punct;
-use fontdue::Font;
+use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 use rand::Rng;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub struct GrayBackground {
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<f32>,
+    pub pixels: Vec<u8>,
 }
 
 /// Five rendering profiles matching `little_ocr/v2/render.py`.
@@ -129,7 +129,7 @@ impl Default for AugmentConfig {
 /// Render glyph at 4x resolution in an em-relative box (26x26 em + 3px margin at 32x32).
 pub fn render_em_framed<R: Rng>(
     ch: char,
-    font: &Font,
+    font: &FontVec,
     size: usize,
     jitter_px: f32,
     vertical: bool,
@@ -141,7 +141,9 @@ pub fn render_em_framed<R: Rng>(
     let em_px = (canvas_size as f32 - 2.0 * margin).max(1.0);
 
     let glyph_char = if vertical { map_vertical_punct(ch) } else { ch };
-    let (metrics, bitmap) = font.rasterize(glyph_char, em_px);
+    let px_scale = PxScale::from(em_px);
+    let scaled = font.as_scaled(px_scale);
+    let gid = font.glyph_id(glyph_char);
 
     let jx = if jitter_px > 0.0 {
         rng.gen_range(-(jitter_px * scale as f32)..=(jitter_px * scale as f32))
@@ -154,39 +156,35 @@ pub fn render_em_framed<R: Rng>(
         0.0
     };
 
-    let (ascent, descent) = if let Some(lm) = font.horizontal_line_metrics(em_px) {
-        (lm.ascent, -lm.descent)
+    let ascent = scaled.ascent();
+    let descent = -scaled.descent();
+    let (ascent, descent) = if ascent + descent > 0.0 {
+        (ascent, descent)
     } else {
         (em_px * 0.8, em_px * 0.2)
     };
     let line_h = (ascent + descent).max(1.0);
     let baseline_y = margin + (em_px - line_h) * 0.5 + ascent + jy;
-    let advance = if metrics.advance_width > 0.0 {
-        metrics.advance_width
-    } else {
-        em_px
+    let advance = {
+        let adv = scaled.h_advance(gid);
+        if adv > 0.0 { adv } else { em_px }
     };
     let origin_x = (canvas_size as f32 - advance) * 0.5 + jx;
 
-    // fontdue's ymin is the bottom of the glyph bitmap relative to baseline (y-up).
-    let dst_x0 = (origin_x + metrics.xmin as f32).round() as isize;
-    let dst_y0 = (baseline_y - (metrics.ymin as f32 + metrics.height as f32)).round() as isize;
-
     let mut canvas = vec![0.0f32; canvas_size * canvas_size];
-    for gy in 0..metrics.height {
-        let cy = dst_y0 + gy as isize;
-        if cy < 0 || cy >= canvas_size as isize {
-            continue;
-        }
-        let crow = (cy as usize) * canvas_size;
-        let grow = gy * metrics.width;
-        for gx in 0..metrics.width {
-            let cx = dst_x0 + gx as isize;
-            if cx < 0 || cx >= canvas_size as isize {
-                continue;
+    let glyph = gid.with_scale_and_position(px_scale, point(origin_x, baseline_y));
+    if let Some(outlined) = font.outline_glyph(glyph) {
+        let bb = outlined.px_bounds();
+        let x0 = bb.min.x.floor() as isize;
+        let y0 = bb.min.y.floor() as isize;
+        outlined.draw(|gx, gy, cov| {
+            let cx = x0 + gx as isize;
+            let cy = y0 + gy as isize;
+            if cx >= 0 && cx < canvas_size as isize && cy >= 0 && cy < canvas_size as isize {
+                canvas[(cy as usize) * canvas_size + (cx as usize)] =
+                    (cov * 255.0).clamp(0.0, 255.0);
             }
-            canvas[crow + cx as usize] = bitmap[grow + gx] as f32;
-        }
+        });
     }
 
     // Shift 。 and 、 to top-right when rendering vertical text.
@@ -321,11 +319,14 @@ fn crop_or_gradient_scene<R: Rng>(
             for y in 0..h {
                 let srow = (y0 + y) * bg.width + x0;
                 let drow = y * w;
-                crop[drow..drow + w].copy_from_slice(&bg.pixels[srow..srow + w]);
+                for x in 0..w {
+                    crop[drow + x] = bg.pixels[srow + x] as f32;
+                }
             }
             return crop;
         } else if bg.width > 0 && bg.height > 0 {
-            return resize_bilinear(&bg.pixels, bg.width, bg.height, w, h);
+            let f32_pixels: Vec<f32> = bg.pixels.iter().map(|&v| v as f32).collect();
+            return resize_bilinear(&f32_pixels, bg.width, bg.height, w, h);
         }
     }
 
@@ -472,7 +473,7 @@ fn float_to_u8(buf: &[f32]) -> Vec<u8> {
 /// Render a single glyph to `(size * size)` `u8` pixels in `[0, 255]`.
 pub fn render_glyph_u8<R: Rng>(
     ch: char,
-    font: &Font,
+    font: &FontVec,
     cfg: &AugmentConfig,
     backgrounds: &[Arc<GrayBackground>],
     vertical: bool,
@@ -523,7 +524,7 @@ pub fn render_glyph_u8<R: Rng>(
 /// Render a single glyph directly to normalized `f32` pixels in `[-1.0, 1.0]`.
 pub fn render_glyph_f32<R: Rng>(
     ch: char,
-    font: &Font,
+    font: &FontVec,
     cfg: &AugmentConfig,
     backgrounds: &[Arc<GrayBackground>],
     vertical: bool,

@@ -429,21 +429,24 @@ impl Trainer {
         );
 
         // 5. Prototype L2-norm + CosFace + Cross-Entropy (+ optional KL)
-        l2_norm_forward(
-            &model.prototypes,
-            n_classes,
-            d,
-            &mut arena.proto_norm,
-            &mut arena.proto_inv_norm,
-        );
-        matmul_nt(
-            &arena.emb_norm[..mb * d],
-            &arena.proto_norm,
-            &mut arena.cos_sim[..mb * n_classes],
-            mb,
-            n_classes,
-            d,
-        );
+        // Fused on the fly without materializing [n_classes, d] proto_norm (~5.2 MB saved).
+        for c in 0..n_classes {
+            let p_row = &model.prototypes[c * d..(c + 1) * d];
+            let mut sq = 0.0f32;
+            for &v in p_row {
+                sq += v * v;
+            }
+            let inv_n = 1.0 / sq.sqrt().max(1e-12);
+            arena.proto_inv_norm[c] = inv_n;
+            for b in 0..mb {
+                let e_row = &arena.emb_norm[b * d..(b + 1) * d];
+                let mut dot = 0.0f32;
+                for j in 0..d {
+                    dot += e_row[j] * p_row[j];
+                }
+                arena.cos_sim[b * n_classes + c] = dot * inv_n;
+            }
+        }
 
         let inv_total_b = 1.0 / total_batch as f32;
         let use_kl = teacher_logits.is_some() && kl_alpha > 0.0;
@@ -531,33 +534,35 @@ impl Trainer {
             }
         }
 
-        // 6. Backward through CosFace matmul
-        matmul_nn(
-            &arena.d_cos[..mb * n_classes],
-            &arena.proto_norm,
-            &mut arena.d_emb_norm[..mb * d],
-            mb,
-            d,
-            n_classes,
-        );
-        arena.d_proto_norm.fill(0.0);
-        matmul_tn_add(
-            &arena.d_cos[..mb * n_classes],
-            &arena.emb_norm[..mb * d],
-            &mut arena.d_proto_norm,
-            n_classes,
-            d,
-            mb,
-        );
-        l2_norm_backward(
-            &arena.d_proto_norm,
-            &arena.proto_norm,
-            &arena.proto_inv_norm,
-            n_classes,
-            d,
-            &mut grads.prototypes,
-            true,
-        );
+        // 6. Backward through CosFace matmul & prototype L2-norm (fused, ~10.3 MB saved)
+        arena.d_emb_norm[..mb * d].fill(0.0);
+        let mut g_norm = vec![0.0f32; d];
+        for c in 0..n_classes {
+            let p_row = &model.prototypes[c * d..(c + 1) * d];
+            let gp_row = &mut grads.prototypes[c * d..(c + 1) * d];
+            let inv_n = arena.proto_inv_norm[c];
+
+            g_norm.fill(0.0);
+            for b in 0..mb {
+                let dc = arena.d_cos[b * n_classes + c];
+                let dc_scaled = dc * inv_n;
+                let de_row = &mut arena.d_emb_norm[b * d..(b + 1) * d];
+                let e_row = &arena.emb_norm[b * d..(b + 1) * d];
+                for j in 0..d {
+                    de_row[j] += dc_scaled * p_row[j];
+                    g_norm[j] += dc * e_row[j];
+                }
+            }
+
+            let mut dot_gp = 0.0f32;
+            for j in 0..d {
+                dot_gp += g_norm[j] * (p_row[j] * inv_n);
+            }
+            for j in 0..d {
+                let pn = p_row[j] * inv_n;
+                gp_row[j] += inv_n * (g_norm[j] - pn * dot_gp);
+            }
+        }
 
         // 7. Backward through L2-norm + embed_proj + final RMSNorm
         l2_norm_backward(

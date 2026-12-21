@@ -68,14 +68,12 @@ pub struct TrainArena {
     pub emb_norm: Vec<f32>,      // [mb, embed_dim]
     pub emb_inv_norm: Vec<f32>,  // [mb]
 
-    // Prototypes L2-normalized cache
-    pub proto_norm: Vec<f32>,     // [n_classes, embed_dim]
+    // Prototypes L2-norm inverse cache (proto_norm & d_proto_norm fused on the fly to save ~10.3 MB)
     pub proto_inv_norm: Vec<f32>, // [n_classes]
 
     // Head logits / d_cos
     pub cos_sim: Vec<f32>, // [mb, n_classes]
     pub d_cos: Vec<f32>,   // [mb, n_classes]
-    pub d_proto_norm: Vec<f32>, // [n_classes, embed_dim]
 
     // Backward scratch (reused per layer)
     pub d_emb_norm: Vec<f32>, // [mb, embed_dim]
@@ -120,11 +118,9 @@ impl TrainArena {
             emb_pre: vec![0.0; mb * d],
             emb_norm: vec![0.0; mb * d],
             emb_inv_norm: vec![0.0; mb],
-            proto_norm: vec![0.0; n_classes * d],
             proto_inv_norm: vec![0.0; n_classes],
             cos_sim: vec![0.0; mb * n_classes],
             d_cos: vec![0.0; mb * n_classes],
-            d_proto_norm: vec![0.0; n_classes * d],
             d_emb_norm: vec![0.0; mb * d],
             d_emb_pre: vec![0.0; mb * d],
             d_final_xn: vec![0.0; mb * h],
@@ -146,11 +142,9 @@ impl TrainArena {
             + self.emb_pre.len()
             + self.emb_norm.len()
             + self.emb_inv_norm.len()
-            + self.proto_norm.len()
             + self.proto_inv_norm.len()
             + self.cos_sim.len()
             + self.d_cos.len()
-            + self.d_proto_norm.len()
             + self.d_emb_norm.len()
             + self.d_emb_pre.len()
             + self.d_final_xn.len()

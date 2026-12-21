@@ -81,7 +81,7 @@ impl Default for TrainConfig {
     fn default() -> Self {
         Self {
             batch_size: 64,
-            micro_batch: 16,
+            micro_batch: 4,
             total_steps: 1000,
             warmup_steps: 50,
             lr: 3e-4,
