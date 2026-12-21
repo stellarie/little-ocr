@@ -647,8 +647,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let n = gt_chars.len().min(cells.len());
         let entry = per_cat.entry(item.category.clone()).or_insert((0, 0));
 
-        for idx in 0..n {
-            let preds = rec.predict_topk(&cells[idx], 5);
+        let batch_preds = rec.predict_topk_batch(&cells[..n], 5);
+        for (idx, preds) in batch_preds.iter().enumerate() {
             let gt = gt_chars[idx].to_string();
             total_chars += 1;
             entry.1 += 1;

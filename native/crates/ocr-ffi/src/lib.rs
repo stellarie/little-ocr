@@ -1047,6 +1047,8 @@ struct VkGemmState {
     buf0: VkHostBuf,
     buf1: VkHostBuf,
     buf2: VkHostBuf,
+    buf3: VkHostBuf,
+    cached_bufs: Vec<VkHostBuf>,
 }
 
 unsafe impl Send for VkGemmState {}
@@ -1056,6 +1058,10 @@ impl Drop for VkGemmState {
         self.buf0.destroy(self.host, self.ctx);
         self.buf1.destroy(self.host, self.ctx);
         self.buf2.destroy(self.host, self.ctx);
+        self.buf3.destroy(self.host, self.ctx);
+        for b in &mut self.cached_bufs {
+            b.destroy(self.host, self.ctx);
+        }
         if !self.cmd.is_null() {
             unsafe { (self.host.cmd_destroy)(self.ctx, self.cmd) };
         }
@@ -1185,6 +1191,8 @@ impl VkGemm {
                 buf0: VkHostBuf::empty(),
                 buf1: VkHostBuf::empty(),
                 buf2: VkHostBuf::empty(),
+                buf3: VkHostBuf::empty(),
+                cached_bufs: Vec::new(),
             }),
         })
     }
@@ -1337,5 +1345,265 @@ impl VkGemm {
         let mut st = self.state.lock().map_err(|_| -11)?;
         let pipe = st.pipe_tn;
         Self::run_dispatch(&mut st, pipe, a, b, out, &push, gx, gy)
+    }
+
+    /// Upload a weight matrix into a persistent mapped Vulkan buffer slot.
+    /// Pass `Some(slot)` to overwrite an existing slot in place without reallocating.
+    pub fn upload_cached(&self, slot: Option<usize>, data: &[f32]) -> Result<usize, i32> {
+        let bytes = (data.len() * 4) as u64;
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        let host = st.host;
+        let ctx = st.ctx;
+        let id = match slot {
+            Some(id) if id < st.cached_bufs.len() => id,
+            _ => {
+                st.cached_bufs.push(VkHostBuf::empty());
+                st.cached_bufs.len() - 1
+            }
+        };
+        st.cached_bufs[id].ensure(host, ctx, bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), st.cached_bufs[id].mapped, data.len());
+        }
+        Ok(id)
+    }
+
+    /// `C[m, n] = A[m, k] @ B_cached[n, k]^T`. Requires `k % 4 == 0`.
+    pub fn matmul_nt_cached_b(
+        &self,
+        a: &[f32],
+        b_slot: usize,
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        if m == 0 || n == 0 || k == 0 || k % 4 != 0 {
+            return Err(-10);
+        }
+        let push = GemmPush {
+            p0: n as u32,
+            p1: m as u32,
+            p2: k.div_ceil(16) as u32,
+            p3: (k / 4) as u32,
+            p4: (k / 4) as u32,
+            p5: n as u32,
+            p6: 0,
+            p7: 0,
+        };
+        let gx = n.div_ceil(64) as u32;
+        let gy = m.div_ceil(64) as u32;
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        if b_slot >= st.cached_bufs.len() || st.cached_bufs[b_slot].ptr.is_null() {
+            return Err(-12);
+        }
+        let host = st.host;
+        let ctx = st.ctx;
+        st.buf1.ensure(host, ctx, (a.len() * 4) as u64)?;
+        st.buf2.ensure(host, ctx, (out.len() * 4) as u64)?;
+        let b_ptr = st.cached_bufs[b_slot].ptr;
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), st.buf1.mapped, a.len());
+            let rc = (host.cmd_begin)(st.cmd, 0);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let bufs = [b_ptr, st.buf1.ptr, st.buf2.ptr];
+            let rc = (host.cmd_dispatch)(
+                st.cmd,
+                st.pipe_nt,
+                bufs.as_ptr(),
+                std::ptr::null(),
+                &push as *const GemmPush as *const c_void,
+                gx,
+                gy,
+                1,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (host.cmd_end)(st.cmd);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (host.cmd_submit)(ctx, st.cmd, 1);
+            if rc != 0 {
+                return Err(rc);
+            }
+            std::ptr::copy_nonoverlapping(st.buf2.mapped, out.as_mut_ptr(), out.len());
+        }
+        Ok(())
+    }
+
+    /// `C[m, n] = A[m, k] @ B_cached[k, n]`. Requires `k % 4 == 0 && n % 4 == 0`.
+    pub fn matmul_nn_cached_b(
+        &self,
+        a: &[f32],
+        b_slot: usize,
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        if m == 0 || n == 0 || k == 0 || k % 4 != 0 || n % 4 != 0 {
+            return Err(-10);
+        }
+        let push = GemmPush {
+            p0: m as u32,
+            p1: n as u32,
+            p2: k as u32,
+            p3: k.div_ceil(16) as u32,
+            p4: (k / 4) as u32,
+            p5: (n / 4) as u32,
+            p6: n as u32,
+            p7: 0,
+        };
+        let gx = n.div_ceil(64) as u32;
+        let gy = m.div_ceil(64) as u32;
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        if b_slot >= st.cached_bufs.len() || st.cached_bufs[b_slot].ptr.is_null() {
+            return Err(-12);
+        }
+        let host = st.host;
+        let ctx = st.ctx;
+        st.buf0.ensure(host, ctx, (a.len() * 4) as u64)?;
+        st.buf2.ensure(host, ctx, (out.len() * 4) as u64)?;
+        let b_ptr = st.cached_bufs[b_slot].ptr;
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), st.buf0.mapped, a.len());
+            let rc = (host.cmd_begin)(st.cmd, 0);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let bufs = [st.buf0.ptr, b_ptr, st.buf2.ptr];
+            let rc = (host.cmd_dispatch)(
+                st.cmd,
+                st.pipe_nn,
+                bufs.as_ptr(),
+                std::ptr::null(),
+                &push as *const GemmPush as *const c_void,
+                gx,
+                gy,
+                1,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (host.cmd_end)(st.cmd);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (host.cmd_submit)(ctx, st.cmd, 1);
+            if rc != 0 {
+                return Err(rc);
+            }
+            std::ptr::copy_nonoverlapping(st.buf2.mapped, out.as_mut_ptr(), out.len());
+        }
+        Ok(())
+    }
+
+    /// Fused linear backward in ONE command buffer submit:
+    ///   `dx_out[m, n_in]   = dy[m, n_out] @ W_cached[n_out, n_in]`
+    ///   `dw_out[n_out, n_in] = dy[m, n_out]^T @ x[m, n_in]`
+    /// Requires `n_out % 4 == 0 && n_in % 4 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_nn_and_tn_cached_b(
+        &self,
+        dy: &[f32],
+        w_slot: usize,
+        x: &[f32],
+        dx_out: &mut [f32],
+        dw_out: &mut [f32],
+        m: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), i32> {
+        if m == 0 || n_in == 0 || n_out == 0 || n_in % 4 != 0 || n_out % 4 != 0 {
+            return Err(-10);
+        }
+        let push_nn = GemmPush {
+            p0: m as u32,
+            p1: n_in as u32,
+            p2: n_out as u32,
+            p3: n_out.div_ceil(16) as u32,
+            p4: (n_out / 4) as u32,
+            p5: (n_in / 4) as u32,
+            p6: n_in as u32,
+            p7: 0,
+        };
+        let push_tn = GemmPush {
+            p0: n_out as u32,
+            p1: n_in as u32,
+            p2: m as u32,
+            p3: m.div_ceil(16) as u32,
+            p4: (n_out / 4) as u32,
+            p5: (n_in / 4) as u32,
+            p6: n_in as u32,
+            p7: 0,
+        };
+        let gx_nn = n_in.div_ceil(64) as u32;
+        let gy_nn = m.div_ceil(64) as u32;
+        let gx_tn = n_in.div_ceil(64) as u32;
+        let gy_tn = n_out.div_ceil(64) as u32;
+
+        let mut st = self.state.lock().map_err(|_| -11)?;
+        if w_slot >= st.cached_bufs.len() || st.cached_bufs[w_slot].ptr.is_null() {
+            return Err(-12);
+        }
+        let host = st.host;
+        let ctx = st.ctx;
+        st.buf0.ensure(host, ctx, (dy.len() * 4) as u64)?;
+        st.buf1.ensure(host, ctx, (x.len() * 4) as u64)?;
+        st.buf2.ensure(host, ctx, (dx_out.len() * 4) as u64)?;
+        st.buf3.ensure(host, ctx, (dw_out.len() * 4) as u64)?;
+        let w_ptr = st.cached_bufs[w_slot].ptr;
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(dy.as_ptr(), st.buf0.mapped, dy.len());
+            std::ptr::copy_nonoverlapping(x.as_ptr(), st.buf1.mapped, x.len());
+            let rc = (host.cmd_begin)(st.cmd, 0);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let bufs_nn = [st.buf0.ptr, w_ptr, st.buf2.ptr];
+            let rc = (host.cmd_dispatch)(
+                st.cmd,
+                st.pipe_nn,
+                bufs_nn.as_ptr(),
+                std::ptr::null(),
+                &push_nn as *const GemmPush as *const c_void,
+                gx_nn,
+                gy_nn,
+                1,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let bufs_tn = [st.buf0.ptr, st.buf1.ptr, st.buf3.ptr];
+            let rc = (host.cmd_dispatch)(
+                st.cmd,
+                st.pipe_tn,
+                bufs_tn.as_ptr(),
+                std::ptr::null(),
+                &push_tn as *const GemmPush as *const c_void,
+                gx_tn,
+                gy_tn,
+                1,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (host.cmd_end)(st.cmd);
+            if rc != 0 {
+                return Err(rc);
+            }
+            let rc = (host.cmd_submit)(ctx, st.cmd, 1);
+            if rc != 0 {
+                return Err(rc);
+            }
+            std::ptr::copy_nonoverlapping(st.buf2.mapped, dx_out.as_mut_ptr(), dx_out.len());
+            std::ptr::copy_nonoverlapping(st.buf3.mapped, dw_out.as_mut_ptr(), dw_out.len());
+        }
+        Ok(())
     }
 }

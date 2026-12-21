@@ -108,6 +108,39 @@ struct ScratchBuffers {
 }
 
 impl ScratchBuffers {
+    fn ensure_batch(&mut self, batch: usize, seq_len: usize, hidden: usize, ffn: usize, n_prototypes: usize) {
+        let total_seq = batch.max(1) * seq_len;
+        let work_cols = (3 * hidden).max(2 * ffn);
+        let max_k = hidden.max(ffn);
+        if self.tokens.len() < total_seq * hidden {
+            self.tokens.resize(total_seq * hidden, 0.0);
+        }
+        if self.xn.len() < total_seq * hidden {
+            self.xn.resize(total_seq * hidden, 0.0);
+        }
+        if self.work.len() < total_seq * work_cols {
+            self.work.resize(total_seq * work_cols, 0.0);
+        }
+        if self.attn_ctx.len() < total_seq * hidden {
+            self.attn_ctx.resize(total_seq * hidden, 0.0);
+        }
+        if self.attn_out.len() < total_seq * hidden {
+            self.attn_out.resize(total_seq * hidden, 0.0);
+        }
+        if self.mlp_act.len() < total_seq * ffn {
+            self.mlp_act.resize(total_seq * ffn, 0.0);
+        }
+        if self.act_q.len() < total_seq * max_k {
+            self.act_q.resize(total_seq * max_k, 0i8);
+        }
+        if self.act_scales.len() < total_seq {
+            self.act_scales.resize(total_seq, 0.0);
+        }
+        if self.scores.len() < batch.max(1) * n_prototypes {
+            self.scores.resize(batch.max(1) * n_prototypes, 0.0);
+        }
+    }
+
     fn byte_len(&self) -> usize {
         (self.padded.len()
             + self.patches.len()
@@ -354,6 +387,426 @@ impl StandaloneRecogniser {
     pub fn encode(&mut self, cell_u8: &[u8; 1024]) -> Vec<f32> {
         self.encode_slice(cell_u8)
             .expect("cell_u8 length 1024 must match img_size*img_size")
+    }
+
+    pub fn encode_batch(&mut self, cells: &[[u8; 1024]]) -> Vec<Vec<f32>> {
+        if cells.is_empty() {
+            return Vec::new();
+        }
+        let batch = cells.len();
+        let img_size = self.config.img_size;
+        assert_eq!(
+            img_size * img_size,
+            1024,
+            "encode_batch expects 32x32 (1024-byte) cells"
+        );
+
+        let pad = self.config.padding;
+        let pad_dim = img_size + 2 * pad;
+        let ps = self.config.patch_size;
+        let st = self.config.stride;
+        let gs = self.grid_size;
+        let patch_dim = ps * ps;
+        let h = self.config.hidden;
+        let nh = self.config.n_heads;
+        let hd = self.head_dim;
+        let ffn = self.config.ffn;
+        let seq = self.seq_len;
+        let total_seq = batch * seq;
+        let eps = self.config.eps;
+        let ternary = self.config.ternary;
+
+        self.scratch
+            .ensure_batch(batch, seq, h, ffn, self.n_prototypes);
+
+        // 1-3. Preprocess, extract patches, patch embed + CLS prepend + pos emb for all N glyphs
+        for (b, cell_u8) in cells.iter().enumerate() {
+            self.scratch.padded.fill(0.0);
+            for r in 0..img_size {
+                let src_row = &cell_u8[r * img_size..(r + 1) * img_size];
+                let dst_row = &mut self.scratch.padded
+                    [(r + pad) * pad_dim + pad..(r + pad) * pad_dim + pad + img_size];
+                for c in 0..img_size {
+                    dst_row[c] = src_row[c] as f32 * (2.0 / 255.0) - 1.0;
+                }
+            }
+
+            for gr in 0..gs {
+                for gc in 0..gs {
+                    let p_idx = gr * gs + gc;
+                    let dst =
+                        &mut self.scratch.patches[p_idx * patch_dim..(p_idx + 1) * patch_dim];
+                    let r0 = gr * st;
+                    let c0 = gc * st;
+                    for pr in 0..ps {
+                        let src_off = (r0 + pr) * pad_dim + c0;
+                        dst[pr * ps..(pr + 1) * ps]
+                            .copy_from_slice(&self.scratch.padded[src_off..src_off + ps]);
+                    }
+                }
+            }
+
+            let tok_base = b * seq * h;
+            self.scratch.tokens[tok_base..tok_base + h].copy_from_slice(&self.cls_tok[..h]);
+            for p_idx in 0..self.n_patches {
+                let patch = &self.scratch.patches[p_idx * patch_dim..(p_idx + 1) * patch_dim];
+                let dst = &mut self.scratch.tokens
+                    [tok_base + (p_idx + 1) * h..tok_base + (p_idx + 2) * h];
+                for o in 0..h {
+                    let w_row = &self.patch_embed_w[o * patch_dim..(o + 1) * patch_dim];
+                    let mut acc = 0.0f32;
+                    for k in 0..patch_dim {
+                        acc += patch[k] * w_row[k];
+                    }
+                    dst[o] = acc;
+                }
+            }
+            for i in 0..seq * h {
+                self.scratch.tokens[tok_base + i] += self.pos_emb[i];
+            }
+        }
+
+        let gemm = self.gemm;
+        let threads = self.threads;
+
+        // 4. Transformer blocks
+        for layer_idx in 0..self.layers.len() {
+            let cls_only = self.config.final_cls_only && layer_idx == self.layers.len() - 1;
+            let layer = &self.layers[layer_idx];
+
+            rmsnorm_rows(
+                &self.scratch.tokens[..total_seq * h],
+                &layer.n1,
+                eps,
+                total_seq,
+                h,
+                &mut self.scratch.xn[..total_seq * h],
+            );
+
+            if cls_only {
+                // Pack CLS rows [batch, h] into attn_out[..batch * h] for batched Q projection
+                for b in 0..batch {
+                    let src = b * seq * h;
+                    self.scratch.attn_out[b * h..(b + 1) * h]
+                        .copy_from_slice(&self.scratch.xn[src..src + h]);
+                }
+
+                // Q for CLS only [batch, h], K/V for all tokens [total_seq, 2*h]
+                quant_linear(
+                    &layer.qkv,
+                    &self.scratch.attn_out[..batch * h],
+                    batch,
+                    0,
+                    h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.work[..batch * h],
+                );
+                let kv_off = batch * h;
+                quant_linear(
+                    &layer.qkv,
+                    &self.scratch.xn[..total_seq * h],
+                    total_seq,
+                    h,
+                    3 * h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.work[kv_off..kv_off + total_seq * 2 * h],
+                );
+
+                // Attention for each glyph's CLS token
+                let q_all = &self.scratch.work[..batch * h];
+                let kv_all = &self.scratch.work[kv_off..kv_off + total_seq * 2 * h];
+                self.scratch.attn_ctx[..batch * h].fill(0.0);
+                for b in 0..batch {
+                    let q_buf = &q_all[b * h..(b + 1) * h];
+                    let kv_buf = &kv_all[b * seq * 2 * h..(b + 1) * seq * 2 * h];
+                    let attn_ctx = &mut self.scratch.attn_ctx[b * h..(b + 1) * h];
+                    for head in 0..nh {
+                        let h_off = head * hd;
+                        let q_h = &q_buf[h_off..h_off + hd];
+                        let mut max_logit = f32::NEG_INFINITY;
+                        for s in 0..seq {
+                            let k_h = &kv_buf[s * 2 * h + h_off..s * 2 * h + h_off + hd];
+                            let mut dot = 0.0f32;
+                            for d in 0..hd {
+                                dot += q_h[d] * k_h[d];
+                            }
+                            let val = dot * self.attn_scale;
+                            self.scratch.attn_logits[s] = val;
+                            if val > max_logit {
+                                max_logit = val;
+                            }
+                        }
+                        let mut sum_exp = 0.0f32;
+                        for s in 0..seq {
+                            let e = (self.scratch.attn_logits[s] - max_logit).exp();
+                            self.scratch.attn_logits[s] = e;
+                            sum_exp += e;
+                        }
+                        let inv_sum = 1.0 / sum_exp;
+                        for s in 0..seq {
+                            let w = self.scratch.attn_logits[s] * inv_sum;
+                            let v_h =
+                                &kv_buf[s * 2 * h + h + h_off..s * 2 * h + h + h_off + hd];
+                            for d in 0..hd {
+                                attn_ctx[h_off + d] += w * v_h[d];
+                            }
+                        }
+                    }
+                }
+
+                // Attn out projection + residual on CLS [batch, h]
+                quant_linear(
+                    &layer.out,
+                    &self.scratch.attn_ctx[..batch * h],
+                    batch,
+                    0,
+                    h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.attn_out[..batch * h],
+                );
+                for b in 0..batch {
+                    let tok_base = b * seq * h;
+                    for d in 0..h {
+                        let v = self.scratch.tokens[tok_base + d]
+                            + self.scratch.attn_out[b * h + d];
+                        self.scratch.tokens[tok_base + d] = v;
+                        self.scratch.attn_ctx[b * h + d] = v;
+                    }
+                }
+
+                // SwiGLU MLP on CLS only [batch, h]
+                rmsnorm_rows(
+                    &self.scratch.attn_ctx[..batch * h],
+                    &layer.n2,
+                    eps,
+                    batch,
+                    h,
+                    &mut self.scratch.xn[..batch * h],
+                );
+                quant_linear(
+                    &layer.gate_up,
+                    &self.scratch.xn[..batch * h],
+                    batch,
+                    0,
+                    2 * ffn,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.work[..batch * 2 * ffn],
+                );
+                for b in 0..batch {
+                    let gu_row = &self.scratch.work[b * 2 * ffn..(b + 1) * 2 * ffn];
+                    let act_row = &mut self.scratch.mlp_act[b * ffn..(b + 1) * ffn];
+                    for j in 0..ffn {
+                        let g = gu_row[j];
+                        act_row[j] = (g / (1.0 + (-g).exp())) * gu_row[ffn + j];
+                    }
+                }
+                quant_linear(
+                    &layer.down,
+                    &self.scratch.mlp_act[..batch * ffn],
+                    batch,
+                    0,
+                    h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.attn_out[..batch * h],
+                );
+                for b in 0..batch {
+                    let tok_base = b * seq * h;
+                    for d in 0..h {
+                        self.scratch.tokens[tok_base + d] += self.scratch.attn_out[b * h + d];
+                    }
+                }
+            } else {
+                // Full-sequence QKV [total_seq, 3*h]
+                quant_linear(
+                    &layer.qkv,
+                    &self.scratch.xn[..total_seq * h],
+                    total_seq,
+                    0,
+                    3 * h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.work[..total_seq * 3 * h],
+                );
+
+                // Multi-head self-attention independently per glyph
+                let qkv_all = &self.scratch.work[..total_seq * 3 * h];
+                self.scratch.attn_ctx[..total_seq * h].fill(0.0);
+                for b in 0..batch {
+                    let qkv = &qkv_all[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                    let attn_ctx = &mut self.scratch.attn_ctx[b * seq * h..(b + 1) * seq * h];
+                    for head in 0..nh {
+                        let h_off = head * hd;
+                        for qi in 0..seq {
+                            let q_h = &qkv[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
+                            let mut max_logit = f32::NEG_INFINITY;
+                            for ki in 0..seq {
+                                let k_h =
+                                    &qkv[ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
+                                let mut dot = 0.0f32;
+                                for d in 0..hd {
+                                    dot += q_h[d] * k_h[d];
+                                }
+                                let val = dot * self.attn_scale;
+                                self.scratch.attn_logits[ki] = val;
+                                if val > max_logit {
+                                    max_logit = val;
+                                }
+                            }
+                            let mut sum_exp = 0.0f32;
+                            for ki in 0..seq {
+                                let e = (self.scratch.attn_logits[ki] - max_logit).exp();
+                                self.scratch.attn_logits[ki] = e;
+                                sum_exp += e;
+                            }
+                            let inv_sum = 1.0 / sum_exp;
+                            let out_h = &mut attn_ctx[qi * h + h_off..qi * h + h_off + hd];
+                            for ki in 0..seq {
+                                let w = self.scratch.attn_logits[ki] * inv_sum;
+                                let v_h = &qkv[ki * 3 * h + 2 * h + h_off
+                                    ..ki * 3 * h + 2 * h + h_off + hd];
+                                for d in 0..hd {
+                                    out_h[d] += w * v_h[d];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Attn out + residual [total_seq, h]
+                quant_linear(
+                    &layer.out,
+                    &self.scratch.attn_ctx[..total_seq * h],
+                    total_seq,
+                    0,
+                    h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.attn_out[..total_seq * h],
+                );
+                for i in 0..total_seq * h {
+                    self.scratch.tokens[i] += self.scratch.attn_out[i];
+                }
+
+                // SwiGLU MLP + residual [total_seq, h]
+                rmsnorm_rows(
+                    &self.scratch.tokens[..total_seq * h],
+                    &layer.n2,
+                    eps,
+                    total_seq,
+                    h,
+                    &mut self.scratch.xn[..total_seq * h],
+                );
+                quant_linear(
+                    &layer.gate_up,
+                    &self.scratch.xn[..total_seq * h],
+                    total_seq,
+                    0,
+                    2 * ffn,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.work[..total_seq * 2 * ffn],
+                );
+                for s in 0..total_seq {
+                    let gu_row = &self.scratch.work[s * 2 * ffn..(s + 1) * 2 * ffn];
+                    let act_row = &mut self.scratch.mlp_act[s * ffn..(s + 1) * ffn];
+                    for j in 0..ffn {
+                        let g = gu_row[j];
+                        act_row[j] = (g / (1.0 + (-g).exp())) * gu_row[ffn + j];
+                    }
+                }
+                quant_linear(
+                    &layer.down,
+                    &self.scratch.mlp_act[..total_seq * ffn],
+                    total_seq,
+                    0,
+                    h,
+                    ternary,
+                    gemm,
+                    threads,
+                    &mut self.scratch.act_q,
+                    &mut self.scratch.act_scales,
+                    &mut self.scratch.attn_out[..total_seq * h],
+                );
+                for i in 0..total_seq * h {
+                    self.scratch.tokens[i] += self.scratch.attn_out[i];
+                }
+            }
+        }
+
+        // 5. Final RMSNorm on CLS + optional embed_proj + L2 normalize
+        for b in 0..batch {
+            let tok_base = b * seq * h;
+            self.scratch.attn_ctx[b * h..(b + 1) * h]
+                .copy_from_slice(&self.scratch.tokens[tok_base..tok_base + h]);
+        }
+        rmsnorm_rows(
+            &self.scratch.attn_ctx[..batch * h],
+            &self.norm_w,
+            eps,
+            batch,
+            h,
+            &mut self.scratch.xn[..batch * h],
+        );
+
+        let mut out_embs = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let xn_b = &self.scratch.xn[b * h..(b + 1) * h];
+            let mut emb = if let Some(proj) = &self.embed_proj_w {
+                let d = self.config.embed_dim;
+                let mut out = vec![0.0f32; d];
+                for o in 0..d {
+                    let w_row = &proj[o * h..(o + 1) * h];
+                    let mut acc = 0.0f32;
+                    for k in 0..h {
+                        acc += xn_b[k] * w_row[k];
+                    }
+                    out[o] = acc;
+                }
+                out
+            } else {
+                xn_b.to_vec()
+            };
+
+            let mut norm_sq = 0.0f32;
+            for &v in &emb {
+                norm_sq += v * v;
+            }
+            let inv_norm = 1.0 / norm_sq.sqrt().max(1e-12);
+            for v in &mut emb {
+                *v *= inv_norm;
+            }
+            out_embs.push(emb);
+        }
+        out_embs
     }
 
     pub fn encode_slice(&mut self, cell_u8: &[u8]) -> Result<Vec<f32>, InferError> {
@@ -748,20 +1201,111 @@ impl StandaloneRecogniser {
         }
     }
 
+    fn score_prototypes_batch(&mut self, embs_flat: &[f32], batch: usize) {
+        let d = self.config.embed_dim;
+        let n = self.n_prototypes;
+        if batch == 0 || n == 0 {
+            return;
+        }
+        if self.scratch.scores.len() < batch * n {
+            self.scratch.scores.resize(batch * n, 0.0);
+        }
+        if let Some(g) = self.gemm {
+            let res = if batch == 1 {
+                g.q8_gemv(
+                    embs_flat,
+                    &self.wq,
+                    &self.ws,
+                    n,
+                    d,
+                    &mut self.scratch.scores[..n],
+                    self.threads,
+                )
+            } else {
+                g.q8_gemm(
+                    embs_flat,
+                    batch,
+                    &self.wq,
+                    &self.ws,
+                    n,
+                    d,
+                    &mut self.scratch.scores[..batch * n],
+                    self.threads,
+                )
+            };
+            if res.is_ok() {
+                return;
+            }
+        }
+        let nb = d / BLOCK_Q8;
+        for b_idx in 0..batch {
+            let emb = &embs_flat[b_idx * d..(b_idx + 1) * d];
+            let out_row = &mut self.scratch.scores[b_idx * n..(b_idx + 1) * n];
+            for row in 0..n {
+                let wq_row = &self.wq[row * d..(row + 1) * d];
+                let ws_row = &self.ws[row * nb..(row + 1) * nb];
+                let mut total = 0.0f32;
+                for b in 0..nb {
+                    let scale = f16::from_bits(ws_row[b]).to_f32();
+                    let base = b * BLOCK_Q8;
+                    let mut dot = 0.0f32;
+                    for j in 0..BLOCK_Q8 {
+                        dot += (wq_row[base + j] as f32) * emb[base + j];
+                    }
+                    total += dot * scale;
+                }
+                out_row[row] = total;
+            }
+        }
+    }
+
     pub fn predict_topk(&mut self, cell_u8: &[u8; 1024], k: usize) -> Vec<Prediction> {
         let emb = self.encode(cell_u8);
         self.predict_topk_from_embedding(&emb, k)
     }
 
+    pub fn predict_topk_batch(
+        &mut self,
+        cells: &[[u8; 1024]],
+        k: usize,
+    ) -> Vec<Vec<Prediction>> {
+        if cells.is_empty() {
+            return Vec::new();
+        }
+        let k = k.max(1);
+        let batch = cells.len();
+        let d = self.config.embed_dim;
+        let n = self.n_prototypes;
+        let embs = self.encode_batch(cells);
+        if n == 0 {
+            return vec![Vec::new(); batch];
+        }
+        let mut embs_flat = Vec::with_capacity(batch * d);
+        for emb in &embs {
+            embs_flat.extend_from_slice(emb);
+        }
+        self.score_prototypes_batch(&embs_flat, batch);
+
+        let mut results = Vec::with_capacity(batch);
+        for b_idx in 0..batch {
+            results.push(self.select_topk_from_scores(b_idx * n, k));
+        }
+        results
+    }
+
     pub fn predict_topk_from_embedding(&mut self, emb: &[f32], k: usize) -> Vec<Prediction> {
         let k = k.max(1);
         self.score_prototypes(emb);
+        self.select_topk_from_scores(0, k)
+    }
+
+    fn select_topk_from_scores(&mut self, score_offset: usize, k: usize) -> Vec<Prediction> {
         let n = self.n_prototypes;
         if n == 0 {
             return Vec::new();
         }
         let entries = self.registry.entries();
-        let scores = &self.scratch.scores;
+        let scores = &self.scratch.scores[score_offset..score_offset + n];
         let indices = &mut self.scratch.score_indices;
         for (i, slot) in indices.iter_mut().enumerate() {
             *slot = i;
@@ -1245,6 +1789,55 @@ mod tests {
             assert!(top3[0].score >= top3[1].score);
             assert!(top3[1].score >= top3[2].score);
             assert!(rec.memory_footprint_bytes().total_bytes > 0);
+        }
+    }
+
+    #[test]
+    fn encode_batch_and_predict_topk_batch_parity() {
+        for cls_only in [false, true] {
+            let (locr, pack) = make_synthetic_model(cls_only);
+            let mut rec = StandaloneRecogniser::from_loaded(locr, vec![pack]).unwrap();
+            let batch_size = 7usize;
+            let mut cells = Vec::with_capacity(batch_size);
+            for b in 0..batch_size {
+                let mut cell = [0u8; 1024];
+                for (i, px) in cell.iter_mut().enumerate() {
+                    *px = ((i * 53 + b * 97 + 11) % 256) as u8;
+                }
+                cells.push(cell);
+            }
+
+            let single_embs: Vec<Vec<f32>> = cells.iter().map(|c| rec.encode(c)).collect();
+            let single_preds: Vec<Vec<Prediction>> =
+                cells.iter().map(|c| rec.predict_topk(c, 5)).collect();
+
+            let batch_embs = rec.encode_batch(&cells);
+            let batch_preds = rec.predict_topk_batch(&cells, 5);
+
+            assert_eq!(batch_embs.len(), batch_size);
+            assert_eq!(batch_preds.len(), batch_size);
+
+            let mut max_emb_diff = 0.0f32;
+            let mut max_score_diff = 0.0f32;
+            for b in 0..batch_size {
+                for (&a, &c) in single_embs[b].iter().zip(batch_embs[b].iter()) {
+                    max_emb_diff = max_emb_diff.max((a - c).abs());
+                }
+                assert_eq!(single_preds[b].len(), batch_preds[b].len());
+                for (p1, p2) in single_preds[b].iter().zip(batch_preds[b].iter()) {
+                    assert_eq!(p1.character_id, p2.character_id);
+                    assert_eq!(p1.ch, p2.ch);
+                    max_score_diff = max_score_diff.max((p1.score - p2.score).abs());
+                }
+            }
+            assert!(
+                max_emb_diff < 1e-4,
+                "cls_only={cls_only} max_emb_diff={max_emb_diff}"
+            );
+            assert!(
+                max_score_diff < 1e-4,
+                "cls_only={cls_only} max_score_diff={max_score_diff}"
+            );
         }
     }
 

@@ -53,7 +53,7 @@ pub fn active_vk_device_name() -> Option<String> {
 fn use_vk_for_ops(ops: usize) -> bool {
     match compute_device() {
         ComputeDevice::Cpu => false,
-        ComputeDevice::Vk => ops >= 65_536,
+        ComputeDevice::Vk => ops >= 16_777_216,
         ComputeDevice::Auto => ops >= 16_777_216,
     }
 }
@@ -87,6 +87,123 @@ fn gemm_threads(gemm: &LittleGemm, ops: usize) -> i32 {
         let rayon_t = rayon::current_num_threads().max(1);
         rayon_t.min(max_t) as i32
     }
+}
+
+/// Row-major C[M, N] = A[M, K] @ B[N, K]^T, using a GPU-resident `B` slot when available.
+pub fn matmul_nt_cached(
+    a: &[f32],
+    b: &[f32],
+    b_vk_slot: Option<usize>,
+    out: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), n * k);
+    debug_assert_eq!(out.len(), m * n);
+
+    let ops = m * n * k;
+    if let Some(slot) = b_vk_slot {
+        if use_vk_for_ops(ops) && k % 4 == 0 {
+            if let Some(vk) = VkGemm::global() {
+                if vk.matmul_nt_cached_b(a, slot, out, m, n, k).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+    matmul_nt(a, b, out, m, n, k);
+}
+
+/// Row-major C[M, N] = A[M, K] @ B[K, N], using a GPU-resident `B` slot when available.
+pub fn matmul_nn_cached(
+    a: &[f32],
+    b: &[f32],
+    b_vk_slot: Option<usize>,
+    out: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(out.len(), m * n);
+
+    let ops = m * n * k;
+    if let Some(slot) = b_vk_slot {
+        if use_vk_for_ops(ops) && k % 4 == 0 && n % 4 == 0 {
+            if let Some(vk) = VkGemm::global() {
+                if vk.matmul_nn_cached_b(a, slot, out, m, n, k).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+    matmul_nn(a, b, out, m, n, k);
+}
+
+/// Fused linear backward:
+///   `dx_out[m, n_in] = dy[m, n_out] @ w[n_out, n_in]`
+///   `dw_acc[n_out, n_in] += dy[m, n_out]^T @ x[m, n_in]`
+/// Uses a single Vulkan command buffer submit when `w_vk_slot` is resident.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_backward_cached(
+    dy: &[f32],
+    w: &[f32],
+    w_vk_slot: Option<usize>,
+    x: &[f32],
+    dx_out: &mut [f32],
+    dw_acc: &mut [f32],
+    m: usize,
+    n_in: usize,
+    n_out: usize,
+) {
+    debug_assert_eq!(dy.len(), m * n_out);
+    debug_assert_eq!(w.len(), n_out * n_in);
+    debug_assert_eq!(x.len(), m * n_in);
+    debug_assert_eq!(dx_out.len(), m * n_in);
+    debug_assert_eq!(dw_acc.len(), n_out * n_in);
+
+    let ops = m * n_in * n_out;
+    if let Some(slot) = w_vk_slot {
+        if use_vk_for_ops(ops) && n_in % 4 == 0 && n_out % 4 == 0 {
+            if let Some(vk) = VkGemm::global() {
+                let dw_len = n_out * n_in;
+                let ok = GEMM_SCRATCH.with(|cell| {
+                    let mut sc = cell.borrow_mut();
+                    if sc.tmp.len() < dw_len {
+                        sc.tmp.resize(dw_len, 0.0);
+                    }
+                    if vk
+                        .matmul_nn_and_tn_cached_b(
+                            dy,
+                            slot,
+                            x,
+                            dx_out,
+                            &mut sc.tmp[..dw_len],
+                            m,
+                            n_in,
+                            n_out,
+                        )
+                        .is_ok()
+                    {
+                        for i in 0..dw_len {
+                            dw_acc[i] += sc.tmp[i];
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if ok {
+                    return;
+                }
+            }
+        }
+    }
+    matmul_nn_cached(dy, w, w_vk_slot, dx_out, m, n_in, n_out);
+    matmul_tn_add(dy, x, dw_acc, n_out, n_in, m);
 }
 
 /// Row-major C[M, N] = A[M, K] @ B[N, K]^T.
@@ -478,6 +595,24 @@ pub fn rmsnorm_forward(
     inv_rms_out: &mut [f32],
 ) {
     let inv_dim = 1.0 / dim as f32;
+    if rows >= 64 {
+        out.par_chunks_exact_mut(dim)
+            .zip(inv_rms_out.par_iter_mut())
+            .enumerate()
+            .for_each(|(r, (yr, inv_r))| {
+                let xr = &x[r * dim..(r + 1) * dim];
+                let mut ss = 0.0f32;
+                for &v in xr {
+                    ss += v * v;
+                }
+                let inv_rms = 1.0 / (ss * inv_dim + eps).sqrt();
+                *inv_r = inv_rms;
+                for j in 0..dim {
+                    yr[j] = xr[j] * inv_rms * w[j];
+                }
+            });
+        return;
+    }
     for r in 0..rows {
         let xr = &x[r * dim..(r + 1) * dim];
         let yr = &mut out[r * dim..(r + 1) * dim];
@@ -526,6 +661,18 @@ pub fn rmsnorm_backward_add(
 
 /// SwiGLU forward: `gate_up` is `[rows, 2 * ffn]`, `out` is `[rows, ffn]`.
 pub fn swiglu_forward(gate_up: &[f32], rows: usize, ffn: usize, out: &mut [f32]) {
+    if rows >= 64 {
+        out.par_chunks_exact_mut(ffn).enumerate().for_each(|(r, y)| {
+            let gu = &gate_up[r * 2 * ffn..(r + 1) * 2 * ffn];
+            for j in 0..ffn {
+                let g = gu[j];
+                let u = gu[ffn + j];
+                let s = 1.0 / (1.0 + (-g).exp());
+                y[j] = g * s * u;
+            }
+        });
+        return;
+    }
     for r in 0..rows {
         let gu = &gate_up[r * 2 * ffn..(r + 1) * 2 * ffn];
         let y = &mut out[r * ffn..(r + 1) * ffn];
@@ -546,6 +693,25 @@ pub fn swiglu_backward(
     ffn: usize,
     d_gate_up: &mut [f32],
 ) {
+    if rows >= 64 {
+        d_gate_up
+            .par_chunks_exact_mut(2 * ffn)
+            .enumerate()
+            .for_each(|(r, dgu)| {
+                let dy = &dout[r * ffn..(r + 1) * ffn];
+                let gu = &gate_up[r * 2 * ffn..(r + 1) * 2 * ffn];
+                for j in 0..ffn {
+                    let g = gu[j];
+                    let u = gu[ffn + j];
+                    let s = 1.0 / (1.0 + (-g).exp());
+                    let silu = g * s;
+                    let d = dy[j];
+                    dgu[j] = d * u * s * (1.0 + g * (1.0 - s));
+                    dgu[ffn + j] = d * silu;
+                }
+            });
+        return;
+    }
     for r in 0..rows {
         let dy = &dout[r * ffn..(r + 1) * ffn];
         let gu = &gate_up[r * 2 * ffn..(r + 1) * 2 * ffn];

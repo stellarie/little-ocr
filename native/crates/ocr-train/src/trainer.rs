@@ -2,12 +2,15 @@ use crate::arena::TrainArena;
 use crate::config::{QuantMode, TrainConfig};
 use crate::model::{AdamW, ModelGrads, TrainableModel};
 use crate::ops::{
-    l2_norm_backward, l2_norm_forward, matmul_nn, matmul_nn_add, matmul_nt, matmul_tn_add,
-    patchify_batch, quantize_dequantize_ste, rmsnorm_backward_add, rmsnorm_forward,
-    swiglu_backward, swiglu_forward,
+    compute_device, l2_norm_backward, l2_norm_forward, linear_backward_cached, matmul_nn,
+    matmul_nn_add, matmul_nt, matmul_nt_cached, matmul_tn_add, patchify_batch,
+    quantize_dequantize_ste, rmsnorm_backward_add, rmsnorm_forward, swiglu_backward,
+    swiglu_forward, ComputeDevice,
 };
 use crate::rss::current_rss_mb;
+use ocr_ffi::VkGemm;
 use ocr_render::BatchStreamer;
+use rayon::prelude::*;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +24,147 @@ pub struct StepMetrics {
     pub rss_mb: f64,
 }
 
+struct LayerWeightCache {
+    qkv: Vec<f32>,
+    qkv_slot: Option<usize>,
+    out: Vec<f32>,
+    out_slot: Option<usize>,
+    gate_up: Vec<f32>,
+    gate_up_slot: Option<usize>,
+    down: Vec<f32>,
+    down_slot: Option<usize>,
+}
+
+/// Per-step cache of STE-quantized layer weights, normalized prototypes, and
+/// persistent GPU-resident Vulkan buffer slots (uploaded ONCE per optimizer step).
+pub struct StepWeightCache {
+    layers: Vec<LayerWeightCache>,
+    patch_embed_slot: Option<usize>,
+    embed_proj_slot: Option<usize>,
+    proto_norm: Vec<f32>,
+    proto_inv_norm: Vec<f32>,
+    proto_slot: Option<usize>,
+    g_norm_buf: Vec<f32>,
+}
+
+impl StepWeightCache {
+    fn new(model: &TrainableModel) -> Self {
+        let h = model.config.hidden;
+        let ffn = model.config.ffn;
+        let d = model.config.embed_dim;
+        let n_classes = model.n_classes;
+        let layers = (0..model.layers.len())
+            .map(|_| LayerWeightCache {
+                qkv: vec![0.0; 3 * h * h],
+                qkv_slot: None,
+                out: vec![0.0; h * h],
+                out_slot: None,
+                gate_up: vec![0.0; 2 * ffn * h],
+                gate_up_slot: None,
+                down: vec![0.0; h * ffn],
+                down_slot: None,
+            })
+            .collect();
+        Self {
+            layers,
+            patch_embed_slot: None,
+            embed_proj_slot: None,
+            proto_norm: vec![0.0; n_classes * d],
+            proto_inv_norm: vec![0.0; n_classes],
+            proto_slot: None,
+            g_norm_buf: vec![0.0; n_classes * d],
+        }
+    }
+
+    fn prepare(&mut self, model: &TrainableModel, quant_mode: QuantMode) {
+        let h = model.config.hidden;
+        let ffn = model.config.ffn;
+        let d = model.config.embed_dim;
+
+        // 1. Quantize all transformer weights once per step (parallel across layers)
+        self.layers
+            .par_iter_mut()
+            .zip(model.layers.par_iter())
+            .for_each(|(lc, lw)| {
+                quantize_dequantize_ste(&lw.qkv, 3 * h, h, quant_mode, &mut lc.qkv);
+                quantize_dequantize_ste(&lw.out, h, h, quant_mode, &mut lc.out);
+                quantize_dequantize_ste(&lw.gate_up, 2 * ffn, h, quant_mode, &mut lc.gate_up);
+                quantize_dequantize_ste(&lw.down, h, ffn, quant_mode, &mut lc.down);
+            });
+
+        // 2. Normalize prototypes once per step (parallel across classes)
+        self.proto_norm
+            .par_chunks_exact_mut(d)
+            .zip(self.proto_inv_norm.par_iter_mut())
+            .enumerate()
+            .for_each(|(c, (pn_row, inv_n_out))| {
+                let p_row = &model.prototypes[c * d..(c + 1) * d];
+                let mut sq = 0.0f32;
+                for &v in p_row {
+                    sq += v * v;
+                }
+                let inv_n = 1.0 / sq.sqrt().max(1e-12);
+                *inv_n_out = inv_n;
+                for j in 0..d {
+                    pn_row[j] = p_row[j] * inv_n;
+                }
+            });
+
+        // Zero prototype gradient accumulator for this step
+        self.g_norm_buf.fill(0.0);
+
+        // 3. Upload all weight matrices ONCE to persistent Vulkan buffers
+        if compute_device() != ComputeDevice::Cpu {
+            if let Some(vk) = VkGemm::global() {
+                if let Ok(slot) = vk.upload_cached(self.patch_embed_slot, &model.patch_embed_w) {
+                    self.patch_embed_slot = Some(slot);
+                }
+                if let Some(ref proj) = model.embed_proj_w {
+                    if let Ok(slot) = vk.upload_cached(self.embed_proj_slot, proj) {
+                        self.embed_proj_slot = Some(slot);
+                    }
+                }
+                for lc in &mut self.layers {
+                    if let Ok(slot) = vk.upload_cached(lc.qkv_slot, &lc.qkv) {
+                        lc.qkv_slot = Some(slot);
+                    }
+                    if let Ok(slot) = vk.upload_cached(lc.out_slot, &lc.out) {
+                        lc.out_slot = Some(slot);
+                    }
+                    if let Ok(slot) = vk.upload_cached(lc.gate_up_slot, &lc.gate_up) {
+                        lc.gate_up_slot = Some(slot);
+                    }
+                    if let Ok(slot) = vk.upload_cached(lc.down_slot, &lc.down) {
+                        lc.down_slot = Some(slot);
+                    }
+                }
+                if let Ok(slot) = vk.upload_cached(self.proto_slot, &self.proto_norm) {
+                    self.proto_slot = Some(slot);
+                }
+            }
+        }
+    }
+
+    fn finalize_proto_grads(&self, grads: &mut ModelGrads, d: usize) {
+        grads
+            .prototypes
+            .par_chunks_exact_mut(d)
+            .enumerate()
+            .for_each(|(c, gp_row)| {
+                let pn_row = &self.proto_norm[c * d..(c + 1) * d];
+                let gn_row = &self.g_norm_buf[c * d..(c + 1) * d];
+                let inv_n = self.proto_inv_norm[c];
+                let mut dot_gp = 0.0f32;
+                for j in 0..d {
+                    dot_gp += gn_row[j] * pn_row[j];
+                }
+                for j in 0..d {
+                    gp_row[j] += inv_n * (gn_row[j] - pn_row[j] * dot_gp);
+                }
+            });
+    }
+}
+
 pub struct Trainer {
     pub model: TrainableModel,
     pub grads: ModelGrads,
@@ -30,6 +174,7 @@ pub struct Trainer {
     pub step: usize,
     pub ema_shadow: Option<Vec<f32>>,
     pub quant_frozen: bool,
+    pub weight_cache: StepWeightCache,
 }
 
 impl Trainer {
@@ -38,6 +183,7 @@ impl Trainer {
         let grads = ModelGrads::zeros_like(&model);
         let optim = AdamW::new(&model);
         let arena = TrainArena::new(&model, mb);
+        let weight_cache = StepWeightCache::new(&model);
         let ema_shadow = if cfg.ema_decay > 0.0 {
             Some(model.flat_weights())
         } else {
@@ -52,6 +198,7 @@ impl Trainer {
             step: 0,
             ema_shadow,
             quant_frozen: false,
+            weight_cache,
         }
     }
 
@@ -77,6 +224,45 @@ impl Trainer {
         model: &TrainableModel,
         arena: &mut TrainArena,
         grads: &mut ModelGrads,
+        images: &[f32],
+        labels: &[u32],
+        teacher_logits: Option<&[f32]>,
+        teacher_embs: Option<&[f32]>,
+        total_batch: usize,
+        cos_scale: f32,
+        margin: f32,
+        quant_mode: QuantMode,
+        kl_temp: f32,
+        kl_alpha: f32,
+        cos_weight: f32,
+        label_smoothing: f32,
+    ) -> (f32, usize) {
+        Self::forward_backward_microbatch_with_cache(
+            model,
+            arena,
+            grads,
+            None,
+            images,
+            labels,
+            teacher_logits,
+            teacher_embs,
+            total_batch,
+            cos_scale,
+            margin,
+            quant_mode,
+            kl_temp,
+            kl_alpha,
+            cos_weight,
+            label_smoothing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_backward_microbatch_with_cache(
+        model: &TrainableModel,
+        arena: &mut TrainArena,
+        grads: &mut ModelGrads,
+        mut cache: Option<&mut StepWeightCache>,
         images: &[f32],
         labels: &[u32],
         teacher_logits: Option<&[f32]>,
@@ -121,11 +307,13 @@ impl Trainer {
             let x0 = &mut arena.layers[0].x_in[..mb * seq * h];
             let patches = &arena.patches[..mb * n_patches * patch_dim];
             // Embed all patches: [mb * n_patches, patch_dim] @ [h, patch_dim]^T -> tmp
-            let mut emb_patches = &mut arena.d_tokens_tmp[..mb * n_patches * h];
-            matmul_nt(
+            let emb_patches = &mut arena.d_tokens_tmp[..mb * n_patches * h];
+            let pe_slot = cache.as_ref().and_then(|c| c.patch_embed_slot);
+            matmul_nt_cached(
                 patches,
                 &model.patch_embed_w,
-                &mut emb_patches,
+                pe_slot,
+                emb_patches,
                 mb * n_patches,
                 h,
                 patch_dim,
@@ -162,8 +350,12 @@ impl Trainer {
             }
 
             // QKV projection (with STE)
-            quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
-            let w_qkv = &arena.wq_buf[..3 * h * h];
+            let (w_qkv, qkv_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                (&c.layers[li].qkv[..3 * h * h], c.layers[li].qkv_slot)
+            } else {
+                quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
+                (&arena.wq_buf[..3 * h * h], None)
+            };
 
             if cls_only {
                 let la = &mut arena.layers[li];
@@ -272,9 +464,10 @@ impl Trainer {
                 // Full-sequence layer
                 {
                     let la = &mut arena.layers[li];
-                    matmul_nt(
+                    matmul_nt_cached(
                         &la.xn1[..mb * seq * h],
                         w_qkv,
+                        qkv_slot,
                         &mut la.qkv[..mb * seq * 3 * h],
                         mb * seq,
                         3 * h,
@@ -282,63 +475,74 @@ impl Trainer {
                     );
                 }
 
-                // Multi-head self-attention
+                // Multi-head self-attention (parallel across micro-batch)
                 {
                     let la = &mut arena.layers[li];
                     la.attn_ctx[..mb * seq * h].fill(0.0);
-                    for b in 0..mb {
-                        let qkv_b = &la.qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
-                        let ctx_b = &mut la.attn_ctx[b * seq * h..(b + 1) * seq * h];
-                        for head in 0..nh {
-                            let h_off = head * hd;
-                            for qi in 0..seq {
-                                let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
-                                let p_off = ((b * nh + head) * seq + qi) * seq;
-                                let probs = &mut la.attn_probs[p_off..p_off + seq];
-                                let mut max_l = f32::NEG_INFINITY;
-                                for ki in 0..seq {
-                                    let k_h =
-                                        &qkv_b[ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
-                                    let mut dot = 0.0f32;
-                                    for dd in 0..hd {
-                                        dot += q_h[dd] * k_h[dd];
+                    let qkv_all = &la.qkv[..mb * seq * 3 * h];
+                    let ctx_all = &mut la.attn_ctx[..mb * seq * h];
+                    let probs_all = &mut la.attn_probs[..mb * nh * seq * seq];
+                    ctx_all
+                        .par_chunks_exact_mut(seq * h)
+                        .zip(probs_all.par_chunks_exact_mut(nh * seq * seq))
+                        .enumerate()
+                        .for_each(|(b, (ctx_b, probs_b))| {
+                            let qkv_b = &qkv_all[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                            for head in 0..nh {
+                                let h_off = head * hd;
+                                for qi in 0..seq {
+                                    let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
+                                    let p_off = (head * seq + qi) * seq;
+                                    let probs = &mut probs_b[p_off..p_off + seq];
+                                    let mut max_l = f32::NEG_INFINITY;
+                                    for ki in 0..seq {
+                                        let k_h = &qkv_b
+                                            [ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
+                                        let mut dot = 0.0f32;
+                                        for dd in 0..hd {
+                                            dot += q_h[dd] * k_h[dd];
+                                        }
+                                        let val = dot * attn_scale;
+                                        probs[ki] = val;
+                                        if val > max_l {
+                                            max_l = val;
+                                        }
                                     }
-                                    let val = dot * attn_scale;
-                                    probs[ki] = val;
-                                    if val > max_l {
-                                        max_l = val;
+                                    let mut sum_e = 0.0f32;
+                                    for ki in 0..seq {
+                                        let e = (probs[ki] - max_l).exp();
+                                        probs[ki] = e;
+                                        sum_e += e;
                                     }
-                                }
-                                let mut sum_e = 0.0f32;
-                                for ki in 0..seq {
-                                    let e = (probs[ki] - max_l).exp();
-                                    probs[ki] = e;
-                                    sum_e += e;
-                                }
-                                let inv_s = 1.0 / sum_e;
-                                let out_h = &mut ctx_b[qi * h + h_off..qi * h + h_off + hd];
-                                for ki in 0..seq {
-                                    let w = probs[ki] * inv_s;
-                                    probs[ki] = w;
-                                    let v_h = &qkv_b
-                                        [ki * 3 * h + 2 * h + h_off..ki * 3 * h + 2 * h + h_off + hd];
-                                    for dd in 0..hd {
-                                        out_h[dd] += w * v_h[dd];
+                                    let inv_s = 1.0 / sum_e;
+                                    let out_h = &mut ctx_b[qi * h + h_off..qi * h + h_off + hd];
+                                    for ki in 0..seq {
+                                        let w = probs[ki] * inv_s;
+                                        probs[ki] = w;
+                                        let v_h = &qkv_b[ki * 3 * h + 2 * h + h_off
+                                            ..ki * 3 * h + 2 * h + h_off + hd];
+                                        for dd in 0..hd {
+                                            out_h[dd] += w * v_h[dd];
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
+                        });
                 }
 
                 // Attn out + residual
-                quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
-                let w_out = &arena.wq_buf[..h * h];
+                let (w_out, out_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].out[..h * h], c.layers[li].out_slot)
+                } else {
+                    quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
+                    (&arena.wq_buf[..h * h], None)
+                };
                 {
                     let la = &mut arena.layers[li];
-                    matmul_nt(
+                    matmul_nt_cached(
                         &la.attn_ctx[..mb * seq * h],
                         w_out,
+                        out_slot,
                         &mut la.x_mid[..mb * seq * h],
                         mb * seq,
                         h,
@@ -359,13 +563,24 @@ impl Trainer {
                 }
 
                 // SwiGLU MLP + residual
-                quantize_dequantize_ste(&layer_w.gate_up, 2 * ffn, h, quant_mode, &mut arena.wq_buf);
-                let w_gu = &arena.wq_buf[..2 * ffn * h];
+                let (w_gu, gu_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].gate_up[..2 * ffn * h], c.layers[li].gate_up_slot)
+                } else {
+                    quantize_dequantize_ste(
+                        &layer_w.gate_up,
+                        2 * ffn,
+                        h,
+                        quant_mode,
+                        &mut arena.wq_buf,
+                    );
+                    (&arena.wq_buf[..2 * ffn * h], None)
+                };
                 {
                     let la = &mut arena.layers[li];
-                    matmul_nt(
+                    matmul_nt_cached(
                         &la.xn2[..mb * seq * h],
                         w_gu,
+                        gu_slot,
                         &mut la.gate_up[..mb * seq * 2 * ffn],
                         mb * seq,
                         2 * ffn,
@@ -379,15 +594,20 @@ impl Trainer {
                     );
                 }
 
-                quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
-                let w_down = &arena.wq_buf[..h * ffn];
+                let (w_down, down_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].down[..h * ffn], c.layers[li].down_slot)
+                } else {
+                    quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
+                    (&arena.wq_buf[..h * ffn], None)
+                };
                 if li + 1 < n_layers {
                     let (left, right) = arena.layers.split_at_mut(li + 1);
                     let la = &left[li];
                     let next_la = &mut right[0];
-                    matmul_nt(
+                    matmul_nt_cached(
                         &la.mlp_act[..mb * seq * ffn],
                         w_down,
+                        down_slot,
                         &mut next_la.x_in[..mb * seq * h],
                         mb * seq,
                         h,
@@ -398,9 +618,10 @@ impl Trainer {
                     }
                 } else {
                     let la = &arena.layers[li];
-                    matmul_nt(
+                    matmul_nt_cached(
                         &la.mlp_act[..mb * seq * ffn],
                         w_down,
+                        down_slot,
                         &mut arena.d_tokens_tmp[..mb * seq * h],
                         mb * seq,
                         h,
@@ -428,9 +649,11 @@ impl Trainer {
         );
 
         if let Some(proj) = &model.embed_proj_w {
-            matmul_nt(
+            let proj_slot = cache.as_ref().and_then(|c| c.embed_proj_slot);
+            matmul_nt_cached(
                 &arena.final_xn[..mb * h],
                 proj,
+                proj_slot,
                 &mut arena.emb_pre[..mb * d],
                 mb,
                 d,
@@ -449,158 +672,179 @@ impl Trainer {
         );
 
         // 5. Prototype L2-norm + CosFace + Cross-Entropy (+ optional KL)
-        // Fused on the fly without materializing [n_classes, d] proto_norm (~5.2 MB saved).
-        for c in 0..n_classes {
-            let p_row = &model.prototypes[c * d..(c + 1) * d];
-            let mut sq = 0.0f32;
-            for &v in p_row {
-                sq += v * v;
-            }
-            let inv_n = 1.0 / sq.sqrt().max(1e-12);
-            arena.proto_inv_norm[c] = inv_n;
-            for b in 0..mb {
-                let e_row = &arena.emb_norm[b * d..(b + 1) * d];
-                let mut dot = 0.0f32;
-                for j in 0..d {
-                    dot += e_row[j] * p_row[j];
+        if let Some(ref c) = cache {
+            matmul_nt_cached(
+                &arena.emb_norm[..mb * d],
+                &c.proto_norm,
+                c.proto_slot,
+                &mut arena.cos_sim[..mb * n_classes],
+                mb,
+                n_classes,
+                d,
+            );
+        } else {
+            for c in 0..n_classes {
+                let p_row = &model.prototypes[c * d..(c + 1) * d];
+                let mut sq = 0.0f32;
+                for &v in p_row {
+                    sq += v * v;
                 }
-                arena.cos_sim[b * n_classes + c] = dot * inv_n;
+                let inv_n = 1.0 / sq.sqrt().max(1e-12);
+                arena.proto_inv_norm[c] = inv_n;
+                for b in 0..mb {
+                    let e_row = &arena.emb_norm[b * d..(b + 1) * d];
+                    let mut dot = 0.0f32;
+                    for j in 0..d {
+                        dot += e_row[j] * p_row[j];
+                    }
+                    arena.cos_sim[b * n_classes + c] = dot * inv_n;
+                }
             }
         }
 
         let inv_total_b = 1.0 / total_batch as f32;
         let use_kl = teacher_logits.is_some() && kl_alpha > 0.0;
         let ce_weight = if use_kl { 1.0 - kl_alpha } else { 1.0 };
+        let smooth = label_smoothing.clamp(0.0, 0.999);
+        let smooth_off = smooth / n_classes as f32;
+        let ce_grad_scale = ce_weight * cos_scale * inv_total_b;
 
-        let mut loss_sum = 0.0f32;
-        let mut correct = 0usize;
+        let (mut loss_sum, correct): (f32, usize) = arena.d_cos[..mb * n_classes]
+            .par_chunks_exact_mut(n_classes)
+            .enumerate()
+            .map(|(b, dcos_row)| {
+                let label = labels[b] as usize;
+                let cos_row = &arena.cos_sim[b * n_classes..(b + 1) * n_classes];
 
-        for b in 0..mb {
-            let label = labels[b] as usize;
-            let cos_row = &arena.cos_sim[b * n_classes..(b + 1) * n_classes];
-            let dcos_row = &mut arena.d_cos[b * n_classes..(b + 1) * n_classes];
-
-            // Top-1 accuracy on raw cosine similarity
-            let mut best_c = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for (c, &v) in cos_row.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
-                    best_c = c;
+                let mut best_c = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (c, &v) in cos_row.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_c = c;
+                    }
                 }
-            }
-            if best_c == label {
-                correct += 1;
-            }
+                let corr_b = usize::from(best_c == label);
 
-            // CosFace logits + softmax
-            let mut max_l = f32::NEG_INFINITY;
-            for c in 0..n_classes {
-                let m = if c == label { margin } else { 0.0 };
-                let l = cos_scale * (cos_row[c] - m);
-                dcos_row[c] = l;
-                if l > max_l {
-                    max_l = l;
-                }
-            }
-            let mut sum_e = 0.0f32;
-            for c in 0..n_classes {
-                let e = (dcos_row[c] - max_l).exp();
-                dcos_row[c] = e;
-                sum_e += e;
-            }
-            let inv_sum = 1.0 / sum_e;
-            let smooth = label_smoothing.clamp(0.0, 0.999);
-            let smooth_off = smooth / n_classes as f32;
-            let ce_loss = if smooth > 0.0 {
-                let mut l = 0.0f32;
+                let mut max_l = f32::NEG_INFINITY;
                 for c in 0..n_classes {
+                    let m = if c == label { margin } else { 0.0 };
+                    let l = cos_scale * (cos_row[c] - m);
+                    dcos_row[c] = l;
+                    if l > max_l {
+                        max_l = l;
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for c in 0..n_classes {
+                    let e = (dcos_row[c] - max_l).exp();
+                    dcos_row[c] = e;
+                    sum_e += e;
+                }
+                let inv_sum = 1.0 / sum_e;
+                let ce_loss = if smooth > 0.0 {
+                    let mut l = 0.0f32;
+                    for c in 0..n_classes {
+                        let target = if c == label {
+                            1.0 - smooth + smooth_off
+                        } else {
+                            smooth_off
+                        };
+                        let p = (dcos_row[c] * inv_sum).max(1e-30);
+                        l -= target * p.ln();
+                    }
+                    l
+                } else {
+                    -((dcos_row[label] * inv_sum).max(1e-30).ln())
+                };
+                let mut loss_b = ce_weight * ce_loss;
+
+                for c in 0..n_classes {
+                    let p = dcos_row[c] * inv_sum;
                     let target = if c == label {
                         1.0 - smooth + smooth_off
                     } else {
                         smooth_off
                     };
-                    let p = (dcos_row[c] * inv_sum).max(1e-30);
-                    l -= target * p.ln();
+                    dcos_row[c] = (p - target) * ce_grad_scale;
                 }
-                l
-            } else {
-                -((dcos_row[label] * inv_sum).max(1e-30).ln())
-            };
-            loss_sum += ce_weight * ce_loss;
 
-            let ce_grad_scale = ce_weight * cos_scale * inv_total_b;
+                if let Some(t_all) = teacher_logits {
+                    if kl_alpha > 0.0 {
+                        let t_row = &t_all[b * n_classes..(b + 1) * n_classes];
+                        let inv_t = 1.0 / kl_temp;
+                        let mut max_t = f32::NEG_INFINITY;
+                        let mut max_s = f32::NEG_INFINITY;
+                        for c in 0..n_classes {
+                            max_t = max_t.max(t_row[c] * inv_t);
+                            max_s = max_s.max(cos_row[c] * cos_scale * inv_t);
+                        }
+                        let mut sum_t = 0.0f32;
+                        let mut sum_s = 0.0f32;
+                        for c in 0..n_classes {
+                            sum_t += (t_row[c] * inv_t - max_t).exp();
+                            sum_s += (cos_row[c] * cos_scale * inv_t - max_s).exp();
+                        }
+                        let log_sum_t = sum_t.ln();
+                        let log_sum_s = sum_s.ln();
+                        let mut kl_b = 0.0f32;
+                        let kl_grad_scale = kl_alpha * kl_temp * cos_scale * inv_total_b;
+                        for c in 0..n_classes {
+                            let log_pt = (t_row[c] * inv_t - max_t) - log_sum_t;
+                            let log_ps = (cos_row[c] * cos_scale * inv_t - max_s) - log_sum_s;
+                            let pt = log_pt.exp();
+                            let ps = log_ps.exp();
+                            kl_b += pt * (log_pt - log_ps);
+                            dcos_row[c] += (ps - pt) * kl_grad_scale;
+                        }
+                        loss_b += kl_alpha * kl_temp * kl_temp * kl_b;
+                    }
+                }
+                (loss_b, corr_b)
+            })
+            .reduce(|| (0.0f32, 0usize), |a, b| (a.0 + b.0, a.1 + b.1));
+
+        // 6. Backward through CosFace matmul & prototype L2-norm
+        if let Some(ref mut c) = cache {
+            linear_backward_cached(
+                &arena.d_cos[..mb * n_classes],
+                &c.proto_norm,
+                c.proto_slot,
+                &arena.emb_norm[..mb * d],
+                &mut arena.d_emb_norm[..mb * d],
+                &mut c.g_norm_buf[..n_classes * d],
+                mb,
+                d,
+                n_classes,
+            );
+        } else {
+            arena.d_emb_norm[..mb * d].fill(0.0);
+            let mut g_norm = vec![0.0f32; d];
             for c in 0..n_classes {
-                let p = dcos_row[c] * inv_sum;
-                let target = if c == label {
-                    1.0 - smooth + smooth_off
-                } else {
-                    smooth_off
-                };
-                dcos_row[c] = (p - target) * ce_grad_scale;
-            }
+                let p_row = &model.prototypes[c * d..(c + 1) * d];
+                let gp_row = &mut grads.prototypes[c * d..(c + 1) * d];
+                let inv_n = arena.proto_inv_norm[c];
 
-            // Optional KL distillation
-            if let Some(t_all) = teacher_logits {
-                if kl_alpha > 0.0 {
-                    let t_row = &t_all[b * n_classes..(b + 1) * n_classes];
-                    let inv_t = 1.0 / kl_temp;
-                    let mut max_t = f32::NEG_INFINITY;
-                    let mut max_s = f32::NEG_INFINITY;
-                    for c in 0..n_classes {
-                        max_t = max_t.max(t_row[c] * inv_t);
-                        max_s = max_s.max(cos_row[c] * cos_scale * inv_t);
+                g_norm.fill(0.0);
+                for b in 0..mb {
+                    let dc = arena.d_cos[b * n_classes + c];
+                    let dc_scaled = dc * inv_n;
+                    let de_row = &mut arena.d_emb_norm[b * d..(b + 1) * d];
+                    let e_row = &arena.emb_norm[b * d..(b + 1) * d];
+                    for j in 0..d {
+                        de_row[j] += dc_scaled * p_row[j];
+                        g_norm[j] += dc * e_row[j];
                     }
-                    let mut sum_t = 0.0f32;
-                    let mut sum_s = 0.0f32;
-                    for c in 0..n_classes {
-                        sum_t += (t_row[c] * inv_t - max_t).exp();
-                        sum_s += (cos_row[c] * cos_scale * inv_t - max_s).exp();
-                    }
-                    let log_sum_t = sum_t.ln();
-                    let log_sum_s = sum_s.ln();
-                    let mut kl_b = 0.0f32;
-                    let kl_grad_scale = kl_alpha * kl_temp * cos_scale * inv_total_b;
-                    for c in 0..n_classes {
-                        let log_pt = (t_row[c] * inv_t - max_t) - log_sum_t;
-                        let log_ps = (cos_row[c] * cos_scale * inv_t - max_s) - log_sum_s;
-                        let pt = log_pt.exp();
-                        let ps = log_ps.exp();
-                        kl_b += pt * (log_pt - log_ps);
-                        dcos_row[c] += (ps - pt) * kl_grad_scale;
-                    }
-                    loss_sum += kl_alpha * kl_temp * kl_temp * kl_b;
                 }
-            }
-        }
 
-        // 6. Backward through CosFace matmul & prototype L2-norm (fused, ~10.3 MB saved)
-        arena.d_emb_norm[..mb * d].fill(0.0);
-        let mut g_norm = vec![0.0f32; d];
-        for c in 0..n_classes {
-            let p_row = &model.prototypes[c * d..(c + 1) * d];
-            let gp_row = &mut grads.prototypes[c * d..(c + 1) * d];
-            let inv_n = arena.proto_inv_norm[c];
-
-            g_norm.fill(0.0);
-            for b in 0..mb {
-                let dc = arena.d_cos[b * n_classes + c];
-                let dc_scaled = dc * inv_n;
-                let de_row = &mut arena.d_emb_norm[b * d..(b + 1) * d];
-                let e_row = &arena.emb_norm[b * d..(b + 1) * d];
+                let mut dot_gp = 0.0f32;
                 for j in 0..d {
-                    de_row[j] += dc_scaled * p_row[j];
-                    g_norm[j] += dc * e_row[j];
+                    dot_gp += g_norm[j] * (p_row[j] * inv_n);
                 }
-            }
-
-            let mut dot_gp = 0.0f32;
-            for j in 0..d {
-                dot_gp += g_norm[j] * (p_row[j] * inv_n);
-            }
-            for j in 0..d {
-                let pn = p_row[j] * inv_n;
-                gp_row[j] += inv_n * (g_norm[j] - pn * dot_gp);
+                for j in 0..d {
+                    let pn = p_row[j] * inv_n;
+                    gp_row[j] += inv_n * (g_norm[j] - pn * dot_gp);
+                }
             }
         }
 
@@ -875,24 +1119,23 @@ impl Trainer {
             } else {
                 // Full-sequence layer backward
                 // MLP down backward
-                quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
-                let w_down = &arena.wq_buf[..h * ffn];
+                let (w_down, down_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].down[..h * ffn], c.layers[li].down_slot)
+                } else {
+                    quantize_dequantize_ste(&layer_w.down, h, ffn, quant_mode, &mut arena.wq_buf);
+                    (&arena.wq_buf[..h * ffn], None)
+                };
                 let la = &arena.layers[li];
-                matmul_nn(
+                linear_backward_cached(
                     &arena.d_tokens[..mb * seq * h],
                     w_down,
-                    &mut arena.d_mlp_act[..mb * seq * ffn],
-                    mb * seq,
-                    ffn,
-                    h,
-                );
-                matmul_tn_add(
-                    &arena.d_tokens[..mb * seq * h],
+                    down_slot,
                     &la.mlp_act[..mb * seq * ffn],
+                    &mut arena.d_mlp_act[..mb * seq * ffn],
                     &mut layer_g.down,
-                    h,
-                    ffn,
                     mb * seq,
+                    ffn,
+                    h,
                 );
 
                 // SwiGLU backward
@@ -905,24 +1148,29 @@ impl Trainer {
                 );
 
                 // gate_up backward
-                quantize_dequantize_ste(&layer_w.gate_up, 2 * ffn, h, quant_mode, &mut arena.wq_buf);
-                let w_gu = &arena.wq_buf[..2 * ffn * h];
+                let (w_gu, gu_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].gate_up[..2 * ffn * h], c.layers[li].gate_up_slot)
+                } else {
+                    quantize_dequantize_ste(
+                        &layer_w.gate_up,
+                        2 * ffn,
+                        h,
+                        quant_mode,
+                        &mut arena.wq_buf,
+                    );
+                    (&arena.wq_buf[..2 * ffn * h], None)
+                };
                 let la = &arena.layers[li];
-                matmul_nn(
+                linear_backward_cached(
                     &arena.d_gate_up[..mb * seq * 2 * ffn],
                     w_gu,
-                    &mut arena.d_tokens_tmp[..mb * seq * h], // d_xn2
-                    mb * seq,
-                    h,
-                    2 * ffn,
-                );
-                matmul_tn_add(
-                    &arena.d_gate_up[..mb * seq * 2 * ffn],
+                    gu_slot,
                     &la.xn2[..mb * seq * h],
+                    &mut arena.d_tokens_tmp[..mb * seq * h],
                     &mut layer_g.gate_up,
-                    2 * ffn,
-                    h,
                     mb * seq,
+                    h,
+                    2 * ffn,
                 );
 
                 // RMSNorm 2 backward + residual into d_tokens (now holds d_x_mid)
@@ -938,88 +1186,93 @@ impl Trainer {
                 );
 
                 // Attn out backward
-                quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
-                let w_out = &arena.wq_buf[..h * h];
+                let (w_out, out_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].out[..h * h], c.layers[li].out_slot)
+                } else {
+                    quantize_dequantize_ste(&layer_w.out, h, h, quant_mode, &mut arena.wq_buf);
+                    (&arena.wq_buf[..h * h], None)
+                };
                 let la = &arena.layers[li];
-                matmul_nn(
+                linear_backward_cached(
                     &arena.d_tokens[..mb * seq * h],
                     w_out,
-                    &mut arena.d_attn_ctx[..mb * seq * h],
-                    mb * seq,
-                    h,
-                    h,
-                );
-                matmul_tn_add(
-                    &arena.d_tokens[..mb * seq * h],
+                    out_slot,
                     &la.attn_ctx[..mb * seq * h],
+                    &mut arena.d_attn_ctx[..mb * seq * h],
                     &mut layer_g.out,
-                    h,
-                    h,
                     mb * seq,
+                    h,
+                    h,
                 );
 
-                // Full-sequence attention backward
+                // Full-sequence attention backward (parallel across micro-batch)
                 arena.d_qkv[..mb * seq * 3 * h].fill(0.0);
-                let mut dp = vec![0.0f32; seq];
-                for b in 0..mb {
-                    let qkv_b = &la.qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
-                    let dqkv_b = &mut arena.d_qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
-                    let dctx_b = &arena.d_attn_ctx[b * seq * h..(b + 1) * seq * h];
-                    for head in 0..nh {
-                        let h_off = head * hd;
-                        for qi in 0..seq {
-                            let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
-                            let dctx_h = &dctx_b[qi * h + h_off..qi * h + h_off + hd];
-                            let p_off = ((b * nh + head) * seq + qi) * seq;
-                            let probs = &la.attn_probs[p_off..p_off + seq];
+                {
+                    let qkv_all = &la.qkv[..mb * seq * 3 * h];
+                    let dctx_all = &arena.d_attn_ctx[..mb * seq * h];
+                    let probs_all = &la.attn_probs[..mb * nh * seq * seq];
+                    arena.d_qkv[..mb * seq * 3 * h]
+                        .par_chunks_exact_mut(seq * 3 * h)
+                        .enumerate()
+                        .for_each(|(b, dqkv_b)| {
+                            let qkv_b = &qkv_all[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                            let dctx_b = &dctx_all[b * seq * h..(b + 1) * seq * h];
+                            let mut dp = vec![0.0f32; seq];
+                            for head in 0..nh {
+                                let h_off = head * hd;
+                                for qi in 0..seq {
+                                    let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
+                                    let dctx_h = &dctx_b[qi * h + h_off..qi * h + h_off + hd];
+                                    let p_off = ((b * nh + head) * seq + qi) * seq;
+                                    let probs = &probs_all[p_off..p_off + seq];
 
-                            let mut dot_pw = 0.0f32;
-                            for ki in 0..seq {
-                                let v_h =
-                                    &qkv_b[ki * 3 * h + 2 * h + h_off..ki * 3 * h + 2 * h + h_off + hd];
-                                let dv_h = &mut dqkv_b
-                                    [ki * 3 * h + 2 * h + h_off..ki * 3 * h + 2 * h + h_off + hd];
-                                let p = probs[ki];
-                                let mut dval = 0.0f32;
-                                for dd in 0..hd {
-                                    dval += dctx_h[dd] * v_h[dd];
-                                    dv_h[dd] += p * dctx_h[dd];
+                                    let mut dot_pw = 0.0f32;
+                                    for ki in 0..seq {
+                                        let v_h = &qkv_b[ki * 3 * h + 2 * h + h_off
+                                            ..ki * 3 * h + 2 * h + h_off + hd];
+                                        let dv_h = &mut dqkv_b[ki * 3 * h + 2 * h + h_off
+                                            ..ki * 3 * h + 2 * h + h_off + hd];
+                                        let p = probs[ki];
+                                        let mut dval = 0.0f32;
+                                        for dd in 0..hd {
+                                            dval += dctx_h[dd] * v_h[dd];
+                                            dv_h[dd] += p * dctx_h[dd];
+                                        }
+                                        dp[ki] = dval;
+                                        dot_pw += p * dval;
+                                    }
+                                    for ki in 0..seq {
+                                        let ds = probs[ki] * (dp[ki] - dot_pw) * attn_scale;
+                                        let k_h = &qkv_b
+                                            [ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
+                                        for dd in 0..hd {
+                                            dqkv_b[qi * 3 * h + h_off + dd] += ds * k_h[dd];
+                                            dqkv_b[ki * 3 * h + h + h_off + dd] += ds * q_h[dd];
+                                        }
+                                    }
                                 }
-                                dp[ki] = dval;
-                                dot_pw += p * dval;
                             }
-                            for ki in 0..seq {
-                                let ds = probs[ki] * (dp[ki] - dot_pw) * attn_scale;
-                                let k_h =
-                                    &qkv_b[ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
-                                for dd in 0..hd {
-                                    dqkv_b[qi * 3 * h + h_off + dd] += ds * k_h[dd];
-                                    dqkv_b[ki * 3 * h + h + h_off + dd] += ds * q_h[dd];
-                                }
-                            }
-                        }
-                    }
+                        });
                 }
 
                 // QKV backward into d_xn1 (d_tokens_tmp) and layer_g.qkv
-                quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
-                let w_qkv = &arena.wq_buf[..3 * h * h];
+                let (w_qkv, qkv_slot): (&[f32], Option<usize>) = if let Some(ref c) = cache {
+                    (&c.layers[li].qkv[..3 * h * h], c.layers[li].qkv_slot)
+                } else {
+                    quantize_dequantize_ste(&layer_w.qkv, 3 * h, h, quant_mode, &mut arena.wq_buf);
+                    (&arena.wq_buf[..3 * h * h], None)
+                };
                 let la = &arena.layers[li];
-                matmul_nn(
+                linear_backward_cached(
                     &arena.d_qkv[..mb * seq * 3 * h],
                     w_qkv,
-                    &mut arena.d_tokens_tmp[..mb * seq * h],
-                    mb * seq,
-                    h,
-                    3 * h,
-                );
-                matmul_tn_add(
-                    &arena.d_qkv[..mb * seq * 3 * h],
+                    qkv_slot,
                     &la.xn1[..mb * seq * h],
+                    &mut arena.d_tokens_tmp[..mb * seq * h],
                     &mut layer_g.qkv,
-                    3 * h,
-                    h,
                     mb * seq,
+                    h,
+                    3 * h,
                 );
 
                 // RMSNorm 1 backward + residual into d_tokens
@@ -1461,6 +1714,7 @@ impl Trainer {
         }
 
         self.grads.zero_in_place();
+        self.weight_cache.prepare(&self.model, self.cfg.quant_mode);
 
         let mut total_loss = 0.0f32;
         let mut total_correct = 0usize;
@@ -1480,10 +1734,11 @@ impl Trainer {
                 )
             };
 
-            let (l_sum, corr) = Self::forward_backward_microbatch(
+            let (l_sum, corr) = Self::forward_backward_microbatch_with_cache(
                 &self.model,
                 &mut self.arena,
                 &mut self.grads,
+                Some(&mut self.weight_cache),
                 img_slice,
                 &labels[start..end],
                 t_logits_slice,
@@ -1501,6 +1756,8 @@ impl Trainer {
             total_correct += corr;
             start = end;
         }
+
+        self.weight_cache.finalize_proto_grads(&mut self.grads, d);
 
         self.optim.update(
             &mut self.model,
