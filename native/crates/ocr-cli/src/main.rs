@@ -465,7 +465,25 @@ fn crop_line_chars_to_32x32_u8(
             .collect();
         let y0s: Vec<f32> = boxes.iter().map(|b| (b[1] as i32) as f32).collect();
         let y1s: Vec<f32> = boxes.iter().map(|b| (b[3] as i32) as f32).collect();
-        let em_side = percentile_f32(&char_hs, 80.0) * (32.0 / 26.0);
+        let mut em_side = percentile_f32(&char_hs, 80.0) * (32.0 / 26.0);
+        if boxes.len() >= 2 {
+            let mut pitches = Vec::with_capacity(boxes.len() - 1);
+            for w in boxes.windows(2) {
+                let cx0 = 0.5 * (w[0][0] + w[0][2]);
+                let cx1 = 0.5 * (w[1][0] + w[1][2]);
+                let dx = cx1 - cx0;
+                if dx >= em_side * 0.5 && dx <= em_side * 1.4 {
+                    pitches.push(dx);
+                }
+            }
+            if pitches.len() >= 2 {
+                let med_pitch = percentile_f32(&pitches, 50.0);
+                let pitch_em = (med_pitch - 1.0).max(1.0) * (32.0 / 26.0);
+                if pitch_em > em_side {
+                    em_side = 0.5 * (em_side + pitch_em);
+                }
+            }
+        }
         let band_y0 = percentile_f32(&y0s, 15.0);
         let band_y1 = percentile_f32(&y1s, 85.0);
         let band_cy = 0.5 * (band_y0 + band_y1);
@@ -664,7 +682,62 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let is_vn = item.category == "vn_scenes";
         let entry = per_cat.entry(item.category.clone()).or_insert((0, 0));
 
-        let batch_preds = rec.predict_topk_batch(&cells[..n], 5);
+        let mut batch_preds = rec.predict_topk_batch(&cells[..n], 5);
+        // Line-level Japanese script context: gently penalize isolated single ASCII letters
+        // (e.g. '!' -> 'l', 'り' -> 'O') when surrounded by kana/CJK.
+        let jp_count = batch_preds
+            .iter()
+            .filter(|preds| {
+                preds
+                    .first()
+                    .and_then(|p| p.ch.chars().next())
+                    .map(|c| {
+                        ('\u{3040}'..='\u{30FF}').contains(&c)
+                            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                    })
+                    .unwrap_or(false)
+            })
+            .count();
+        if jp_count >= 2 && batch_preds.len() >= 2 {
+            let is_ascii_alnum: Vec<bool> = batch_preds
+                .iter()
+                .map(|preds| {
+                    preds
+                        .first()
+                        .and_then(|p| p.ch.chars().next())
+                        .map(|c| c.is_ascii_alphanumeric())
+                        .unwrap_or(false)
+                })
+                .collect();
+            for idx in 0..batch_preds.len() {
+                let left_ascii = idx > 0 && is_ascii_alnum[idx - 1];
+                let right_ascii = idx + 1 < batch_preds.len() && is_ascii_alnum[idx + 1];
+                if !left_ascii && !right_ascii {
+                    let top_is_ascii_alpha = batch_preds[idx]
+                        .first()
+                        .and_then(|p| p.ch.chars().next())
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false);
+                    if top_is_ascii_alpha {
+                        for p in &mut batch_preds[idx] {
+                            if p.ch
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_alphabetic())
+                                .unwrap_or(false)
+                            {
+                                p.score -= 0.08;
+                            }
+                        }
+                        batch_preds[idx].sort_by(|a, b| {
+                            b.score
+                                .partial_cmp(&a.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
+                }
+            }
+        }
         for (idx, preds) in batch_preds.iter().enumerate() {
             let gt = gt_chars[idx].to_string();
             let pred = preds.first().map(|p| p.ch.as_str()).unwrap_or("");

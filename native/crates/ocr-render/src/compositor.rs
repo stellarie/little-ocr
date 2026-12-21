@@ -478,16 +478,19 @@ fn composite_vn<R: Rng>(
         }
         fill_lum
     } else {
-        // Dark external outline: dilation 0.75-1.5 output px, lum 0-30, alpha 0.85-1.0.
-        let dilate_px = (rng.gen_range(0.75_f32..=1.5_f32) * scale as f32)
-            .round()
-            .max(1.0) as usize;
-        let outline_mask = max_filter(glyph_mask, dim, dim, dilate_px);
-        let outline_lum = rng.gen_range(0.0_f32..=30.0_f32);
-        let outline_alpha = rng.gen_range(0.85_f32..=1.0_f32);
-        for i in 0..comp.len() {
-            let oa = (outline_mask[i] / 255.0) * outline_alpha;
-            comp[i] = comp[i] * (1.0 - oa) + outline_lum * oa;
+        // Dark external outline: always on in default mode, optional (55% prob) in vn_heavy
+        // so the model also sees thin-stroke white-on-dark-panel glyphs (lowres_crop has stroke_w=0).
+        if !vn_heavy || rng.gen::<f32>() < 0.55 {
+            let dilate_px = (rng.gen_range(0.75_f32..=1.5_f32) * scale as f32)
+                .round()
+                .max(1.0) as usize;
+            let outline_mask = max_filter(glyph_mask, dim, dim, dilate_px);
+            let outline_lum = rng.gen_range(0.0_f32..=30.0_f32);
+            let outline_alpha = rng.gen_range(0.85_f32..=1.0_f32);
+            for i in 0..comp.len() {
+                let oa = (outline_mask[i] / 255.0) * outline_alpha;
+                comp[i] = comp[i] * (1.0 - oa) + outline_lum * oa;
+            }
         }
 
         // Bright glyph fill: 70% white (235-255), 30% colored-luma (185-234).
@@ -547,6 +550,7 @@ fn apply_post_degradations<R: Rng>(
     rng: &mut R,
 ) -> (Vec<u8>, bool) {
     let mut degraded = false;
+    let mut jpeg_done = false;
     if cfg.lowres_p > 0.0 && rng.gen::<f32>() < cfg.lowres_p {
         degraded = true;
         let lo = cfg.lowres_min_px.min(cfg.lowres_max_px).max(1);
@@ -558,19 +562,28 @@ fn apply_post_degradations<R: Rng>(
         } else {
             resize_bilinear(&as_f32, size, size, small, small)
         };
-        let down_u8 = float_to_u8(&down);
+        let mut down_u8 = float_to_u8(&down);
+        // Apply JPEG at the low-res scale before upscaling (matches real low-res VN crops
+        // where 8x8 DCT blocks are half a character wide before 32x32 Lanczos3 upscale).
+        if cfg.jpeg_p > 0.0 && rng.gen::<f32>() < cfg.jpeg_p {
+            let q_lo = cfg.jpeg_quality_min.min(cfg.jpeg_quality_max).max(1);
+            let q_hi = cfg.jpeg_quality_min.max(cfg.jpeg_quality_max).min(95).max(q_lo);
+            let quality = rng.gen_range(q_lo..=q_hi);
+            down_u8 = jpeg_roundtrip(&down_u8, small as u32, small as u32, quality);
+            jpeg_done = true;
+        }
         let down_img = GrayImage::from_raw(small as u32, small as u32, down_u8)
             .expect("lowres down_img size mismatch");
-        let up_filter = if rng.gen::<f32>() < 0.5 {
-            FilterType::CatmullRom
-        } else {
-            FilterType::Triangle
+        let up_filter = match rng.gen_range(0..3) {
+            0 => FilterType::Lanczos3,
+            1 => FilterType::CatmullRom,
+            _ => FilterType::Triangle,
         };
         let up = image::imageops::resize(&down_img, size as u32, size as u32, up_filter);
         out = up.into_raw();
     }
 
-    if cfg.jpeg_p > 0.0 && rng.gen::<f32>() < cfg.jpeg_p {
+    if !jpeg_done && cfg.jpeg_p > 0.0 && rng.gen::<f32>() < cfg.jpeg_p {
         degraded = true;
         let q_lo = cfg.jpeg_quality_min.min(cfg.jpeg_quality_max).max(1);
         let q_hi = cfg.jpeg_quality_min.max(cfg.jpeg_quality_max).min(95).max(q_lo);

@@ -373,6 +373,22 @@ impl BatchStreamer {
         } else {
             Vec::new()
         };
+        let vn_tricky_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let c = chars[idx];
+                    ('\u{3000}'..='\u{30FF}').contains(&c)
+                        || matches!(
+                            c,
+                            '！' | '？' | '…' | '―' | 'ー' | '一' | '／' | '－' | '“' | '”' | '〜'
+                        )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let size = self.config.size;
         let pix_per_item = size * size;
@@ -389,12 +405,15 @@ impl BatchStreamer {
                 let item_seed = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut rng = SmallRng::seed_from_u64(item_seed);
                 let profile = self.config.profile_probs.sample(&mut rng);
-                let class_idx = if self.config.vn_heavy
-                    && profile == VnProfile::VnComposite
-                    && !vn_priority_indices.is_empty()
-                    && rng.gen::<f32>() < 0.60
-                {
-                    vn_priority_indices[rng.gen_range(0..vn_priority_indices.len())]
+                let class_idx = if self.config.vn_heavy && profile == VnProfile::VnComposite {
+                    let u: f32 = rng.gen();
+                    if u < 0.20 && !vn_tricky_indices.is_empty() {
+                        vn_tricky_indices[rng.gen_range(0..vn_tricky_indices.len())]
+                    } else if u < 0.65 && !vn_priority_indices.is_empty() {
+                        vn_priority_indices[rng.gen_range(0..vn_priority_indices.len())]
+                    } else {
+                        supported_indices[rng.gen_range(0..supported_indices.len())]
+                    }
                 } else {
                     supported_indices[rng.gen_range(0..supported_indices.len())]
                 };
