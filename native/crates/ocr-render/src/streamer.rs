@@ -51,20 +51,22 @@ impl FontBank {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let priority = if name.starts_with("bizudmincho-regular") {
+                let priority = if name.starts_with("notosansjp-regular") {
                     0
-                } else if name.starts_with("notosansjp-regular") {
-                    1
-                } else if name.starts_with("zenmarugothic-regular") {
-                    2
-                } else if name.starts_with("kleeone-regular") {
-                    3
                 } else if name.starts_with("shipporimincho-regular") {
-                    4
-                } else if name.starts_with("yujisyuku-regular") {
-                    5
+                    1
+                } else if name.starts_with("lxgwwenkaitc-regular") {
+                    2
                 } else if name.starts_with("notosanssc-regular") {
+                    3
+                } else if name.starts_with("bizudmincho-regular") {
+                    4
+                } else if name.starts_with("zenmarugothic-regular") {
+                    5
+                } else if name.starts_with("kleeone-regular") {
                     6
+                } else if name.starts_with("yujisyuku-regular") {
+                    7
                 } else if name.contains("bold") || name.contains("heavy") {
                     20
                 } else {
@@ -118,17 +120,32 @@ impl FontBank {
         &self.fonts[idx]
     }
 
-    /// Pick a font deterministically, preferring one that contains `ch`.
-    pub fn pick_for_char<R: Rng>(&self, ch: char, rng: &mut R) -> &FontVec {
+    /// Return true if at least one loaded font contains a non-`.notdef` glyph for `ch`.
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.fonts.iter().any(|f| f.glyph_id(ch).0 != 0)
+    }
+
+    /// Pick a font deterministically that contains a non-`.notdef` glyph for `ch`.
+    /// Returns `None` if no loaded font supports `ch`.
+    pub fn pick_for_char_checked<R: Rng>(&self, ch: char, rng: &mut R) -> Option<&FontVec> {
         let n = self.fonts.len();
+        if n == 0 {
+            return None;
+        }
         let start = rng.gen_range(0..n);
-        for offset in 0..n.min(8) {
+        for offset in 0..n {
             let f = &self.fonts[(start + offset) % n];
             if f.glyph_id(ch).0 != 0 {
-                return f;
+                return Some(f);
             }
         }
-        &self.fonts[start]
+        None
+    }
+
+    /// Pick a font deterministically, preferring one that contains `ch`.
+    pub fn pick_for_char<R: Rng>(&self, ch: char, rng: &mut R) -> &FontVec {
+        self.pick_for_char_checked(ch, rng)
+            .unwrap_or(&self.fonts[0])
     }
 }
 
@@ -236,6 +253,16 @@ impl BatchStreamer {
         assert!(!chars.is_empty(), "chars must not be empty");
         assert!(!self.fonts.is_empty(), "FontBank must not be empty");
 
+        let supported_indices: Vec<usize> = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &ch)| self.fonts.has_glyph(ch).then_some(idx))
+            .collect();
+        assert!(
+            !supported_indices.is_empty(),
+            "none of the provided chars have a non-.notdef glyph in FontBank"
+        );
+
         let size = self.config.size;
         let pix_per_item = size * size;
         let mut pixels = vec![0.0f32; batch_size * pix_per_item];
@@ -248,11 +275,14 @@ impl BatchStreamer {
             .for_each(|(i, (dst_chunk, dst_label))| {
                 let item_seed = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut rng = SmallRng::seed_from_u64(item_seed);
-                let class_idx = rng.gen_range(0..chars.len());
+                let class_idx = supported_indices[rng.gen_range(0..supported_indices.len())];
                 let ch = chars[class_idx];
                 let vertical =
                     self.config.vertical_p > 0.0 && rng.gen::<f32>() < self.config.vertical_p;
-                let font = self.fonts.pick_for_char(ch, &mut rng);
+                let font = self
+                    .fonts
+                    .pick_for_char_checked(ch, &mut rng)
+                    .expect("supported char must have a glyph in FontBank");
                 let u8_buf = render_glyph_u8(
                     ch,
                     font,

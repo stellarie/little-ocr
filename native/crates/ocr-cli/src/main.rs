@@ -29,8 +29,9 @@ fn usage() {
          \t--bgs <DIR>          Optional background images dir\n\
          \t--steps <N>          Total training steps (default: 500)\n\
          \t--batch-size <B>     Logical batch size (default: 64)\n\
-         \t--micro-batch <MB>   Arena micro-batch size (default: 4)\n\
+         \t--micro-batch <MB>   Arena micro-batch size (default: 2)\n\
          \t--lr <F32>           Peak learning rate (default: 3e-4)\n\
+         \t--margin-end <F32>   Final CosFace margin (default: 0.0 warm-start, 0.15 from-scratch)\n\
          \t--quant <MODE>       STE & export quant mode: fp32 | q8 | t2 (default: q8)\n\
          \t--log-every <N>      Log interval (default: 10)\n\
          \t--out-locr <PATH>    Output .locr path\n\
@@ -39,6 +40,15 @@ fn usage() {
 }
 
 fn main() {
+    let threads = env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(4);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
+
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
@@ -74,6 +84,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let mut out_q8pack: Option<PathBuf> = None;
     let mut log_every = 10usize;
     let mut cfg = TrainConfig::default();
+    let mut margin_end_override: Option<f32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -108,6 +119,13 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "Invalid --lr")?
             }
+            "--margin-end" => {
+                margin_end_override = Some(
+                    next_arg(args, &mut i, "--margin-end")?
+                        .parse()
+                        .map_err(|_| "Invalid --margin-end")?,
+                );
+            }
             "--quant" => cfg.quant_mode = QuantMode::from_str_lossy(&next_arg(args, &mut i, "--quant")?),
             "--log-every" => {
                 log_every = next_arg(args, &mut i, "--log-every")?
@@ -128,6 +146,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+
+    cfg.margin_end = margin_end_override.unwrap_or(if locr_in.is_some() { 0.0 } else { 0.15 });
 
     // Load fonts & backgrounds BEFORE Trainer::new so temporary image decode buffers
     // are freed before grads/adam/arena are allocated (keeps Peak RSS minimal).
@@ -243,47 +263,223 @@ struct BenchItem {
     category: String,
     image_path: String,
     text: String,
+    #[serde(default)]
+    orientation: String,
     char_boxes: Vec<[f32; 4]>,
 }
 
-/// Crop a single character box using line-relative 26/32 em-box framing into a 32x32 grayscale cell.
-fn crop_em_framed(img: &GrayImage, box_xyxy: [f32; 4], em_px: f32) -> [u8; 1024] {
-    let [x0, y0, x1, y1] = box_xyxy;
-    let cx = 0.5 * (x0 + x1);
-    let cy = 0.5 * (y0 + y1);
-    let em = em_px.max(4.0);
-    // 26 pixels of the 32x32 cell correspond to 1.0 em
-    let inv_scale = em / 26.0;
-    let w = img.width() as i32;
-    let h = img.height() as i32;
+fn percentile_f32(values: &[f32], pct: f32) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = (pct / 100.0) * (n - 1) as f32;
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (pos.ceil() as usize).min(n - 1);
+    let frac = pos - lo as f32;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
 
-    let mut cell = [0u8; 1024];
-    for r in 0..32 {
-        let sy = cy + (r as f32 - 15.5) * inv_scale;
-        let y_lo = sy.floor() as i32;
-        let fy = sy - y_lo as f32;
-        let y_hi = (y_lo + 1).clamp(0, h - 1);
-        let y_lo = y_lo.clamp(0, h - 1);
+fn border_median_u8(crop: &GrayImage) -> u8 {
+    let w = crop.width();
+    let h = crop.height();
+    if w == 0 || h == 0 {
+        return 128;
+    }
+    if h < 2 || w < 2 {
+        let mut vals: Vec<u8> = crop.as_raw().clone();
+        vals.sort_unstable();
+        return vals[vals.len() / 2];
+    }
+    let mut border = Vec::with_capacity((2 * w + 2 * h) as usize);
+    for x in 0..w {
+        border.push(crop.get_pixel(x, 0)[0]);
+        border.push(crop.get_pixel(x, h - 1)[0]);
+    }
+    for y in 0..h {
+        border.push(crop.get_pixel(0, y)[0]);
+        border.push(crop.get_pixel(w - 1, y)[0]);
+    }
+    border.sort_unstable();
+    let mid = border.len() / 2;
+    if border.len() % 2 == 1 {
+        border[mid]
+    } else {
+        ((border[mid - 1] as u16 + border[mid] as u16) / 2) as u8
+    }
+}
 
-        for c in 0..32 {
-            let sx = cx + (c as f32 - 15.5) * inv_scale;
-            let x_lo = sx.floor() as i32;
-            let fx = sx - x_lo as f32;
-            let x_hi = (x_lo + 1).clamp(0, w - 1);
-            let x_lo = x_lo.clamp(0, w - 1);
+/// Crop each char in a line preserving line-relative 26/32 em-box framing and orientation
+/// (matches `runs/vn_benchmark/run_benchmark.py:crop_line_chars_to_32x32_u8`).
+fn crop_line_chars_to_32x32_u8(
+    img: &GrayImage,
+    boxes: &[[f32; 4]],
+    orientation: &str,
+) -> Vec<[u8; 1024]> {
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+    let w_img = img.width() as i32;
+    let h_img = img.height() as i32;
+    let is_vertical = orientation == "vertical";
 
-            let p00 = img.get_pixel(x_lo as u32, y_lo as u32)[0] as f32;
-            let p10 = img.get_pixel(x_hi as u32, y_lo as u32)[0] as f32;
-            let p01 = img.get_pixel(x_lo as u32, y_hi as u32)[0] as f32;
-            let p11 = img.get_pixel(x_hi as u32, y_hi as u32)[0] as f32;
+    let mut out = Vec::with_capacity(boxes.len());
 
-            let top = p00 + (p10 - p00) * fx;
-            let bot = p01 + (p11 - p01) * fx;
-            let val = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
-            cell[r * 32 + c] = val;
+    if !is_vertical {
+        let char_hs: Vec<f32> = boxes
+            .iter()
+            .map(|b| ((b[3] as i32) - (b[1] as i32)).max(1) as f32)
+            .collect();
+        let y0s: Vec<f32> = boxes.iter().map(|b| (b[1] as i32) as f32).collect();
+        let y1s: Vec<f32> = boxes.iter().map(|b| (b[3] as i32) as f32).collect();
+        let em_side = percentile_f32(&char_hs, 80.0) * (32.0 / 26.0);
+        let band_y0 = percentile_f32(&y0s, 15.0);
+        let band_y1 = percentile_f32(&y1s, 85.0);
+        let band_cy = 0.5 * (band_y0 + band_y1);
+        let side = (em_side.round() as i32).max(8);
+
+        let mut slope = 0.0f32;
+        let mut intercept = band_cy;
+        if boxes.len() >= 3 {
+            let p50_h = percentile_f32(&char_hs, 50.0);
+            let mut pts_x = Vec::new();
+            let mut pts_y = Vec::new();
+            for (b, &h) in boxes.iter().zip(char_hs.iter()) {
+                if h >= p50_h * 0.7 {
+                    pts_x.push(0.5 * ((b[0] as i32 + b[2] as i32) as f32));
+                    pts_y.push(0.5 * ((b[1] as i32 + b[3] as i32) as f32));
+                }
+            }
+            if pts_x.len() >= 2 {
+                let min_x = pts_x.iter().copied().fold(f32::INFINITY, f32::min);
+                let max_x = pts_x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                if (max_x - min_x) > 1.0 {
+                    let n = pts_x.len() as f32;
+                    let mx = pts_x.iter().sum::<f32>() / n;
+                    let my = pts_y.iter().sum::<f32>() / n;
+                    let mut num = 0.0f32;
+                    let mut den = 0.0f32;
+                    for (&x, &y) in pts_x.iter().zip(pts_y.iter()) {
+                        let dx = x - mx;
+                        num += dx * (y - my);
+                        den += dx * dx;
+                    }
+                    if den > 1e-6 {
+                        let s = num / den;
+                        if s.abs() > 0.02 {
+                            slope = s;
+                            intercept = my - s * mx;
+                        }
+                    }
+                }
+            }
+        }
+
+        for b in boxes {
+            let hx0 = ((b[0] as i32) - 1).clamp(0, w_img - 1);
+            let hx1 = ((b[2] as i32) + 1).clamp(hx0 + 1, w_img);
+            let cw = hx1 - hx0;
+
+            let cx = 0.5 * ((b[0] as i32 + b[2] as i32) as f32);
+            let local_cy = if slope != 0.0 {
+                slope * cx + intercept
+            } else {
+                band_cy
+            };
+            let vy0_ideal = (local_cy - side as f32 / 2.0).round() as i32;
+            let vy1_ideal = vy0_ideal + side;
+            let mut vy0 = vy0_ideal.max(0);
+            let mut vy1 = vy1_ideal.min(h_img);
+            if vy1 <= vy0 {
+                vy0 = (b[1] as i32).clamp(0, h_img - 1);
+                vy1 = (b[3] as i32).clamp(vy0 + 1, h_img);
+            }
+
+            let crop = image::imageops::crop_imm(
+                img,
+                hx0 as u32,
+                vy0 as u32,
+                (hx1 - hx0) as u32,
+                (vy1 - vy0) as u32,
+            )
+            .to_image();
+            let bg = border_median_u8(&crop);
+
+            let canvas_side = side.max(cw) as u32;
+            let mut canvas = GrayImage::from_pixel(canvas_side, canvas_side, image::Luma([bg]));
+            let paste_x = ((canvas_side as i32 - cw) / 2) as i64;
+            let paste_y = ((canvas_side as i32 - side) / 2 + (vy0 - vy0_ideal)) as i64;
+            image::imageops::replace(&mut canvas, &crop, paste_x, paste_y);
+            let resized = image::imageops::resize(
+                &canvas,
+                32,
+                32,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let mut cell = [0u8; 1024];
+            cell.copy_from_slice(resized.as_raw());
+            out.push(cell);
+        }
+    } else {
+        let char_ws: Vec<f32> = boxes
+            .iter()
+            .map(|b| ((b[2] as i32) - (b[0] as i32)).max(1) as f32)
+            .collect();
+        let x0s: Vec<f32> = boxes.iter().map(|b| (b[0] as i32) as f32).collect();
+        let x1s: Vec<f32> = boxes.iter().map(|b| (b[2] as i32) as f32).collect();
+        let em_side = percentile_f32(&char_ws, 80.0) * (32.0 / 26.0);
+        let band_x0 = percentile_f32(&x0s, 15.0);
+        let band_x1 = percentile_f32(&x1s, 85.0);
+        let band_cx = 0.5 * (band_x0 + band_x1);
+        let side = (em_side.round() as i32).max(8);
+
+        for b in boxes {
+            let vy0 = ((b[1] as i32) - 1).clamp(0, h_img - 1);
+            let vy1 = ((b[3] as i32) + 1).clamp(vy0 + 1, h_img);
+            let ch = vy1 - vy0;
+
+            let hx0_ideal = (band_cx - side as f32 / 2.0).round() as i32;
+            let hx1_ideal = hx0_ideal + side;
+            let mut hx0 = hx0_ideal.max(0);
+            let mut hx1 = hx1_ideal.min(w_img);
+            if hx1 <= hx0 {
+                hx0 = (b[0] as i32).clamp(0, w_img - 1);
+                hx1 = (b[2] as i32).clamp(hx0 + 1, w_img);
+            }
+
+            let crop = image::imageops::crop_imm(
+                img,
+                hx0 as u32,
+                vy0 as u32,
+                (hx1 - hx0) as u32,
+                (vy1 - vy0) as u32,
+            )
+            .to_image();
+            let bg = border_median_u8(&crop);
+
+            let canvas_side = side.max(ch) as u32;
+            let mut canvas = GrayImage::from_pixel(canvas_side, canvas_side, image::Luma([bg]));
+            let paste_x = ((canvas_side as i32 - side) / 2 + (hx0 - hx0_ideal)) as i64;
+            let paste_y = ((canvas_side as i32 - ch) / 2) as i64;
+            image::imageops::replace(&mut canvas, &crop, paste_x, paste_y);
+            let resized = image::imageops::resize(
+                &canvas,
+                32,
+                32,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let mut cell = [0u8; 1024];
+            cell.copy_from_slice(resized.as_raw());
+            out.push(cell);
         }
     }
-    cell
+
+    out
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
@@ -332,26 +528,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("Failed to open {}: {e}", img_path.display()))?
             .to_luma8();
 
-        // Line-relative em size = median of max(w, h) across char_boxes
-        let mut sizes: Vec<f32> = item
-            .char_boxes
-            .iter()
-            .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
-            .collect();
-        sizes.sort_by(|a, b| a.total_cmp(b));
-        let em_px = if sizes.is_empty() {
-            26.0
-        } else {
-            sizes[sizes.len() / 2]
-        };
-
+        let cells = crop_line_chars_to_32x32_u8(&img, &item.char_boxes, &item.orientation);
         let gt_chars: Vec<char> = item.text.chars().collect();
-        let n = gt_chars.len().min(item.char_boxes.len());
+        let n = gt_chars.len().min(cells.len());
         let entry = per_cat.entry(item.category.clone()).or_insert((0, 0));
 
         for idx in 0..n {
-            let cell = crop_em_framed(&img, item.char_boxes[idx], em_px);
-            let preds = rec.predict_topk(&cell, 5);
+            let preds = rec.predict_topk(&cells[idx], 5);
             let gt = gt_chars[idx].to_string();
             total_chars += 1;
             entry.1 += 1;

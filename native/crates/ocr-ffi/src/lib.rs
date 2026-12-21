@@ -199,10 +199,17 @@ impl LittleGemm {
         threads: i32,
     ) -> Result<(), i32> {
         let nb = k.div_ceil(128);
-        debug_assert!(x.len() >= m * k);
-        debug_assert!(wp.len() >= n * nb * 32);
-        debug_assert!(ws.len() >= n * nb);
-        debug_assert!(y.len() >= m * n);
+        let x_req = m.checked_mul(k).expect("t2_gemm: m * k overflow");
+        let wp_req = n
+            .checked_mul(nb)
+            .and_then(|v| v.checked_mul(32))
+            .expect("t2_gemm: n * nb * 32 overflow");
+        let ws_req = n.checked_mul(nb).expect("t2_gemm: n * nb overflow");
+        let y_req = m.checked_mul(n).expect("t2_gemm: m * n overflow");
+        assert!(x.len() >= x_req, "t2_gemm: x.len()={} < {x_req}", x.len());
+        assert!(wp.len() >= wp_req, "t2_gemm: wp.len()={} < {wp_req}", wp.len());
+        assert!(ws.len() >= ws_req, "t2_gemm: ws.len()={} < {ws_req}", ws.len());
+        assert!(y.len() >= y_req, "t2_gemm: y.len()={} < {y_req}", y.len());
         let rc = unsafe {
             (self.t2_gemm)(
                 x.as_ptr(),
@@ -234,10 +241,15 @@ impl LittleGemm {
         threads: i32,
     ) -> Result<(), i32> {
         let nb = k.div_ceil(128);
-        debug_assert!(x.len() >= k);
-        debug_assert!(wp.len() >= n * nb * 32);
-        debug_assert!(ws.len() >= n * nb);
-        debug_assert!(y.len() >= n);
+        let wp_req = n
+            .checked_mul(nb)
+            .and_then(|v| v.checked_mul(32))
+            .expect("t2_gemv: n * nb * 32 overflow");
+        let ws_req = n.checked_mul(nb).expect("t2_gemv: n * nb overflow");
+        assert!(x.len() >= k, "t2_gemv: x.len()={} < {k}", x.len());
+        assert!(wp.len() >= wp_req, "t2_gemv: wp.len()={} < {wp_req}", wp.len());
+        assert!(ws.len() >= ws_req, "t2_gemv: ws.len()={} < {ws_req}", ws.len());
+        assert!(y.len() >= n, "t2_gemv: y.len()={} < {n}", y.len());
         let rc = unsafe {
             (self.t2_gemv)(
                 x.as_ptr(),
@@ -269,10 +281,17 @@ impl LittleGemm {
         threads: i32,
     ) -> Result<(), i32> {
         let nb = k.div_ceil(32);
-        debug_assert!(x.len() >= m * k);
-        debug_assert!(wq.len() >= n * nb * 32);
-        debug_assert!(ws.len() >= n * nb);
-        debug_assert!(y.len() >= m * n);
+        let x_req = m.checked_mul(k).expect("q8_gemm: m * k overflow");
+        let wq_req = n
+            .checked_mul(nb)
+            .and_then(|v| v.checked_mul(32))
+            .expect("q8_gemm: n * nb * 32 overflow");
+        let ws_req = n.checked_mul(nb).expect("q8_gemm: n * nb overflow");
+        let y_req = m.checked_mul(n).expect("q8_gemm: m * n overflow");
+        assert!(x.len() >= x_req, "q8_gemm: x.len()={} < {x_req}", x.len());
+        assert!(wq.len() >= wq_req, "q8_gemm: wq.len()={} < {wq_req}", wq.len());
+        assert!(ws.len() >= ws_req, "q8_gemm: ws.len()={} < {ws_req}", ws.len());
+        assert!(y.len() >= y_req, "q8_gemm: y.len()={} < {y_req}", y.len());
         let rc = unsafe {
             (self.q8_gemm)(
                 x.as_ptr(),
@@ -304,10 +323,15 @@ impl LittleGemm {
         threads: i32,
     ) -> Result<(), i32> {
         let nb = k.div_ceil(32);
-        debug_assert!(x.len() >= k);
-        debug_assert!(wq.len() >= n * nb * 32);
-        debug_assert!(ws.len() >= n * nb);
-        debug_assert!(y.len() >= n);
+        let wq_req = n
+            .checked_mul(nb)
+            .and_then(|v| v.checked_mul(32))
+            .expect("q8_gemv: n * nb * 32 overflow");
+        let ws_req = n.checked_mul(nb).expect("q8_gemv: n * nb overflow");
+        assert!(x.len() >= k, "q8_gemv: x.len()={} < {k}", x.len());
+        assert!(wq.len() >= wq_req, "q8_gemv: wq.len()={} < {wq_req}", wq.len());
+        assert!(ws.len() >= ws_req, "q8_gemv: ws.len()={} < {ws_req}", ws.len());
+        assert!(y.len() >= n, "q8_gemv: y.len()={} < {n}", y.len());
         let rc = unsafe {
             (self.q8_gemv)(
                 x.as_ptr(),
@@ -339,10 +363,17 @@ impl LittleGemm {
         threads: i32,
     ) -> Result<(), i32> {
         let nb = k.div_ceil(32);
-        debug_assert!(x.len() >= m * k);
-        debug_assert!(wq.len() >= n * nb * 32);
-        debug_assert!(ws.len() >= n * nb);
-        debug_assert!(y.len() >= m * n);
+        let x_req = m.checked_mul(k).expect("q8_gemm_deq: m * k overflow");
+        let wq_req = n
+            .checked_mul(nb)
+            .and_then(|v| v.checked_mul(32))
+            .expect("q8_gemm_deq: n * nb * 32 overflow");
+        let ws_req = n.checked_mul(nb).expect("q8_gemm_deq: n * nb overflow");
+        let y_req = m.checked_mul(n).expect("q8_gemm_deq: m * n overflow");
+        assert!(x.len() >= x_req, "q8_gemm_deq: x.len()={} < {x_req}", x.len());
+        assert!(wq.len() >= wq_req, "q8_gemm_deq: wq.len()={} < {wq_req}", wq.len());
+        assert!(ws.len() >= ws_req, "q8_gemm_deq: ws.len()={} < {ws_req}", ws.len());
+        assert!(y.len() >= y_req, "q8_gemm_deq: y.len()={} < {y_req}", y.len());
         let rc = unsafe {
             (self.q8_gemm_deq)(
                 x.as_ptr(),

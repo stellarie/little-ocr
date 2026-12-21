@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "ocr-cli"
 version = "0.1.0"
@@ -16,5 +14,6 @@ ocr-formats = { path = "../ocr-formats" }
 ocr-infer = { path = "../ocr-infer" }
 ocr-render = { path = "../ocr-render" }
 ocr-train = { path = "../ocr-train" }
+rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -3,6 +3,9 @@ members = [
     "crates/ocr-ffi",
     "crates/ocr-formats",
     "crates/ocr-infer",
+    "crates/ocr-render",
+    "crates/ocr-train",
+    "crates/ocr-cli",
 ]
 resolver = "2"
 

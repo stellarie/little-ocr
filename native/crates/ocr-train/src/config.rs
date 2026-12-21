@@ -81,7 +81,7 @@ impl Default for TrainConfig {
     fn default() -> Self {
         Self {
             batch_size: 64,
-            micro_batch: 4,
+            micro_batch: 2,
             total_steps: 1000,
             warmup_steps: 50,
             lr: 3e-4,
@@ -93,7 +93,7 @@ impl Default for TrainConfig {
             grad_clip: 1.0,
             cos_scale: 24.0,
             margin_start: 0.0,
-            margin_end: 0.2,
+            margin_end: 0.15,
             quant_mode: QuantMode::Q8,
             kl_temp: 1.2,
             kl_alpha: 0.0,
