@@ -18,7 +18,8 @@
 
 - **バックボーン（`.locr`）**: ビジョンエンコーダー（`32x32` グレースケール -> `6x6` ストライド 4・パディング 1 の重複パッチ -> 4 層 RMSNorm/Attention/SwiGLU（最終ブロックは CLS のみ）-> 128 次元 L2 CosFace 埋め込み）です。`fp32`・3 値化（`t2`）・`q8` 量子化に対応し、`nano`、`nano_wide`、`base` の 3 構成を用意しています。
 - **モジュラープロトタイプパック（`.q8pack`）**: 分離型の `q8` コサインプロトタイプテーブル（`136 B/prototype`）です。選択可能なパック（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）へ分割でき、単体読み込み・複数併用・再学習なしのゼロショット追加に対応します。
-- **ネイティブ Rust ワークスペース（`native/Cargo.toml`、6 クレート）**: `ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-render`、`ocr-train`、`ocr-cli` から構成され、単一のネイティブバイナリ `little-ocr` としてビルドされます。
+- **ネイティブ Rust ワークスペース（`native/Cargo.toml`、6 クレート）**: `ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-render`、`ocr-train`、`ocr-cli` から構成され、単一のネイティブバイナリ `little-ocr` としてビルドされます。さらにネイティブ Rust 製 `ocr-det`（`.ldet`）検出器（`640×360` で `48.82 ms`、ワークスペーステスト `23/23` パス）を備えます。
+- **行単位バッチ推論と日本語事前分布**: `encode_batch` / `predict_topk_batch`（`little_gemm` CPU AVX2 経由で `~277 ch/s` / `~3.6 ms/char`）、ピッチ基準の `em_side`、行レベルの日本語組版・文字種連続性事前分布に対応します。
 
 単一バイナリ `little-ocr` を実行するか、Rust から `ocr-infer` をリンクするだけで、CPU 上にてミリ秒単位で学習・評価・エクスポート・文字認識を行えます。
 
@@ -32,20 +33,30 @@
 
 ## 実測データ (´ ˘ `)
 
-以下の数値はすべて、`little-ocr bench`（`little_gemm.dll` / `liblittle_gemm.so` を使用した `StandaloneRecogniser`）による 416 枚・`7,192` 文字マルチカテゴリ評価の CPU 実測結果です。
+以下の数値はすべて、`master`（`8b436a2`）における `little-ocr bench`（`little_gemm.dll` / `liblittle_gemm.so` 使用の `StandaloneRecogniser`）および `chibipop` でのエンドツーエンド実機実行の CPU 実測結果です。
 
-### 416 枚ベンチマーク（`7,192` 文字、`little-ocr bench`）
+### チャンピオンモデル: `v3_vn_climb_r4`（ディスク容量 `3.76 MiB`）
 
-| 実行 | クラス数と範囲 | Top-1 / Top-5 | スループット（レイテンシ） | メモリ使用量 | ディスク容量 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`v2_nano_wide_10k_q8`** | 凍結チャンピオン（10,084 パン CJK + VN 句読点/英数字） | **`97.00%`** / **`99.81%`** | **`260.9 ch/s`**（`3.83 ms/char`） | **`3.62 MB`** 推論 RAM | **`3.93 MB`** |
-| **`v2_native_rust_10k_q8_clean`** | ネイティブ Rust 300 ステップ微調整（10,084 クラス、`kanken` `98.80%`、`articles` `95.71%`） | **`92.81%`** / **`99.21%`** | **`284.2 ch/s`**（`3.52 ms/char`） | **`74.53 MB`** 学習ピーク RAM（PyTorch 比 46 分の 1） | **`3.76 MB`** |
+`model.locr`（`1.67 MiB`）+ `pack.q8pack`（`2.08 MiB`、10,000 クラス: CJK + 仮名 + 句読点 + ASCII）、推論 RAM **`~3.61 MB`**、スループット **`274–277 ch/s`**（単体 `~3.6 ms/char`、`chibipop` 実機 `2.48 ms/ch` / `45.9 ms` p50）。
+
+| ベンチマーク | Top-1 / Top-5 | カテゴリ内訳 |
+| :--- | :--- | :--- |
+| **416 枚 `vn_benchmark`**（オラクル枠、`7,192` 文字） | **`98.58%`** / **`99.96%`** | `articles_graded` `99.02%`、`kanken` `99.28%`、`orientations` `97.78%`、**`vn_scenes` `98.38%`**（`hd_pastel` `98.84%`、`hd_dark` `98.02%`、`lowres_crop` `98.51%`、`tricky_glyphs` `98.15%`） |
+| **832 枚 `vn_benchmark_v2`**（オラクル枠、`14,753` 文字） | **`98.39%`** / **`99.93%`** | `articles_graded` `99.07%`、`kanken` `99.28%`、`orientations` `97.37%`、**`vn_scenes` `98.00%`**（`hd_pastel` `99.52%`、`hd_dark` `99.04%`、`lowres_crop` `95.20%`、`tricky_glyphs` `98.23%`） |
+
+### `chibipop` エンドツーエンド実機評価（`v3_vn_climb_r4` + `det_v3`、オラクル枠なし）
+
+| スイート | 結果 | ハイライト |
+| :--- | :--- | :--- |
+| **416 枚 `vn_benchmark`** | **`93.85%`** CharAcc / **`55.29%`** LineExact | **`45.9 ms` p50**（`2.48 ms/ch`）、全 `vn_scenes` サブタイプ `>92%`、`articles_graded/hard_ja` **`99.55%`** |
+| **`bench_all.py` 実機ストレススイート** | **`6.69%`** 全体 CER | `vn_hires_4lines.png`（`90/90`）、`test_500x100.png`（`61/61`）、`stress_kana_punct.png`（`23/23`）、`stress_vn_white.png`（`18/18`）で **`0.0%` CER（100% 一致）** |
 
 ### ネイティブパイプライン指標
 
 | コンポーネント | 実測性能・フットプリント |
 | :--- | :--- |
-| `ocr-infer`（`StandaloneRecogniser`） | `little_gemm` 経由で `~3.5–3.8 ms/char`、常駐メモリ `2.57–3.61 MB` |
+| `ocr-infer`（`StandaloneRecogniser`） | `little_gemm` AVX2 行バッチ推論で `~274–277 ch/s`（`~3.6 ms/char`）、推論 RAM `~3.61 MB` |
+| `ocr-det`（`.ldet` ネイティブ検出器） | `640×360` CPU 実測 **`48.82 ms`** |
 | `ocr-render`（`ab_glyph` + `rayon`） | オンザフライ VN ボックスレンダラー `16,000` グリフ/秒、32× `64×64` グレースケールタイル = `128 KB` RAM |
 | `ocr-train`（`Nano-Wide` + `TrainArena`） | 融合 CosFace 搭載の専用 5 演算子学習器、10,084 クラスで学習ピーク RAM **`74.53 MB`** |
 
@@ -71,7 +82,7 @@ Cargo がワークスペースをビルドし、単体動作する `native/targe
 cd native && cargo test --release --workspace
 ```
 
-Cargo がワークスペースの全単体・統合テストを実行し、`13/13` パスを報告します。
+Cargo がワークスペースの全単体・統合テストを実行し、`23/23` パスを報告します。
 
 ## ワークスペースと API
 
@@ -81,7 +92,7 @@ Cargo がワークスペースの全単体・統合テストを実行し、`13/1
 | :--- | :--- |
 | `ocr-formats` | `.locr`（`fp32` / `t2` / `q8`）、`.q8pack`、`TaxonomyRegistry` のバイナリ読み書きライブラリ |
 | `ocr-ffi` | `little_gemm.dll` / `liblittle_gemm.so` への実行時検証付き動的 FFI |
-| `ocr-infer` | `StandaloneRecogniser` CPU 推論ランタイム（`~3.5–3.8 ms/char`、`2.57–3.61 MB` RAM） |
+| `ocr-infer` | AVX2 行バッチ推論（`~277 ch/s`、`~3.61 MB` RAM）と日本語連続性事前分布を備えた `StandaloneRecogniser` CPU 推論ランタイム |
 | `ocr-render` | `ab_glyph` + `rayon` オンザフライ VN ボックスレンダラー（`16k` グリフ/秒、`128 KB` タイル RAM） |
 | `ocr-train` | 融合 CosFace と `TrainArena` を備えた専用 5 演算子 `Nano-Wide` 学習器（ピーク RAM `74.53 MB`） |
 | `ocr-cli` | `train`、`bench`、`export` サブコマンドを備えた単一ネイティブバイナリ `little-ocr` |
@@ -92,7 +103,9 @@ Cargo がワークスペースの全単体・統合テストを実行し、`13/1
 | :--- | :--- |
 | `StandaloneRecogniser::load(locr_path, q8pack_paths)` | `.locr` バックボーン 1 件と 1 つ以上の `.q8pack` プロトタイプテーブルを読み込み |
 | `encode(&mut self, cell_u8: &[u8; 1024])` | `32x32` の `u8` グレースケール画像を 128 次元 L2 正規化 `f32` 埋め込みへエンコード |
+| `encode_batch(&mut self, cells: &[[u8; 1024]])` | 複数の `32x32` 画像を行単位でバッチエンコードし、128 次元 L2 正規化埋め込みを返却 |
 | `predict_topk(&mut self, cell_u8: &[u8; 1024], k: usize)` | 読み込み済みの全 `.q8pack` プロトタイプをスコアリングし、top-k の `Prediction` を返却 |
+| `predict_topk_batch(&mut self, cells: &[[u8; 1024]], k: usize)` | 読み込み済みの全 `.q8pack` プロトタイプを行単位でバッチ top-k スコアリング |
 | `memory_footprint_bytes(&self)` | バックボーン・プロトタイプ・スクラッチバッファの `MemoryFootprint` 内訳を返却 |
 | `using_native_gemm(&self)` | 実行時検証済みの `little_gemm` ライブラリが有効かどうかを返却 |
 
@@ -102,8 +115,8 @@ Cargo がワークスペースの全単体・統合テストを実行し、`13/1
 use ocr_infer::StandaloneRecogniser;
 
 let mut rec = StandaloneRecogniser::load(
-    "runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr",
-    &["runs/v2_nano_wide_10k_q8/pan_cjk.q8pack"],
+    "runs/v3_vn_climb_r4/model.locr",
+    &["runs/v3_vn_climb_r4/pack.q8pack"],
 )?;
 
 let cell = [0u8; 32 * 32];
@@ -135,7 +148,7 @@ println!("{:?}", hits[0]);
 cd native && cargo build --release -p ocr-cli
 ```
 
-ワークスペースの全テストスイートを実行します（`13/13` パス）：
+ワークスペースの全テストスイートを実行します（`23/23` パス）：
 
 ```bash
 cd native && cargo test --release --workspace
@@ -150,7 +163,7 @@ native/target/release/little-ocr train --init-locr runs/v2_nano_wide_10k_q8/litt
 416 枚ベンチマークを実行します：
 
 ```bash
-native/target/release/little-ocr bench --locr runs/v2_nano_wide_10k_q8/little_ocr_v2_nano_wide.locr --pack runs/v2_nano_wide_10k_q8/pan_cjk.q8pack --manifest runs/vn_benchmark/manifest.json
+native/target/release/little-ocr bench --locr runs/v3_vn_climb_r4/model.locr --pack runs/v3_vn_climb_r4/pack.q8pack --manifest runs/vn_benchmark/manifest.json
 ```
 
 選択可能なモジュラー `.q8pack` スライスをエクスポートします：
