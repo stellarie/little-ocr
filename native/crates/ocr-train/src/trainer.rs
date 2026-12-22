@@ -8,6 +8,7 @@ use crate::ops::{
     swiglu_forward, ComputeDevice,
 };
 use crate::rss::current_rss_mb;
+use crate::vk_trainer::VkResidentTrainer;
 use ocr_ffi::VkGemm;
 use ocr_render::BatchStreamer;
 use rayon::prelude::*;
@@ -175,6 +176,7 @@ pub struct Trainer {
     pub ema_shadow: Option<Vec<f32>>,
     pub quant_frozen: bool,
     pub weight_cache: StepWeightCache,
+    pub vk_trainer: Option<VkResidentTrainer>,
 }
 
 impl Trainer {
@@ -189,6 +191,11 @@ impl Trainer {
         } else {
             None
         };
+        let vk_trainer = if compute_device() != ComputeDevice::Cpu {
+            VkResidentTrainer::try_new(&model, &cfg, mb).ok()
+        } else {
+            None
+        };
         Self {
             model,
             grads,
@@ -199,11 +206,27 @@ impl Trainer {
             ema_shadow,
             quant_frozen: false,
             weight_cache,
+            vk_trainer,
+        }
+    }
+
+    pub fn is_vk_resident(&self) -> bool {
+        self.vk_trainer.is_some()
+    }
+
+    /// Sync device-resident Vulkan weights back to `self.model` (no-op on CPU).
+    pub fn sync_from_vk(&mut self) {
+        if let Some(ref vk) = self.vk_trainer {
+            let _ = vk.sync_to_model(&mut self.model);
         }
     }
 
     /// Apply EMA shadow weights to `self.model` (no-op if EMA is disabled).
     pub fn apply_ema(&mut self) {
+        if let Some(ref vk) = self.vk_trainer {
+            let _ = vk.apply_ema_to_model(&mut self.model);
+            return;
+        }
         if let Some(ref shadow) = self.ema_shadow {
             self.model.load_flat_weights(shadow);
         }
@@ -1737,6 +1760,39 @@ impl Trainer {
                     }
                     self.quant_frozen = true;
                 }
+            }
+        }
+
+        // Fast path: 100% device-resident Vulkan training step
+        if compute_device() != ComputeDevice::Cpu
+            && live_teacher.is_none()
+            && teacher_embs.is_none()
+            && self.vk_trainer.is_some()
+        {
+            let use_kl_u32: Option<Vec<u32>> = is_vn_hard.map(|flags| {
+                flags.iter().map(|&hard| if hard { 0u32 } else { 1u32 }).collect()
+            });
+            let vk = self.vk_trainer.as_mut().unwrap();
+            if let Ok((total_loss, total_correct)) = vk.train_step(
+                images,
+                labels,
+                use_kl_u32.as_deref(),
+                teacher_logits,
+                lr,
+                margin,
+                self.quant_frozen,
+            ) {
+                self.step += 1;
+                let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                return StepMetrics {
+                    step: self.step,
+                    loss: total_loss / total_b as f32,
+                    acc: total_correct as f32 / total_b as f32,
+                    lr,
+                    margin,
+                    samples_per_sec: total_b as f64 / elapsed,
+                    rss_mb: current_rss_mb(),
+                };
             }
         }
 

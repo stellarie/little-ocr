@@ -4,6 +4,7 @@ pub mod model;
 pub mod ops;
 pub mod rss;
 pub mod trainer;
+pub mod vk_trainer;
 
 pub use arena::TrainArena;
 pub use config::{preset_config, QuantMode, TrainConfig};
@@ -11,6 +12,7 @@ pub use model::{AdamW, ModelGrads, TrainableModel};
 pub use ops::{active_vk_device_name, compute_device, set_compute_device, ComputeDevice};
 pub use rss::{current_rss_mb, peak_rss_mb};
 pub use trainer::{StepMetrics, TeacherDistiller, Trainer};
+pub use vk_trainer::VkResidentTrainer;
 
 #[cfg(test)]
 mod tests {
@@ -372,6 +374,92 @@ mod tests {
             assert_eq!(l.gate_up, frozen_gu[li], "apply_ema altered frozen layer {li} gate_up");
             assert_eq!(l.down, frozen_down[li], "apply_ema altered frozen layer {li} down");
         }
+
+        set_compute_device(prev_dev);
+    }
+
+    #[test]
+    fn vk_resident_cpu_parity() {
+        let _guard = DEVICE_TEST_LOCK.lock().unwrap();
+        let prev_dev = compute_device();
+
+        let mut cfg = preset_config("tiny", QuantMode::Fp32);
+        cfg.img_size = 16;
+        cfg.patch_size = 4;
+        cfg.stride = 4;
+        cfg.padding = 0;
+        cfg.hidden = 32;
+        cfg.n_heads = 2;
+        cfg.n_layers = 2;
+        cfg.ffn = 64;
+        cfg.embed_dim = 16;
+        cfg.final_cls_only = true;
+
+        let n_classes = 8;
+        let batch = 4;
+        let model_cpu = TrainableModel::from_random(cfg.clone(), n_classes, 4242);
+        let model_vk = model_cpu.clone();
+
+        let mut rng = SmallRng::seed_from_u64(9999);
+        let images: Vec<f32> = (0..batch * cfg.img_size * cfg.img_size)
+            .map(|_| rng.gen_range(-1.0..1.0))
+            .collect();
+        let labels = vec![0u32, 3, 5, 7];
+
+        let tcfg = TrainConfig {
+            batch_size: batch,
+            micro_batch: batch,
+            total_steps: 10,
+            warmup_steps: 0,
+            lr: 1e-3,
+            min_lr: 1e-3,
+            weight_decay: 0.01,
+            cos_scale: 8.0,
+            margin_start: 0.1,
+            margin_end: 0.1,
+            quant_mode: QuantMode::Fp32,
+            ema_decay: 0.99,
+            ..TrainConfig::default()
+        };
+
+        // CPU reference step
+        set_compute_device(ComputeDevice::Cpu);
+        let mut cpu_trainer = Trainer::new(model_cpu, tcfg.clone());
+        let cpu_m = cpu_trainer.train_step_batch(&images, &labels, None);
+
+        // VK resident step
+        set_compute_device(ComputeDevice::Vk);
+        let mut vk_trainer = Trainer::new(model_vk, tcfg);
+        if !vk_trainer.is_vk_resident() {
+            set_compute_device(prev_dev);
+            return; // skip cleanly on headless/no-GPU machines
+        }
+        let vk_m = vk_trainer.train_step_batch(&images, &labels, None);
+        vk_trainer.sync_from_vk();
+
+        let loss_diff = (cpu_m.loss - vk_m.loss).abs();
+        assert!(
+            loss_diff < 1e-4,
+            "CPU vs VK loss mismatch: cpu={} vk={} diff={}",
+            cpu_m.loss,
+            vk_m.loss,
+            loss_diff
+        );
+        assert_eq!(cpu_m.acc, vk_m.acc, "CPU vs VK acc mismatch");
+
+        let cpu_w = cpu_trainer.model.flat_weights();
+        let vk_w = vk_trainer.model.flat_weights();
+        let mut max_w_diff = 0.0f32;
+        for (&a, &b) in cpu_w.iter().zip(vk_w.iter()) {
+            let diff = (a - b).abs();
+            if diff > max_w_diff {
+                max_w_diff = diff;
+            }
+        }
+        assert!(
+            max_w_diff < 1e-4,
+            "CPU vs VK 1-step weight max_diff={max_w_diff} (expected < 1e-4)"
+        );
 
         set_compute_device(prev_dev);
     }

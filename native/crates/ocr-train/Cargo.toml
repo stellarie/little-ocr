@@ -6,6 +6,7 @@ description = "Bespoke zero-Python Rust trainer for little-ocr RecogniserV2"
 
 [dependencies]
 half = "2"
+little-vk = { path = "../../../../little-infer/vulkan" }
 ocr-ffi = { path = "../ocr-ffi" }
 ocr-formats = { path = "../ocr-formats" }
 ocr-infer = { path = "../ocr-infer" }

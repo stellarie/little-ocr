@@ -367,6 +367,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     if cfg.ema_decay > 0.0 {
         trainer.apply_ema();
         println!("Applied EMA shadow weights (decay={})", cfg.ema_decay);
+    } else {
+        trainer.sync_from_vk();
     }
 
     if let Some(path) = out_locr {
