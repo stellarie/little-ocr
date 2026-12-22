@@ -147,8 +147,12 @@ impl AugmentConfig {
     /// low-resolution and JPEG degradation rates.
     pub fn vn_heavy() -> Self {
         Self {
+            max_rotation_deg: 12.0,
+            blur_p: 0.35,
+            noise_std: 7.5,
             lowres_p: 0.35,
             jpeg_p: 0.30,
+            vertical_p: 0.30,
             profile_probs: VnProfileProbs::vn_heavy(),
             vn_heavy: true,
             ..Self::default()
@@ -649,7 +653,22 @@ pub fn render_glyph_u8_with_profile<R: Rng>(
                 composite_filled_outline(&canvas, size, scale, rng)
             } else {
                 let mut down = downsample_lanczos(&canvas, size, size, scale);
-                if profile == VnProfile::MildBow {
+                let low_contrast = cfg.vn_heavy && rng.gen::<f32>() < 0.35;
+                if low_contrast {
+                    let (bg_lum, fg_lum) = if profile == VnProfile::MildBow {
+                        let bg = rng.gen_range(195.0_f32..=248.0_f32);
+                        let fg = rng.gen_range(55.0_f32..=(bg - 38.0).clamp(55.0, 168.0));
+                        (bg, fg)
+                    } else {
+                        let bg = rng.gen_range(24.0_f32..=76.0_f32);
+                        let fg = rng.gen_range((bg + 38.0).clamp(98.0, 210.0)..=210.0);
+                        (bg, fg)
+                    };
+                    for v in &mut down {
+                        let alpha = (*v / 255.0).clamp(0.0, 1.0);
+                        *v = bg_lum * (1.0 - alpha) + fg_lum * alpha;
+                    }
+                } else if profile == VnProfile::MildBow {
                     for v in &mut down {
                         *v = 255.0 - *v;
                     }

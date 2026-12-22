@@ -452,6 +452,14 @@ impl BatchStreamer {
                             | '・'
                             | '：'
                             | '；'
+                            | '＝'
+                            | '0'
+                            | '1'
+                            | 'I'
+                            | 'O'
+                            | 'l'
+                            | 'S'
+                            | '5'
                             | 'り'
                             | 'リ'
                             | 'て'
@@ -464,6 +472,8 @@ impl BatchStreamer {
                             | 'ッ'
                             | 'ゥ'
                             | 'ツ'
+                            | 'へ'
+                            | 'ヘ'
                             | 'ゃ'
                             | 'や'
                             | 'ゅ'
@@ -586,7 +596,108 @@ impl BatchStreamer {
                                 | '▽'
                                 | '□'
                                 | '■'
+                                | '〉'
+                                | '〈'
+                                | '・'
+                                | '。'
+                                | 'ー'
+                                | '―'
+                                | '一'
+                                | 'っ'
+                                | 'つ'
+                                | 'へ'
+                                | 'ヘ'
+                                | 'て'
+                                | 'で'
                         )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let top_confusion_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    matches!(
+                        chars[idx],
+                        '，' | '・'
+                            | '）'
+                            | '〉'
+                            | 'I'
+                            | 'l'
+                            | '1'
+                            | '0'
+                            | 'O'
+                            | 'ー'
+                            | '－'
+                            | '一'
+                            | '―'
+                            | 'っ'
+                            | 'つ'
+                            | 'ぃ'
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hard_confusion_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    matches!(
+                        chars[idx],
+                        '，' | '。'
+                            | '・'
+                            | '）'
+                            | '（'
+                            | '〉'
+                            | '〈'
+                            | '＝'
+                            | '－'
+                            | 'ー'
+                            | '一'
+                            | '―'
+                            | '0'
+                            | '1'
+                            | 'I'
+                            | 'O'
+                            | 'o'
+                            | 'l'
+                            | 'S'
+                            | 's'
+                            | 'X'
+                            | 'x'
+                            | 'C'
+                            | '5'
+                            | '6'
+                            | '8'
+                            | '：'
+                            | '；'
+                            | '？'
+                            | 'っ'
+                            | 'つ'
+                            | 'へ'
+                            | 'ヘ'
+                            | '！'
+                            | '／'
+                            | 'て'
+                            | 'で'
+                            | 'い'
+                            | 'ぃ'
+                            | 'く'
+                            | 'は'
+                            | 'ほ'
+                            | 'ば'
+                            | 'ぼ'
+                            | '日'
+                            | '曰'
+                            | 'る'
+                            | 'ろ'
+                    )
                 })
                 .collect()
         } else {
@@ -666,34 +777,42 @@ impl BatchStreamer {
                 };
                 let class_idx = if self.config.vn_heavy && profile == VnProfile::VnComposite {
                     let u: f32 = rng.gen();
-                    if u < 0.12 {
+                    if u < 0.04 {
+                        pick_from(&top_confusion_indices, &mut rng)
+                    } else if u < 0.10 {
+                        pick_from(&hard_confusion_indices, &mut rng)
+                    } else if u < 0.18 {
                         pick_from(&vn_confusion_indices, &mut rng)
-                    } else if u < 0.28 {
+                    } else if u < 0.32 {
                         pick_from(&vn_tricky_indices, &mut rng)
                     } else if u < 0.50 {
                         pick_from(&vn_priority_indices, &mut rng)
-                    } else if u < 0.60 {
+                    } else if u < 0.62 {
                         pick_from(&aozora_literary_indices, &mut rng)
-                    } else if u < 0.70 {
+                    } else if u < 0.72 {
                         pick_from(&wiki_mixed_indices, &mut rng)
                     } else if u < 0.80 {
                         pick_from(&kanken_rare_indices, &mut rng)
-                    } else if u < 0.90 {
+                    } else if u < 0.88 {
                         pick_from(&hanzi_sctc_indices, &mut rng)
                     } else {
                         supported_indices[rng.gen_range(0..supported_indices.len())]
                     }
                 } else if self.config.vn_heavy {
-                    // Clean/mild profiles still get balanced Aozora, Wiki, Kanken rare, and
-                    // SC/TC Hanzi coverage alongside 60% uniform sampling across all classes.
+                    // Clean/mild profiles balance top/hard confusions, Aozora, Wiki,
+                    // Kanken rare, and SC/TC Hanzi alongside 54% uniform sampling.
                     let u: f32 = rng.gen();
-                    if u < 0.10 {
-                        pick_from(&aozora_literary_indices, &mut rng)
+                    if u < 0.03 {
+                        pick_from(&top_confusion_indices, &mut rng)
+                    } else if u < 0.08 {
+                        pick_from(&hard_confusion_indices, &mut rng)
                     } else if u < 0.20 {
-                        pick_from(&wiki_mixed_indices, &mut rng)
+                        pick_from(&aozora_literary_indices, &mut rng)
                     } else if u < 0.30 {
+                        pick_from(&wiki_mixed_indices, &mut rng)
+                    } else if u < 0.38 {
                         pick_from(&kanken_rare_indices, &mut rng)
-                    } else if u < 0.40 {
+                    } else if u < 0.46 {
                         pick_from(&hanzi_sctc_indices, &mut rng)
                     } else {
                         supported_indices[rng.gen_range(0..supported_indices.len())]

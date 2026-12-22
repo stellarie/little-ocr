@@ -667,6 +667,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut manifest_path = PathBuf::from("runs/vn_benchmark/manifest.json");
     let mut sample_n = 0usize;
     let mut seed_opt: Option<u64> = None;
+    let mut show_subtypes = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -692,6 +693,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "Invalid --seed")?,
                 )
             }
+            "--subtypes" => show_subtypes = true,
             other => return Err(format!("Unknown bench flag: {other}")),
         }
         i += 1;
@@ -724,6 +726,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut top5_hits = 0usize;
     let mut per_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut vn_subtypes: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut all_subtypes: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut vn_confusions: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut all_confusions: BTreeMap<(String, String), usize> = BTreeMap::new();
 
@@ -948,6 +951,14 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             if !hit {
                 *all_confusions.entry((gt.clone(), pred.to_string())).or_insert(0) += 1;
             }
+            if show_subtypes && !item.subtype.is_empty() {
+                let key = format!("{}/{}", item.category, item.subtype);
+                let se = all_subtypes.entry(key).or_insert((0, 0));
+                se.1 += 1;
+                if hit {
+                    se.0 += 1;
+                }
+            }
             if is_vn {
                 if !item.subtype.is_empty() {
                     let sub_e = vn_subtypes.entry(item.subtype.clone()).or_insert((0, 0));
@@ -1020,6 +1031,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 0.0
             };
             println!("  {:<20} {:>6.2}% ({}/{})", sub, pct, hits, tot);
+        }
+    }
+    if show_subtypes && !all_subtypes.is_empty() {
+        println!("All subtypes:");
+        for (sub, (hits, tot)) in &all_subtypes {
+            let pct = if *tot > 0 {
+                100.0 * *hits as f64 / *tot as f64
+            } else {
+                0.0
+            };
+            println!("  {:<28} {:>6.2}% ({}/{})", sub, pct, hits, tot);
         }
     }
     if !vn_confusions.is_empty() {

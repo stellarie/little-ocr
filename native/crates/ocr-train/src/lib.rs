@@ -391,7 +391,7 @@ mod tests {
         cfg.hidden = 32;
         cfg.n_heads = 2;
         cfg.n_layers = 2;
-        cfg.ffn = 64;
+        cfg.ffn = 128;
         cfg.embed_dim = 16;
         cfg.final_cls_only = true;
 
