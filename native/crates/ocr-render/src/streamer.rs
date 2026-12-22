@@ -17,10 +17,10 @@ pub struct FontBank {
 }
 
 impl FontBank {
-    /// Default maximum number of fonts loaded by `from_dir`.
-    pub const DEFAULT_MAX_FONTS: usize = 36;
-    /// Default total raw TTF/OTF/TTC byte budget (256 MiB) loaded by `from_dir`.
-    pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+    /// Default maximum number of fonts loaded by `from_dir` (2× expanded from 36).
+    pub const DEFAULT_MAX_FONTS: usize = 72;
+    /// Default total raw TTF/OTF/TTC byte budget (768 MiB) loaded by `from_dir`.
+    pub const DEFAULT_MAX_BYTES: usize = 768 * 1024 * 1024;
 
     /// Load up to `DEFAULT_MAX_FONTS` diverse fonts within `DEFAULT_MAX_BYTES` from `dir`
     /// plus clean Windows CJK system fonts when present.
@@ -51,6 +51,7 @@ impl FontBank {
             || name_lower.contains("msyh")
             || name_lower.contains("msjh")
             || name_lower.contains("simsun")
+            || name_lower.contains("mingliu")
             || name_lower.contains("malgun")
     }
 
@@ -77,8 +78,27 @@ impl FontBank {
             9
         } else if name == "msyh.ttc" || name == "msjh.ttc" {
             10
-        } else if name == "simsun.ttc" || name == "malgun.ttf" {
+        } else if name.starts_with("simsun.ttc")
+            || name.starts_with("mingliub.ttc")
+            || name == "malgun.ttf"
+        {
             11
+        } else if name.starts_with("notoserifjp-regular")
+            || name.starts_with("notoserifsc-regular")
+            || name.starts_with("notoseriftc-regular")
+            || name.starts_with("zenoldmincho-regular")
+            || name.starts_with("sawarabimincho-regular")
+            || name.starts_with("bizudgothic-regular")
+            || name.starts_with("bizudpgothic-regular")
+            || name.starts_with("bizudpmincho-regular")
+            || name.starts_with("zenkakugothicnew-regular")
+            || name.starts_with("kosugi-regular")
+            || name.starts_with("kosugimaru-regular")
+            || name.starts_with("iansui-regular")
+            || name.starts_with("chocolateclassicalsans-regular")
+            || name.starts_with("cactusclassicalserif-regular")
+        {
+            12
         } else if name.contains("bold")
             || name.contains("heavy")
             || name.contains("bd.")
@@ -238,8 +258,16 @@ pub struct BackgroundBank {
 }
 
 impl BackgroundBank {
+    /// Default maximum number of background tiles loaded by `from_dir`.
+    pub const DEFAULT_MAX_BACKGROUNDS: usize = 2048;
+
     /// Load up to `max_images` `.jpg`/`.jpeg`/`.png` backgrounds from `dir`.
+    /// When `dir` contains more than `max_images` files, evenly stride-samples across
+    /// the sorted list so diverse Steam VN titles are preserved.
     pub fn from_dir(dir: impl AsRef<Path>, max_images: usize) -> Self {
+        if max_images == 0 {
+            return Self::default();
+        }
         let dir = dir.as_ref();
         let Ok(entries) = fs::read_dir(dir) else {
             return Self::default();
@@ -257,10 +285,15 @@ impl BackgroundBank {
             })
             .collect();
         paths.sort();
-        paths.truncate(max_images.min(32));
+        if paths.len() > max_images {
+            let total = paths.len();
+            paths = (0..max_images)
+                .map(|i| paths[i * total / max_images].clone())
+                .collect();
+        }
 
         // Decode sequentially and crop a 128x128 native-resolution grayscale patch from each
-        // background (16 KB each; 32 patches = 512 KB total RAM, zero downscale/upscale blur).
+        // background (16 KB each; 1,726 patches = 27.0 MiB RAM, zero downscale/upscale blur).
         let mut backgrounds: Vec<Arc<GrayBackground>> = Vec::with_capacity(paths.len());
         for p in &paths {
             let Ok(img) = image::open(p) else {
@@ -383,14 +416,44 @@ impl BatchStreamer {
                         '」' | '』'
                             | '「'
                             | '『'
+                            | '《'
+                            | '》'
+                            | '〈'
+                            | '〉'
+                            | '【'
+                            | '】'
+                            | '（'
+                            | '）'
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
                             | '！'
+                            | '？'
                             | '／'
-                            | 'り'
-                            | 'リ'
+                            | '＼'
+                            | '｜'
+                            | '丨'
                             | 'ー'
                             | '－'
                             | '一'
+                            | '二'
                             | '―'
+                            | '—'
+                            | '–'
+                            | '〜'
+                            | '～'
+                            | '…'
+                            | '‥'
+                            | '、'
+                            | '。'
+                            | '，'
+                            | '．'
+                            | '・'
+                            | '：'
+                            | '；'
+                            | 'り'
+                            | 'リ'
                             | 'て'
                             | 'で'
                             | 'と'
@@ -398,12 +461,47 @@ impl BatchStreamer {
                             | 'っ'
                             | 'ぅ'
                             | 'つ'
+                            | 'ッ'
+                            | 'ゥ'
+                            | 'ツ'
                             | 'ゃ'
                             | 'や'
-                            | '…'
-                            | '、'
-                            | '。'
-                            | '？'
+                            | 'ゅ'
+                            | 'ゆ'
+                            | 'ょ'
+                            | 'よ'
+                            | 'あ'
+                            | 'ぁ'
+                            | 'い'
+                            | 'ぃ'
+                            | 'え'
+                            | 'ぇ'
+                            | 'お'
+                            | 'ぉ'
+                            | 'そ'
+                            | 'ん'
+                            | 'ノ'
+                            | 'ソ'
+                            | 'シ'
+                            | 'ミ'
+                            | 'ヨ'
+                            | 'ヲ'
+                            | 'ワ'
+                            | '未'
+                            | '末'
+                            | '土'
+                            | '士'
+                            | '日'
+                            | '曰'
+                            | '人'
+                            | '入'
+                            | '大'
+                            | '太'
+                            | '犬'
+                            | '力'
+                            | '刀'
+                            | '口'
+                            | 'ロ'
                     )
                 })
                 .collect()
@@ -419,7 +517,124 @@ impl BatchStreamer {
                     ('\u{3000}'..='\u{30FF}').contains(&c)
                         || matches!(
                             c,
-                            '！' | '？' | '…' | '―' | 'ー' | '一' | '／' | '－' | '“' | '”' | '〜'
+                            '！' | '？' | '…' | '―' | '—' | 'ー' | '一' | '／' | '－' | '“' | '”' | '〜'
+                        )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let aozora_literary_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let c = chars[idx];
+                    matches!(
+                        c,
+                        '々' | 'ゝ'
+                            | 'ゞ'
+                            | 'ヽ'
+                            | 'ヾ'
+                            | 'ゐ'
+                            | 'ゑ'
+                            | 'ヰ'
+                            | 'ヱ'
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                            | '《'
+                            | '》'
+                            | '〈'
+                            | '〉'
+                            | '、'
+                            | '。'
+                            | '…'
+                            | '―'
+                            | '・'
+                    ) || (idx < 5000 && ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let wiki_mixed_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let c = chars[idx];
+                    ('\u{0021}'..='\u{007E}').contains(&c)
+                        || ('\u{FF01}'..='\u{FF5E}').contains(&c)
+                        || matches!(
+                            c,
+                            '°' | '％'
+                                | '＋'
+                                | '－'
+                                | '×'
+                                | '÷'
+                                | '＝'
+                                | '≠'
+                                | '±'
+                                | '§'
+                                | '※'
+                                | '○'
+                                | '●'
+                                | '◎'
+                                | '△'
+                                | '▽'
+                                | '□'
+                                | '■'
+                        )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let kanken_rare_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let c = chars[idx];
+                    (idx >= 3200 && ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                        || ('\u{3400}'..='\u{4DBF}').contains(&c)
+                        || ('\u{F900}'..='\u{FAFF}').contains(&c)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hanzi_sctc_indices: Vec<usize> = if self.config.vn_heavy {
+            supported_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let c = chars[idx];
+                    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                        || matches!(
+                            c,
+                            '“' | '”'
+                                | '‘'
+                                | '’'
+                                | '，'
+                                | '。'
+                                | '！'
+                                | '？'
+                                | '；'
+                                | '：'
+                                | '（'
+                                | '）'
+                                | '《'
+                                | '》'
+                                | '〈'
+                                | '〉'
+                                | '【'
+                                | '】'
+                                | '、'
+                                | '—'
+                                | '…'
                         )
                 })
                 .collect()
@@ -442,14 +657,44 @@ impl BatchStreamer {
                 let item_seed = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let mut rng = SmallRng::seed_from_u64(item_seed);
                 let profile = self.config.profile_probs.sample(&mut rng);
+                let pick_from = |pool: &[usize], rng: &mut SmallRng| -> usize {
+                    if !pool.is_empty() {
+                        pool[rng.gen_range(0..pool.len())]
+                    } else {
+                        supported_indices[rng.gen_range(0..supported_indices.len())]
+                    }
+                };
                 let class_idx = if self.config.vn_heavy && profile == VnProfile::VnComposite {
                     let u: f32 = rng.gen();
-                    if u < 0.12 && !vn_confusion_indices.is_empty() {
-                        vn_confusion_indices[rng.gen_range(0..vn_confusion_indices.len())]
-                    } else if u < 0.30 && !vn_tricky_indices.is_empty() {
-                        vn_tricky_indices[rng.gen_range(0..vn_tricky_indices.len())]
-                    } else if u < 0.65 && !vn_priority_indices.is_empty() {
-                        vn_priority_indices[rng.gen_range(0..vn_priority_indices.len())]
+                    if u < 0.12 {
+                        pick_from(&vn_confusion_indices, &mut rng)
+                    } else if u < 0.28 {
+                        pick_from(&vn_tricky_indices, &mut rng)
+                    } else if u < 0.50 {
+                        pick_from(&vn_priority_indices, &mut rng)
+                    } else if u < 0.60 {
+                        pick_from(&aozora_literary_indices, &mut rng)
+                    } else if u < 0.70 {
+                        pick_from(&wiki_mixed_indices, &mut rng)
+                    } else if u < 0.80 {
+                        pick_from(&kanken_rare_indices, &mut rng)
+                    } else if u < 0.90 {
+                        pick_from(&hanzi_sctc_indices, &mut rng)
+                    } else {
+                        supported_indices[rng.gen_range(0..supported_indices.len())]
+                    }
+                } else if self.config.vn_heavy {
+                    // Clean/mild profiles still get balanced Aozora, Wiki, Kanken rare, and
+                    // SC/TC Hanzi coverage alongside 60% uniform sampling across all classes.
+                    let u: f32 = rng.gen();
+                    if u < 0.10 {
+                        pick_from(&aozora_literary_indices, &mut rng)
+                    } else if u < 0.20 {
+                        pick_from(&wiki_mixed_indices, &mut rng)
+                    } else if u < 0.30 {
+                        pick_from(&kanken_rare_indices, &mut rng)
+                    } else if u < 0.40 {
+                        pick_from(&hanzi_sctc_indices, &mut rng)
                     } else {
                         supported_indices[rng.gen_range(0..supported_indices.len())]
                     }

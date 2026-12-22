@@ -45,7 +45,9 @@ mod tests {
 
     fn shared_bgs() -> &'static BackgroundBank {
         static BGS: OnceLock<BackgroundBank> = OnceLock::new();
-        BGS.get_or_init(|| BackgroundBank::from_dir(repo_bg_dir(), 32))
+        BGS.get_or_init(|| {
+            BackgroundBank::from_dir(repo_bg_dir(), BackgroundBank::DEFAULT_MAX_BACKGROUNDS)
+        })
     }
 
     #[test]
@@ -128,6 +130,51 @@ mod tests {
         // Clean glyph should have non-trivial ink
         let ink_pixels = wob.iter().filter(|&&v| v > 128).count();
         assert!(ink_pixels > 20, "expected visible glyph ink, got {ink_pixels}");
+    }
+
+    #[test]
+    fn test_expanded_pools_and_vn_heavy_domains() {
+        let fonts = shared_fonts().clone();
+        let bgs = shared_bgs().clone();
+        println!(
+            "[pools] loaded fonts={} | loaded backgrounds={}",
+            fonts.len(),
+            bgs.len()
+        );
+        assert!(
+            fonts.len() >= 54,
+            "expected >=54 loaded fonts (2x expanded from 27), got {}",
+            fonts.len()
+        );
+        if repo_bg_dir().is_dir() {
+            assert!(
+                bgs.len() >= 1726,
+                "expected >=1726 loaded VN backgrounds (2x expanded from 863), got {}",
+                bgs.len()
+            );
+        }
+
+        let cfg = AugmentConfig::vn_heavy();
+        let streamer = BatchStreamer::new(fonts, bgs, cfg);
+        // Mixed domain sample: VN kana/punct, Aozora literary/iteration, Wiki ASCII/fullwidth,
+        // Kanken rare kanji, Simplified/Traditional Hanzi.
+        let chars: Vec<char> =
+            "「」『』あいうりリてでっつ々ゝゐゑABC123!?／％＝薔薇鬱龍體繁简国學漢字"
+                .chars()
+                .collect();
+        let (pix1, lab1, hard1) = streamer.render_batch_with_flags(&chars, 128, 777);
+        let (pix2, lab2, hard2) = streamer.render_batch_with_flags(&chars, 128, 777);
+        assert_eq!(pix1.len(), 128 * 32 * 32);
+        assert_eq!(lab1.len(), 128);
+        assert_eq!(hard1.len(), 128);
+        assert_eq!(pix1, pix2);
+        assert_eq!(lab1, lab2);
+        assert_eq!(hard1, hard2);
+        assert!(hard1.iter().any(|&h| h), "expected some vn_hard samples");
+        assert!(hard1.iter().any(|&h| !h), "expected some clean/mild samples");
+        for &v in &pix1 {
+            assert!((-1.0..=1.0).contains(&v), "pixel out of [-1, 1]: {v}");
+        }
     }
 
     #[test]

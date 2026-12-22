@@ -1,3 +1,6 @@
+mod mixed_bench;
+mod mixed_bench_corpus;
+
 use image::GrayImage;
 use ocr_formats::{LocrFile, Q8PackEntry, Q8PackFile, BLOCK_Q8};
 use ocr_infer::StandaloneRecogniser;
@@ -6,20 +9,24 @@ use ocr_train::{
     active_vk_device_name, peak_rss_mb, preset_config, set_compute_device, ComputeDevice,
     QuantMode, TeacherDistiller, TrainConfig, TrainableModel, Trainer,
 };
-use serde::Deserialize;
+use rand::rngs::SmallRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn usage() {
     eprintln!(
         "little-ocr — native Rust trainer, benchmark & pack exporter\n\n\
          USAGE:\n\
          \tlittle-ocr train [OPTIONS]\n\
-         \tlittle-ocr bench --locr <PATH> --q8pack <PATH> [--q8pack <PATH>...] [--manifest <PATH>]\n\
+         \tlittle-ocr bench --locr <PATH> --q8pack <PATH> [--q8pack <PATH>...] [--manifest <PATH> | --dir <DIR>] [--sample <N>] [--seed <U64>]\n\
+         \tlittle-ocr gen-mixed-bench [--out <DIR>] [--q8pack <PATH>] [--fonts <DIR>] [--bgs <DIR>] [--per-category <N>] [--seed <U64>]\n\
          \tlittle-ocr export --in-q8pack <PATH> --out-dir <DIR> [--script <ID>]\n\n\
          TRAIN OPTIONS:\n\
          \t--locr <PATH>        Warm-start .locr backbone\n\
@@ -69,6 +76,7 @@ fn main() {
     let res = match args[0].as_str() {
         "train" => cmd_train(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "gen-mixed-bench" => mixed_bench::cmd_gen_mixed_bench(&args[1..]),
         "export" => cmd_export(&args[1..]),
         other => Err(format!("Unknown subcommand: {other}")),
     };
@@ -222,7 +230,7 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let fonts = FontBank::from_dir(&fonts_dir)
         .map_err(|e| format!("Failed to load fonts from {}: {e}", fonts_dir.display()))?;
     let bgs = match bgs_dir {
-        Some(dir) => BackgroundBank::from_dir(&dir, 32),
+        Some(dir) => BackgroundBank::from_dir(&dir, BackgroundBank::DEFAULT_MAX_BACKGROUNDS),
         None => BackgroundBank::from_dir(Path::new("__nonexistent_bg_dir__"), 0),
     };
     let aug_cfg = if vn_heavy {
@@ -384,8 +392,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct BenchItem {
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct BenchItem {
     #[allow(dead_code)]
     id: String,
     category: String,
@@ -395,7 +403,30 @@ struct BenchItem {
     text: String,
     #[serde(default)]
     orientation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    font: String,
     char_boxes: Vec<[f32; 4]>,
+}
+
+fn fresh_random_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut z = nanos ^ ((process::id() as u64) << 32) ^ 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn select_sample_indices(total: usize, sample_n: usize, seed: u64) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..total).collect();
+    if sample_n > 0 && sample_n < total {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        indices.shuffle(&mut rng);
+        indices.truncate(sample_n);
+    }
+    indices
 }
 
 fn percentile_f32(values: &[f32], pct: f32) -> f32 {
@@ -634,6 +665,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut locr_path: Option<PathBuf> = None;
     let mut q8pack_paths: Vec<PathBuf> = Vec::new();
     let mut manifest_path = PathBuf::from("runs/vn_benchmark/manifest.json");
+    let mut sample_n = 0usize;
+    let mut seed_opt: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -642,6 +675,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--q8pack" => q8pack_paths.push(PathBuf::from(next_arg(args, &mut i, "--q8pack")?)),
             "--manifest" => {
                 manifest_path = PathBuf::from(next_arg(args, &mut i, "--manifest")?)
+            }
+            "--dir" => {
+                let d = PathBuf::from(next_arg(args, &mut i, "--dir")?);
+                manifest_path = d.join("manifest.json");
+            }
+            "--sample" => {
+                sample_n = next_arg(args, &mut i, "--sample")?
+                    .parse()
+                    .map_err(|_| "Invalid --sample")?
+            }
+            "--seed" => {
+                seed_opt = Some(
+                    next_arg(args, &mut i, "--seed")?
+                        .parse()
+                        .map_err(|_| "Invalid --seed")?,
+                )
             }
             other => return Err(format!("Unknown bench flag: {other}")),
         }
@@ -658,11 +707,16 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
-    let items: Vec<BenchItem> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let all_items: Vec<BenchItem> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let base_dir = manifest_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
+
+    let is_sampled = sample_n > 0 && sample_n < all_items.len();
+    let used_seed = seed_opt.unwrap_or_else(fresh_random_seed);
+    let selected = select_sample_indices(all_items.len(), sample_n, used_seed);
+    let items: Vec<&BenchItem> = selected.iter().map(|&idx| &all_items[idx]).collect();
 
     let t0 = Instant::now();
     let mut total_chars = 0usize;
@@ -671,6 +725,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut per_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut vn_subtypes: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut vn_confusions: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut all_confusions: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for item in &items {
         let img_path = base_dir.join(&item.image_path);
@@ -890,6 +945,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 top1_hits += 1;
                 entry.0 += 1;
             }
+            if !hit {
+                *all_confusions.entry((gt.clone(), pred.to_string())).or_insert(0) += 1;
+            }
             if is_vn {
                 if !item.subtype.is_empty() {
                     let sub_e = vn_subtypes.entry(item.subtype.clone()).or_insert((0, 0));
@@ -920,16 +978,31 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         0.0
     };
 
-    println!(
-        "VN Benchmark ({} images, {} chars): top1={:.2}% ({}/{}) | top5={:.2}% | {:.1} ch/s",
-        items.len(),
-        total_chars,
-        top1_pct,
-        top1_hits,
-        total_chars,
-        top5_pct,
-        total_chars as f64 / elapsed
-    );
+    if is_sampled {
+        println!(
+            "Benchmark ({} of {} images, seed={}, {} chars): top1={:.2}% ({}/{}) | top5={:.2}% | {:.1} ch/s",
+            items.len(),
+            all_items.len(),
+            used_seed,
+            total_chars,
+            top1_pct,
+            top1_hits,
+            total_chars,
+            top5_pct,
+            total_chars as f64 / elapsed
+        );
+    } else {
+        println!(
+            "VN Benchmark ({} images, {} chars): top1={:.2}% ({}/{}) | top5={:.2}% | {:.1} ch/s",
+            items.len(),
+            total_chars,
+            top1_pct,
+            top1_hits,
+            total_chars,
+            top5_pct,
+            total_chars as f64 / elapsed
+        );
+    }
     for (cat, (hits, tot)) in &per_cat {
         let pct = if *tot > 0 {
             100.0 * *hits as f64 / *tot as f64
@@ -953,6 +1026,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let mut pairs: Vec<(&(String, String), &usize)> = vn_confusions.iter().collect();
         pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         println!("Top 10 vn_scenes confusions:");
+        for ((gt, pred), count) in pairs.into_iter().take(10) {
+            println!("  '{}' -> '{}': {}", gt, pred, count);
+        }
+    } else if !all_confusions.is_empty() {
+        let mut pairs: Vec<(&(String, String), &usize)> = all_confusions.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        println!("Top 10 confusions:");
         for ((gt, pred), count) in pairs.into_iter().take(10) {
             println!("  '{}' -> '{}': {}", gt, pred, count);
         }
@@ -1025,4 +1105,30 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sample_selection_deterministic_and_unique() {
+        let a = select_sample_indices(1500, 300, 42);
+        let b = select_sample_indices(1500, 300, 42);
+        let c = select_sample_indices(1500, 300, 43);
+        assert_eq!(a.len(), 300);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        let mut uniq = a.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 300);
+        assert!(uniq.iter().all(|&i| i < 1500));
+    }
+
+    #[test]
+    fn test_sample_selection_full_when_zero_or_ge_len() {
+        assert_eq!(select_sample_indices(10, 0, 1), (0..10).collect::<Vec<_>>());
+        assert_eq!(select_sample_indices(10, 20, 1), (0..10).collect::<Vec<_>>());
+    }
 }

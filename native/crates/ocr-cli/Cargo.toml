@@ -9,11 +9,13 @@ name = "little-ocr"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ocr-formats = { path = "../ocr-formats" }
 ocr-infer = { path = "../ocr-infer" }
 ocr-render = { path = "../ocr-render" }
 ocr-train = { path = "../ocr-train" }
+rand = { version = "0.8", features = ["small_rng"] }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
