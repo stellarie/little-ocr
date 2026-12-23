@@ -76,6 +76,10 @@ native/target/release/little-ocr bench \
 | `vn` | ビジュアルノベルの会話枠・縁取り・多様な背景 |
 | `hard` | 縦書き・傾き・低コントラスト・高負荷レイアウト |
 
+### 検出・認識サンプル
+
+<p align="center"><img src="docs/samples_showcase.png" alt="5 つの評価ドメイン（kanken・wiki・aozora・vn・hard）における little-ocr の検出・認識サンプル。ocr-det のバウンディングボックスと ocr-infer の 100% 完全一致出力を示します。" width="860"></p>
+
 ## 動作要件
 
 - Rust ツールチェーン（Edition 2021、`cargo`）

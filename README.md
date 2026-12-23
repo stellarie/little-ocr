@@ -76,6 +76,10 @@ native/target/release/little-ocr bench \
 | `vn` | Visual novel dialogue boxes, outlines, and varied backgrounds |
 | `hard` | Vertical, tilted, low-contrast, and stressed typography |
 
+### Detection + OCR samples
+
+<p align="center"><img src="docs/samples_showcase.png" alt="Detection and OCR read showcase across all five evaluation domains (kanken, wiki, aozora, vn, hard) showing ocr-det bounding boxes and 100% exact ocr-infer reads." width="860"></p>
+
 ## Requirements
 
 - Rust toolchain (Edition 2021, `cargo`)

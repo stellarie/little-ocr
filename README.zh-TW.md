@@ -76,6 +76,10 @@ native/target/release/little-ocr bench \
 | `vn` | 視覺小說對話框、描邊與多樣背景 |
 | `hard` | 直排、傾斜、低對比度與壓力排版文本 |
 
+### 偵測與辨識範例
+
+<p align="center"><img src="docs/samples_showcase.png" alt="little-ocr 涵蓋五個評測領域（kanken、wiki、aozora、vn、hard）的端對端偵測與辨識範例，展示 ocr-det 偵測框與 ocr-infer 100% 精確辨識輸出。" width="860"></p>
+
 ## 系統需求
 
 - Rust 工具鏈（Edition 2021，`cargo`）
