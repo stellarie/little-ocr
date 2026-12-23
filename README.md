@@ -12,16 +12,26 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
 
 ## What is this?
 
-`little-ocr` is a 100% native Rust single-character OCR engine and trainer for Pan-CJK, Kana, punctuation, and ASCII, with zero Python and zero PyTorch dependencies.
+`little-ocr` is a 100% native Rust Pan-CJK text detector, single-character recogniser, and trainer that runs on CPU with zero Python and zero PyTorch.
 
 > All Python code (`little_ocr/`, `tests/`, `pyproject.toml`) has been removed. The previous Python baseline is frozen at git tag `v2-python-baseline-frozen`.
 
-- **Backbone (`.locr`).** 4-layer Nano-Wide ViT encoder (`32×32` grayscale → `8×8` patch grid → RMSNorm, SwiGLU, 2D decomposed `rel_pos_h`/`rel_pos_w`, CLS-only final block → 128-d L2 CosFace embedding) supporting `fp32`, ternary (`t2`), and `q8` quantization.
-- **Modular prototype packs (`.q8pack`).** Decoupled `q8` cosine-prototype tables (`136 B/prototype`) covering `10,084` CJK, kana, punctuation, and ASCII classes, sliceable into modular packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) or extensible with zero-shot characters without retraining.
-- **Native Rust workspace (`native/Cargo.toml`).** Seven crates (`ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-det`, `ocr-render`, `ocr-train`, `ocr-cli`) compiled into a single native `little-ocr` binary with the native `.ldet` text detector.
-- **Device-resident Vulkan 1.3 training (`little-vk`).** Pure-Rust glyph and scene rendering paired with GPU training (`~2,180–2,430 smp/s` on RX 6600) using Q8/T2 STE QAT, Model EMA, and asymmetric KL distillation.
+- **End-to-end CPU stack (`3.91 MiB` total).** Pairs a `56.3K`-param `.ldet` detector (`~100 KiB`), a `1.52M`-param `.locr` Nano-Wide ViT encoder, a `1.29M`-param `.q8pack` table (`10,084` classes), and an optional `64.6 KiB` line-context adapter.
+- **Native Rust workspace & Vulkan 1.3 trainer.** Seven crates (`ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-det`, `ocr-render`, `ocr-train`, `ocr-cli`) build one standalone `little-ocr` binary with pure-Rust `little-vk` GPU training.
 
-Run the `little-ocr` binary or link `ocr-infer` in Rust to detect, recognise, benchmark, export, and train Pan-CJK models in milliseconds on CPU ♡
+Run `little-ocr` or link `ocr-infer` in Rust to detect, recognise, benchmark, export, and train Pan-CJK models in milliseconds on CPU ♡
+
+<p align="center"><img src="docs/neko_walkthrough.gif" alt="Five-stage animated walkthrough of little-ocr reading the kanji 猫 from a screen crop through ocr-det detection, 8x8 patchification, 4-layer Nano-Wide ViT with 2D relative position attention, and .q8pack CosFace prototype lookup." width="860"></p>
+
+## Why 2.88M parameters read 10,084 CJK characters on CPU (´ ˘ `)
+
+Most CJK OCR stacks ship tens or hundreds of megabytes of weights behind Python or ONNX Runtime. `little-ocr` fits the entire detection-and-recognition stack into **`2.88M` parameters (`3.91 MiB`)** by designing the architecture, quantization, and runtime together:
+
+1. **Zero framework tax.** Pure Rust plus runtime-validated `little-gemm` AVX2 kernels spend CPU cycles on matrix math rather than interpreter glue or graph-runtime overhead (`~264–277 ch/s`, `~3.61 MB` RAM).
+2. **Factorized CosFace + `.q8pack`.** Instead of a heavy autoregressive decoder, a `1.52M`-param ViT maps each `32×32` crop to a `128-D` L2 unit vector, then scores all `10,084` Q8 prototypes (`136 B/class`) in one AVX2 GEMM. Decoupled tables let you slice regional packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) or add zero-shot characters without retraining.
+3. **L2-cache-sized detector (`56.3K` params).** The `~100 KiB` Q8 MobileNet-FPN `.ldet` model stays resident in CPU L2 cache (`48.8 ms` at `640×360`), pairing dynamic aspect-ratio tiling (`detect_tiled`) with polygon-masked cropping so dense lines and small glyphs stay crisp.
+4. **2D decomposed `rel_pos` + `64.6 KiB` line-context adapter.** Factorized `rel_pos_h`/`rel_pos_w` biases (`+3.56 KiB`) keep ViT attention shift-invariant across crop jitter, while an optional `64.6 KiB` bidirectional line-context adapter resolves confusable pairs (`I/l/1`, `ー/一`, `っ/つ`).
+5. **Device-resident Vulkan 1.3 QAT (`little-vk`).** Pure-Rust glyph synthesis feeds GPU training (`~2,180–2,430 smp/s` on RX 6600) with Q8/T2 STE QAT, Model EMA, and asymmetric KL distillation—so quantized weights train *inside* quantization with zero Python.
 
 ## Architecture
 
@@ -35,14 +45,11 @@ Run the `little-ocr` binary or link `ocr-infer` in Rust to detect, recognise, be
 | `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` / `1.75 MB` |
 | `base` | `256` | `8` | `512` | `128` | — |
 
-## Model footprint & speed (´ ˘ `)
+### Release [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) footprint & throughput
 
-Verified specifications for release [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) (`nano_wide` `.locr` + 10,084-class `.q8pack` + native `.ldet` detector):
-
-| Metric | Measured value |
+| Metric | Value |
 | :--- | :--- |
-| Release | [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) |
-| Disk footprint (`.locr` + `.q8pack`) | **`3.76 MiB`** |
+| Disk footprint (`.locr` + `.q8pack`) | **`3.76 MiB`** (`3.91 MiB` with `.ldet` + line-context adapter) |
 | Inference RAM (`ocr-infer`) | **`~3.61 MB`** |
 | Vocabulary coverage | **`10,084`** CJK, kana, punctuation, and ASCII classes |
 | Recognition throughput (CPU AVX2, `little-gemm`) | **`~264–277 ch/s`** |

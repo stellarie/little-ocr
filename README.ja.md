@@ -12,16 +12,26 @@
 
 ## これは何？
 
-`little-ocr` は、パン CJK 漢字・仮名・句読点・ASCII 向けの 100% ネイティブ Rust 製 1 文字 OCR エンジンおよび学習器です。Python や PyTorch への依存は一切ありません。
+`little-ocr` は、Python・PyTorch 依存ゼロで CPU 上にて動作する、100% ネイティブ Rust 製のパン CJK テキスト検出・1 文字認識・学習エンジンです。
 
 > Python コード（`little_ocr/`、`tests/`、`pyproject.toml`）はすべて削除されました。以前の Python ベースラインは Git タグ `v2-python-baseline-frozen` に凍結されています。
 
-- **バックボーン（`.locr`）。** 4 層 Nano-Wide ViT エンコーダー（`32×32` グレースケール → `8×8` パッチグリッド → RMSNorm・SwiGLU・2D 分解 `rel_pos_h`/`rel_pos_w`、最終ブロックは CLS のみ → 128 次元 L2 CosFace 埋め込み）で、`fp32`・3 値化（`t2`）・`q8` 量子化に対応します。
-- **モジュラープロトタイプパック（`.q8pack`）。** `10,084` クラスの CJK・仮名・句読点・ASCII を収めた分離型 `q8` コサインプロトタイプテーブル（`136 B/prototype`）で、選択可能なパック（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）へ分割でき、再学習なしのゼロショット追加にも対応します。
-- **ネイティブ Rust ワークスペース（`native/Cargo.toml`）。** 7 つのクレート（`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-det`、`ocr-render`、`ocr-train`、`ocr-cli`）を単一ネイティブバイナリ `little-ocr` としてビルドし、ネイティブ `.ldet` テキスト検出器を内蔵します。
-- **デバイス常駐 Vulkan 1.3 学習（`little-vk`）。** 純 Rust グリフ・シーンレンダラーと GPU 学習（RX 6600 で `~2,180–2,430 smp/s`）を組み合わせ、Q8/T2 STE QAT・Model EMA・非対称 KL 蒸留に対応します。
+- **エンドツーエンド CPU スタック（合計 `3.91 MiB`）。** `56.3K` パラメータの `.ldet` 検出器（`~100 KiB`）、`1.52M` パラメータの `.locr` Nano-Wide ViT エンコーダー、`1.29M` パラメータの `.q8pack` テーブル（`10,084` クラス）、任意の `64.6 KiB` 行コンテキストアダプターで構成されます。
+- **ネイティブ Rust ワークスペースと Vulkan 1.3 学習器。** 7 クレート（`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-det`、`ocr-render`、`ocr-train`、`ocr-cli`）から単一バイナリ `little-ocr` をビルドでき、純 Rust の `little-vk` GPU 学習を内蔵します。
 
-単一バイナリ `little-ocr` を実行するか、Rust から `ocr-infer` をリンクするだけで、CPU 上にてミリ秒単位で検出・認識・評価・エクスポート・学習を行えます ♡
+単一バイナリ `little-ocr` を実行するか Rust から `ocr-infer` をリンクするだけで、CPU 上にてミリ秒単位でパン CJK の検出・認識・評価・エクスポート・学習を行えます ♡
+
+<p align="center"><img src="docs/neko_walkthrough.gif" alt="スクリーン切り出し画像から ocr-det 検出、8x8 パッチ化、2D 相対位置アテンションを備えた 4 層 Nano-Wide ViT、.q8pack CosFace プロトタイプ検索を経て漢字「猫」を認識する 5 段階アニメーション図。" width="860"></p>
+
+## なぜ 2.88M パラメータで 10,084 文字の CJK を CPU 認識できるのか (´ ˘ `)
+
+多くの CJK OCR は Python や ONNX Runtime 上で数十〜数百 MB の重みを動かします。`little-ocr` はアーキテクチャ・量子化・ランタイムを一体設計し、検出から認識までの全スタックを **`2.88M` パラメータ（`3.91 MiB`）** に収めています：
+
+1. **フレームワーク税ゼロ。** 純 Rust と実行時検証付き `little-gemm` AVX2 カーネルにより、インタプリタやグラフ実行基盤のオーバーヘッドを省き CPU サイクルを行列演算に集中させます（`~264–277 ch/s`、`~3.61 MB` RAM）。
+2. **因子化 CosFace + `.q8pack`。** 重い自己回帰デコーダーの代わりに、`1.52M` パラメータの ViT が `32×32` 画像を `128-D` 単位ベクトルへ写像し、1 回の AVX2 GEMM で全 `10,084` 件の Q8 プロトタイプ（`136 B/クラス`）を採点します。分離テーブルにより地域別パック（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）への分割や再学習なしのゼロショット追加が可能です。
+3. **L2 キャッシュ常駐の検出器（`56.3K` パラメータ）。** `~100 KiB` の Q8 MobileNet-FPN `.ldet` は CPU の L2 キャッシュ内に収まり（`640×360` で `48.8 ms`）、動的アスペクト比タイリング（`detect_tiled`）とポリゴンマスク切り出しで小さな文字も鮮明に抽出します。
+4. **2D 分解 `rel_pos` + `64.6 KiB` 行コンテキストアダプター。** 分解型 `rel_pos_h`/`rel_pos_w`（`+3.56 KiB`）が切り出し位置の微小なズレに対するシフト不変性を保ち、任意の `64.6 KiB` 双方向行コンテキストアダプターが類似文字（`I/l/1`、`ー/一`、`っ/つ`）を判別します。
+5. **デバイス常駐 Vulkan 1.3 QAT（`little-vk`）。** 純 Rust グリフ合成から GPU 学習（RX 6600 で `~2,180–2,430 smp/s`）までを一気通貫で実行し、Q8/T2 STE QAT・Model EMA・非対称 KL 蒸留によって、量子化重みを Python なしで*量子化制約の内側*から学習します。
 
 ## アーキテクチャ
 
@@ -35,14 +45,11 @@
 | `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` / `1.75 MB` |
 | `base` | `256` | `8` | `512` | `128` | — |
 
-## モデルサイズと速度 (´ ˘ `)
+### リリース [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) サイズとスループット
 
-リリース [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2)（`nano_wide` `.locr` + 10,084 クラス `.q8pack` + ネイティブ `.ldet` 検出器）の実測仕様です：
-
-| 指標 | 実測値 |
+| 指標 | 値 |
 | :--- | :--- |
-| リリース | [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) |
-| ディスク容量（`.locr` + `.q8pack`） | **`3.76 MiB`** |
+| ディスク容量（`.locr` + `.q8pack`） | **`3.76 MiB`**（`.ldet` + 行コンテキストアダプター込みで `3.91 MiB`） |
 | 推論 RAM（`ocr-infer`） | **`~3.61 MB`** |
 | 語彙カバレッジ | **`10,084`** クラス（CJK・仮名・句読点・ASCII） |
 | 認識スループット（CPU AVX2、`little-gemm`） | **`~264–277 ch/s`** |

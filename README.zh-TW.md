@@ -12,16 +12,26 @@
 
 ## 這是什麼？
 
-`little-ocr` 是一款 100% 原生 Rust 實作的精巧型單字 OCR 引擎與訓練器，面向泛中日韓漢字、假名、標點與 ASCII，零 Python 且零 PyTorch 依賴。
+`little-ocr` 是一款 100% 原生 Rust 實作的泛中日韓文字偵測、單字辨識與訓練引擎，純 CPU 執行，零 Python 且零 PyTorch 依賴。
 
 > 所有 Python 程式碼（`little_ocr/`、`tests/`、`pyproject.toml`）皆已移除；先前的 Python 基線已凍結於 Git 標籤 `v2-python-baseline-frozen`。
 
-- **主幹網路（`.locr`）。** 4 層 Nano-Wide ViT 視覺編碼器（`32×32` 灰階輸入 → `8×8` 分塊網格 → RMSNorm、SwiGLU、二維分解 `rel_pos_h`/`rel_pos_w`，末層僅保留 CLS → 128 維 L2 CosFace 向量），支援 `fp32`、三值化（`t2`）與 `q8` 量化。
-- **模組化原型包（`.q8pack`）。** 解耦的 `q8` 餘弦原型表（`136 B/prototype`），涵蓋 `10,084` 類 CJK、假名、標點與 ASCII 字元，可切分為獨立原型包（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`），或免重新訓練擴充零樣本字元。
-- **原生 Rust 工作區（`native/Cargo.toml`）。** 7 個 crate（`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-det`、`ocr-render`、`ocr-train`、`ocr-cli`）編譯為單一原生二進位檔 `little-ocr`，內建原生 `.ldet` 文字偵測器。
-- **裝置常駐 Vulkan 1.3 訓練（`little-vk`）。** 純 Rust 字形與場景算繪搭配 GPU 訓練（RX 6600 約 `~2,180–2,430 smp/s`），支援 Q8/T2 STE QAT、Model EMA 與非對稱 KL 蒸餾。
+- **端對端 CPU 技術棧（總計 `3.91 MiB`）。** 結合 `56.3K` 參數的 `.ldet` 偵測器（`~100 KiB`）、`1.52M` 參數的 `.locr` Nano-Wide ViT 編碼器、`1.29M` 參數的 `.q8pack` 原型表（`10,084` 類）以及選用的 `64.6 KiB` 行上下文配接器。
+- **原生 Rust 工作區與 Vulkan 1.3 訓練器。** 7 個 crate（`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-det`、`ocr-render`、`ocr-train`、`ocr-cli`）編譯為單一 `little-ocr` 二進位檔，內建純 Rust `little-vk` GPU 訓練。
 
-直接執行 `little-ocr` 二進位檔或在 Rust 中連結 `ocr-infer`，即可於 CPU 上以毫秒級延遲完成偵測、辨識、評測、匯出與訓練 ♡
+直接執行 `little-ocr` 或在 Rust 中連結 `ocr-infer`，即可於 CPU 上以毫秒級延遲完成泛中日韓偵測、辨識、評測、匯出與訓練 ♡
+
+<p align="center"><img src="docs/neko_walkthrough.gif" alt="little-ocr 辨識漢字貓的五階段流程動圖：依序展示螢幕裁剪輸入、ocr-det 文字偵測、8x8 分塊網格、具二維相對位置注意力的 4 層 Nano-Wide ViT 以及 .q8pack CosFace 原型檢索。" width="860"></p>
+
+## 為什麼 2.88M 參數能在 CPU 上讀懂 10,084 個 CJK 字元 (´ ˘ `)
+
+多數 CJK OCR 方案依賴 Python 或 ONNX Runtime，動輒需要數十至數百 MB 權重。`little-ocr` 將架構設計、量化策略與執行期協同最佳化，把完整的偵測與辨識棧收進 **`2.88M` 參數（`3.91 MiB`）**：
+
+1. **零框架稅。** 純 Rust 搭配執行期驗證的 `little-gemm` AVX2 核心，讓 CPU 週期全數用於矩陣運算，省去直譯器與圖執行期負擔（`~264–277 ch/s`，`~3.61 MB` 記憶體）。
+2. **因子化 CosFace + `.q8pack`。** 以 `1.52M` 參數 ViT 將 `32×32` 切片編碼為 `128-D` 單位向量，再透過單次 AVX2 GEMM 與 `10,084` 個 Q8 原型（`136 B/類`）內積，省去沉重的自回歸解碼器；解耦原型表可按區域切分（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`）或免重訓零樣本擴字。
+3. **L2 快取級偵測器（`56.3K` 參數）。** `~100 KiB` 的 Q8 MobileNet-FPN `.ldet` 模型可常駐 CPU L2 快取（`640×360` 僅 `48.8 ms`），搭配動態寬高比分塊（`detect_tiled`）與多邊形遮罩裁剪，保留密集文本與小字的銳利輪廓。
+4. **二維分解 `rel_pos` + `64.6 KiB` 行上下文配接器。** 分解式 `rel_pos_h`/`rel_pos_w` 偏置（僅 `+3.56 KiB`）讓 ViT 注意力對裁剪微移保持平移不變性；選用的 `64.6 KiB` 雙向行上下文配接器專責分辨易混淆字（`I/l/1`、`ー/一`、`っ/つ`）。
+5. **裝置常駐 Vulkan 1.3 QAT（`little-vk`）。** 純 Rust 字形合成直連 GPU 訓練（RX 6600 約 `~2,180–2,430 smp/s`），內建 Q8/T2 STE 量化感知訓練、Model EMA 與非對稱 KL 蒸餾，讓量化權重在零 Python 環境下*直接於量化約束內*收斂。
 
 ## 架構總覽
 
@@ -35,14 +45,11 @@
 | `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` / `1.75 MB` |
 | `base` | `256` | `8` | `512` | `128` | — |
 
-## 模型體積與速度 (´ ˘ `)
+### 發行版 [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) 體積與吞吐
 
-發行版 [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2)（`nano_wide` `.locr` + 10,084 類 `.q8pack` + 原生 `.ldet` 偵測器）的實測規格：
-
-| 指標 | 實測值 |
+| 指標 | 數值 |
 | :--- | :--- |
-| 發行版本 | [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) |
-| 磁碟佔用（`.locr` + `.q8pack`） | **`3.76 MiB`** |
+| 磁碟佔用（`.locr` + `.q8pack`） | **`3.76 MiB`**（含 `.ldet` 與行上下文配接器共 `3.91 MiB`） |
 | 推論記憶體（`ocr-infer`） | **`~3.61 MB`** |
 | 詞彙覆蓋 | **`10,084`** 類 CJK、假名、標點與 ASCII |
 | 辨識吞吐（CPU AVX2，`little-gemm`） | **`~264–277 ch/s`** |
