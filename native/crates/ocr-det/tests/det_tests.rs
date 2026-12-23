@@ -2,8 +2,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ocr_det::{
-    decode_orientation, extract_lines, ldet::{pack_q8_matrix, pack_t2_matrix, unpack_q8_matrix, unpack_t2_matrix},
-    ExtractOptions, LdetFile, StandaloneDetector,
+    crop_polygon_masked_gray, decode_orientation, dedup_contained_boxes, extract_lines,
+    find_closest_aspect_ratio,
+    ldet::{pack_q8_matrix, pack_t2_matrix, unpack_q8_matrix, unpack_t2_matrix},
+    merge_tiled_regions, unclip_box, DetectedLineRegion, ExtractOptions, LdetFile,
+    StandaloneDetector,
 };
 
 fn det_q8_path() -> PathBuf {
@@ -171,4 +174,116 @@ fn test_latency_benchmark_640x360() {
             "release 640x360 latency {mean_ms:.2} ms exceeded 50 ms target"
         );
     }
+}
+
+fn make_region(bbox: [i32; 4], score: f32) -> DetectedLineRegion {
+    let w = (bbox[2] - bbox[0]).max(0) as usize;
+    let h = (bbox[3] - bbox[1]).max(0) as usize;
+    DetectedLineRegion {
+        bbox_xyxy: bbox,
+        center_xy: [
+            0.5 * (bbox[0] + bbox[2]) as f32,
+            0.5 * (bbox[1] + bbox[3]) as f32,
+        ],
+        angle_rad: 0.0,
+        angle_deg: 0.0,
+        is_vertical: false,
+        deskew_deg: 0.0,
+        score,
+        area_px: w * h,
+    }
+}
+
+#[test]
+fn test_dedup_contained_boxes() {
+    // Inner fragment box (lower score) contained in outer box -> dropped
+    let outer = make_region([10, 10, 110, 50], 0.90);
+    let inner_frag = make_region([20, 15, 60, 45], 0.75);
+    // Distinct higher-scoring inner box (score > outer + 0.05 and low IoU) -> kept
+    let outer_weak = make_region([200, 10, 400, 90], 0.60);
+    let inner_strong = make_region([220, 20, 270, 50], 0.92);
+    // Non-overlapping box -> kept
+    let separate = make_region([10, 100, 110, 140], 0.85);
+
+    let res = dedup_contained_boxes(
+        vec![
+            outer.clone(),
+            inner_frag,
+            outer_weak.clone(),
+            inner_strong.clone(),
+            separate.clone(),
+        ],
+        0.8,
+    );
+    assert_eq!(res.len(), 4);
+    assert!(res.iter().any(|r| r.bbox_xyxy == outer.bbox_xyxy));
+    assert!(res.iter().any(|r| r.bbox_xyxy == outer_weak.bbox_xyxy));
+    assert!(res.iter().any(|r| r.bbox_xyxy == inner_strong.bbox_xyxy));
+    assert!(res.iter().any(|r| r.bbox_xyxy == separate.bbox_xyxy));
+}
+
+#[test]
+fn test_unclip_box_center_anchored_and_clamped() {
+    // Center-anchored expansion: [10, 20, 30, 40] (20x20, center 20,30) -> 1.5x w, 2.0x h -> 30x40 -> [5, 10, 35, 50]
+    let expanded = unclip_box([10, 20, 30, 40], 1.5, 2.0, 100, 100);
+    assert_eq!(expanded, [5, 10, 35, 50]);
+
+    // Clamped to image bounds [0, img_w] x [0, img_h]
+    let clamped = unclip_box([0, 0, 20, 20], 3.0, 3.0, 25, 25);
+    assert_eq!(clamped, [0, 0, 25, 25]);
+}
+
+#[test]
+fn test_crop_polygon_masked_gray() {
+    // 10x10 image filled with 100, diamond polygon inside [2..8, 2..8]
+    let img_w = 10u32;
+    let img_h = 10u32;
+    let img = vec![100u8; (img_w * img_h) as usize];
+    let diamond = [(5.0, 2.0), (8.0, 5.0), (5.0, 8.0), (2.0, 5.0)];
+    let fill = 255u8;
+
+    let (crop, cw, ch) = crop_polygon_masked_gray(&img, img_w, img_h, &diamond, fill);
+    assert_eq!((cw, ch), (6, 6));
+    assert_eq!(crop.len(), 36);
+    // Center pixel (3, 3) in crop -> global (5.5, 5.5) is inside diamond -> 100
+    assert_eq!(crop[3 * 6 + 3], 100);
+    // Corner pixel (0, 0) in crop -> global (2.5, 2.5) is outside diamond -> fill (255)
+    assert_eq!(crop[0], fill);
+    assert_eq!(crop[5], fill);
+    assert_eq!(crop[5 * 6], fill);
+    assert_eq!(crop[5 * 6 + 5], fill);
+}
+
+#[test]
+fn test_find_closest_aspect_ratio_and_tiled_merge() {
+    assert_eq!(find_closest_aspect_ratio(1.0, 1, 6), (1, 1));
+    assert_eq!(find_closest_aspect_ratio(2.0, 1, 6), (2, 1));
+    assert_eq!(find_closest_aspect_ratio(0.5, 1, 6), (1, 2));
+    assert_eq!(find_closest_aspect_ratio(1.5, 2, 6), (3, 2));
+    assert_eq!(find_closest_aspect_ratio(3.0, 1, 6), (3, 1));
+
+    // Tiled merge: global box + overlapping tile box + contained fragment + separate tile box
+    let global_box = make_region([100, 100, 300, 140], 0.85);
+    let tile_dup = make_region([102, 101, 298, 139], 0.92); // high IoU with global_box
+    let tile_frag = make_region([120, 105, 180, 135], 0.70); // contained in global/tile_dup
+    let tile_other = make_region([500, 100, 700, 140], 0.88);
+
+    let merged = merge_tiled_regions(
+        vec![global_box, tile_dup.clone(), tile_frag, tile_other.clone()],
+        0.8,
+        0.5,
+    );
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].bbox_xyxy, tile_dup.bbox_xyxy);
+    assert_eq!(merged[1].bbox_xyxy, tile_other.bbox_xyxy);
+
+    // Smoke test StandaloneDetector::detect_tiled on a large blank image (>768) -> 0 FP
+    let mut det = StandaloneDetector::load(det_q8_path()).expect("failed to load detector");
+    let big_w = 960usize;
+    let big_h = 480usize;
+    let blank = vec![240u8; big_w * big_h];
+    let regs = det
+        .detect_tiled(&blank, big_w, big_h, &ExtractOptions::default(), 1, 4)
+        .expect("detect_tiled failed");
+    assert!(regs.is_empty(), "expected 0 FP on blank 960x480 tiled image");
 }

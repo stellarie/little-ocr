@@ -12,14 +12,16 @@ use std::collections::BTreeMap;
 pub struct LayerParams {
     pub n1: Vec<f32>,
     pub n2: Vec<f32>,
-    pub qkv: Vec<f32>,     // [3*h, h]
-    pub out: Vec<f32>,     // [h, h]
-    pub gate_up: Vec<f32>, // [2*ffn, h]
-    pub down: Vec<f32>,    // [h, ffn]
+    pub qkv: Vec<f32>,       // [3*h, h]
+    pub out: Vec<f32>,       // [h, h]
+    pub gate_up: Vec<f32>,   // [2*ffn, h]
+    pub down: Vec<f32>,      // [h, ffn]
+    pub rel_pos_h: Vec<f32>, // [n_heads, 2*grid_size - 1]
+    pub rel_pos_w: Vec<f32>, // [n_heads, 2*grid_size - 1]
 }
 
 impl LayerParams {
-    pub fn zeros(h: usize, ffn: usize) -> Self {
+    pub fn zeros(h: usize, ffn: usize, rel_pos_len: usize) -> Self {
         Self {
             n1: vec![0.0; h],
             n2: vec![0.0; h],
@@ -27,6 +29,8 @@ impl LayerParams {
             out: vec![0.0; h * h],
             gate_up: vec![0.0; 2 * ffn * h],
             down: vec![0.0; h * ffn],
+            rel_pos_h: vec![0.0; rel_pos_len],
+            rel_pos_w: vec![0.0; rel_pos_len],
         }
     }
 
@@ -37,6 +41,8 @@ impl LayerParams {
         self.out.fill(0.0);
         self.gate_up.fill(0.0);
         self.down.fill(0.0);
+        self.rel_pos_h.fill(0.0);
+        self.rel_pos_w.fill(0.0);
     }
 }
 
@@ -114,6 +120,7 @@ impl TrainableModel {
 
         let w_bound_h = (1.0 / h as f32).sqrt();
         let w_bound_ffn = (1.0 / ffn as f32).sqrt();
+        let rel_pos_len = config.n_heads * (2 * grid_size - 1);
         let mut layers = Vec::with_capacity(config.n_layers);
         for _ in 0..config.n_layers {
             layers.push(LayerParams {
@@ -123,6 +130,8 @@ impl TrainableModel {
                 out: rand_uniform_init(h * h, w_bound_h, &mut rng),
                 gate_up: rand_uniform_init(2 * ffn * h, w_bound_h, &mut rng),
                 down: rand_uniform_init(h * ffn, w_bound_ffn, &mut rng),
+                rel_pos_h: vec![0.0; rel_pos_len],
+                rel_pos_w: vec![0.0; rel_pos_len],
             });
         }
 
@@ -184,8 +193,21 @@ impl TrainableModel {
             None
         };
 
+        let rel_pos_len = config.n_heads * (2 * grid_size - 1);
         let mut layers = Vec::with_capacity(config.n_layers);
         for i in 0..config.n_layers {
+            let rel_h_key = format!("blocks.{i}.attn.rel_pos_h");
+            let rel_w_key = format!("blocks.{i}.attn.rel_pos_w");
+            let rel_pos_h = if locr.tensors.contains_key(&rel_h_key) {
+                get(&rel_h_key)?
+            } else {
+                vec![0.0; rel_pos_len]
+            };
+            let rel_pos_w = if locr.tensors.contains_key(&rel_w_key) {
+                get(&rel_w_key)?
+            } else {
+                vec![0.0; rel_pos_len]
+            };
             layers.push(LayerParams {
                 n1: get(&format!("blocks.{i}.n1.weight"))?,
                 n2: get(&format!("blocks.{i}.n2.weight"))?,
@@ -193,6 +215,8 @@ impl TrainableModel {
                 out: get(&format!("blocks.{i}.attn.out.weight"))?,
                 gate_up: get(&format!("blocks.{i}.mlp.gate_up.weight"))?,
                 down: get(&format!("blocks.{i}.mlp.down.weight"))?,
+                rel_pos_h,
+                rel_pos_w,
             });
         }
 
@@ -248,7 +272,14 @@ impl TrainableModel {
             n += p.len();
         }
         for l in &self.layers {
-            n += l.n1.len() + l.n2.len() + l.qkv.len() + l.out.len() + l.gate_up.len() + l.down.len();
+            n += l.n1.len()
+                + l.n2.len()
+                + l.qkv.len()
+                + l.out.len()
+                + l.gate_up.len()
+                + l.down.len()
+                + l.rel_pos_h.len()
+                + l.rel_pos_w.len();
         }
         n
     }
@@ -361,6 +392,21 @@ impl TrainableModel {
                 format!("blocks.{i}.mlp.down.weight"),
                 pack_linear(&l.down, h, ffn),
             );
+            let rel_len = 2 * self.grid_size - 1;
+            tensors.insert(
+                format!("blocks.{i}.attn.rel_pos_h"),
+                LocrTensor::Fp32 {
+                    shape: vec![cfg.n_heads, rel_len],
+                    data: l.rel_pos_h.clone(),
+                },
+            );
+            tensors.insert(
+                format!("blocks.{i}.attn.rel_pos_w"),
+                LocrTensor::Fp32 {
+                    shape: vec![cfg.n_heads, rel_len],
+                    data: l.rel_pos_w.clone(),
+                },
+            );
         }
 
         LocrFile {
@@ -421,6 +467,8 @@ impl TrainableModel {
             v.push((&mut l.out, true, true));
             v.push((&mut l.gate_up, true, true));
             v.push((&mut l.down, true, true));
+            v.push((&mut l.rel_pos_h, false, false));
+            v.push((&mut l.rel_pos_w, false, false));
         }
         v.push((&mut self.norm_w, false, false));
         if let Some(p) = &mut self.embed_proj_w {
@@ -443,6 +491,8 @@ impl TrainableModel {
             out.extend_from_slice(&l.out);
             out.extend_from_slice(&l.gate_up);
             out.extend_from_slice(&l.down);
+            out.extend_from_slice(&l.rel_pos_h);
+            out.extend_from_slice(&l.rel_pos_w);
         }
         out.extend_from_slice(&self.norm_w);
         if let Some(p) = &self.embed_proj_w {
@@ -507,12 +557,13 @@ impl ModelGrads {
     pub fn zeros_like(model: &TrainableModel) -> Self {
         let h = model.config.hidden;
         let ffn = model.config.ffn;
+        let rel_pos_len = model.config.n_heads * (2 * model.grid_size - 1);
         Self {
             patch_embed_w: vec![0.0; model.patch_embed_w.len()],
             cls_tok: vec![0.0; model.cls_tok.len()],
             pos_emb: vec![0.0; model.pos_emb.len()],
             layers: (0..model.layers.len())
-                .map(|_| LayerParams::zeros(h, ffn))
+                .map(|_| LayerParams::zeros(h, ffn, rel_pos_len))
                 .collect(),
             norm_w: vec![0.0; model.norm_w.len()],
             embed_proj_w: model.embed_proj_w.as_ref().map(|p| vec![0.0; p.len()]),
@@ -546,6 +597,8 @@ impl ModelGrads {
             v.push(&mut l.out);
             v.push(&mut l.gate_up);
             v.push(&mut l.down);
+            v.push(&mut l.rel_pos_h);
+            v.push(&mut l.rel_pos_w);
         }
         v.push(&mut self.norm_w);
         if let Some(p) = &mut self.embed_proj_w {
@@ -572,6 +625,8 @@ impl ModelGrads {
             add(&l.out, &mut ss);
             add(&l.gate_up, &mut ss);
             add(&l.down, &mut ss);
+            add(&l.rel_pos_h, &mut ss);
+            add(&l.rel_pos_w, &mut ss);
         }
         add(&self.norm_w, &mut ss);
         if let Some(p) = &self.embed_proj_w {

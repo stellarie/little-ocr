@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::ldet::{LdetConfig, LdetError, LdetFile, TensorFormat, QMAX};
-use crate::postprocess::{extract_lines, DetectedLineRegion, ExtractOptions};
+use crate::postprocess::{
+    dedup_contained_boxes, extract_lines, nms_boxes, DetectedLineRegion, ExtractOptions,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryFootprint {
@@ -223,6 +225,104 @@ impl StandaloneDetector {
             self.config.out_stride,
             opts,
         ))
+    }
+
+    /// Dynamic aspect-ratio tiled detection (ported from DeepSeek-OCR-2 `image_process.py`).
+    ///
+    /// For images with `w <= 768 && h <= 768`, delegates directly to `detect_lines_with_options`.
+    /// For larger images, runs a downscaled global view plus aspect-matched tiles and merges
+    /// all detections back into global coordinates via containment deduplication + NMS.
+    pub fn detect_tiled(
+        &mut self,
+        rgb_or_gray: &[u8],
+        w: usize,
+        h: usize,
+        opts: &ExtractOptions,
+        min_tiles: usize,
+        max_tiles: usize,
+    ) -> Result<Vec<DetectedLineRegion>, LdetError> {
+        const TILE_LIMIT: usize = 768;
+        if w <= TILE_LIMIT && h <= TILE_LIMIT {
+            return self.detect_lines_with_options(rgb_or_gray, w, h, opts);
+        }
+
+        let hw = w * h;
+        let channels = if rgb_or_gray.len() == hw * 3 {
+            3usize
+        } else if rgb_or_gray.len() == hw {
+            1usize
+        } else {
+            return Err(LdetError::InvalidFormat(format!(
+                "expected {} (gray) or {} (RGB) bytes for {}x{}, got {}",
+                hw,
+                hw * 3,
+                w,
+                h,
+                rgb_or_gray.len()
+            )));
+        };
+
+        let mut all_regions = Vec::new();
+
+        // 1. Global view downscaled to fit within TILE_LIMIT on the longest side.
+        let g_scale = TILE_LIMIT as f32 / (w.max(h) as f32);
+        let gw = ((w as f32 * g_scale).round() as usize).max(16);
+        let gh = ((h as f32 * g_scale).round() as usize).max(16);
+        let global_buf = resize_bilinear_u8(rgb_or_gray, w, h, gw, gh, channels);
+        let global_regs = self.detect_lines_with_options(&global_buf, gw, gh, opts)?;
+        let sx = w as f32 / gw as f32;
+        let sy = h as f32 / gh as f32;
+        for reg in global_regs {
+            all_regions.push(map_region_to_global(reg, 0, 0, sx, sy, w as i32, h as i32));
+        }
+
+        // 2. Aspect-matched tiles.
+        let (cols, rows) = find_closest_aspect_ratio(
+            w as f32 / h.max(1) as f32,
+            min_tiles.max(1),
+            max_tiles.max(1),
+        );
+        for r in 0..rows {
+            let y0 = r * h / rows;
+            let y1 = (r + 1) * h / rows;
+            let th = y1 - y0;
+            if th == 0 {
+                continue;
+            }
+            for c in 0..cols {
+                let x0 = c * w / cols;
+                let x1 = (c + 1) * w / cols;
+                let tw = x1 - x0;
+                if tw == 0 {
+                    continue;
+                }
+                let crop = crop_u8(rgb_or_gray, w, x0, y0, tw, th, channels);
+                let (tile_regs, tsx, tsy) = if tw > TILE_LIMIT || th > TILE_LIMIT {
+                    let t_scale = TILE_LIMIT as f32 / (tw.max(th) as f32);
+                    let rtw = ((tw as f32 * t_scale).round() as usize).max(16);
+                    let rth = ((th as f32 * t_scale).round() as usize).max(16);
+                    let resized = resize_bilinear_u8(&crop, tw, th, rtw, rth, channels);
+                    let regs = self.detect_lines_with_options(&resized, rtw, rth, opts)?;
+                    (regs, tw as f32 / rtw as f32, th as f32 / rth as f32)
+                } else {
+                    let regs = self.detect_lines_with_options(&crop, tw, th, opts)?;
+                    (regs, 1.0, 1.0)
+                };
+                for reg in tile_regs {
+                    all_regions.push(map_region_to_global(
+                        reg,
+                        x0 as i32,
+                        y0 as i32,
+                        tsx,
+                        tsy,
+                        w as i32,
+                        h as i32,
+                    ));
+                }
+            }
+        }
+
+        Ok(merge_tiled_regions(all_regions, 0.8, 0.5))
     }
 
     /// Run forward pass on a `[3, H, W]` float32 tensor, returning `(logits_4ch, out_h, out_w)`.
@@ -1044,4 +1144,124 @@ fn run_fpn_fuse(
     dw_conv3x3(x, h, w, dw, 1, 1, tmp);
     conv1x1(tmp, h * w, pw, None, out, act_q);
     rmsnorm2d_silu_inplace(out, pw.out_c, h * w, norm, eps, inv_rms);
+}
+
+/// Find the `(cols, rows)` tile grid whose aspect ratio `cols / rows` best matches `aspect`,
+/// constrained to `min_tiles <= cols * rows <= max_tiles` (ported from DeepSeek-OCR-2 `image_process.py`).
+pub fn find_closest_aspect_ratio(aspect: f32, min_tiles: usize, max_tiles: usize) -> (usize, usize) {
+    if max_tiles == 0 || min_tiles > max_tiles || !aspect.is_finite() || aspect <= 0.0 {
+        return (1, 1);
+    }
+    let min_t = min_tiles.max(1);
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for total in min_t..=max_tiles {
+        for cols in 1..=total {
+            if total % cols == 0 {
+                let rows = total / cols;
+                candidates.push((cols, rows));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return (1, 1);
+    }
+
+    let mut best = candidates[0];
+    let mut best_diff = f32::INFINITY;
+    for &(cols, rows) in &candidates {
+        let ratio = cols as f32 / rows as f32;
+        let diff = (aspect - ratio).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best = (cols, rows);
+        }
+    }
+    best
+}
+
+/// Merge global + tiled detections via containment deduplication followed by NMS.
+pub fn merge_tiled_regions(
+    regions: Vec<DetectedLineRegion>,
+    contain_thresh: f32,
+    nms_iou_thresh: f32,
+) -> Vec<DetectedLineRegion> {
+    let deduped = dedup_contained_boxes(regions, contain_thresh);
+    nms_boxes(deduped, nms_iou_thresh)
+}
+
+fn map_region_to_global(
+    mut reg: DetectedLineRegion,
+    offset_x: i32,
+    offset_y: i32,
+    scale_x: f32,
+    scale_y: f32,
+    img_w: i32,
+    img_h: i32,
+) -> DetectedLineRegion {
+    let x0 = ((reg.bbox_xyxy[0] as f32 * scale_x).round() as i32 + offset_x).clamp(0, img_w);
+    let y0 = ((reg.bbox_xyxy[1] as f32 * scale_y).round() as i32 + offset_y).clamp(0, img_h);
+    let x1 = ((reg.bbox_xyxy[2] as f32 * scale_x).round() as i32 + offset_x).clamp(0, img_w);
+    let y1 = ((reg.bbox_xyxy[3] as f32 * scale_y).round() as i32 + offset_y).clamp(0, img_h);
+    reg.bbox_xyxy = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+    reg.center_xy = [
+        0.5 * (reg.bbox_xyxy[0] + reg.bbox_xyxy[2]) as f32,
+        0.5 * (reg.bbox_xyxy[1] + reg.bbox_xyxy[3]) as f32,
+    ];
+    reg.area_px = ((reg.area_px as f32) * scale_x * scale_y).round().max(1.0) as usize;
+    reg
+}
+
+fn crop_u8(
+    src: &[u8],
+    src_w: usize,
+    x0: usize,
+    y0: usize,
+    crop_w: usize,
+    crop_h: usize,
+    channels: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; crop_w * crop_h * channels];
+    let row_bytes = crop_w * channels;
+    for y in 0..crop_h {
+        let src_off = ((y0 + y) * src_w + x0) * channels;
+        let dst_off = y * row_bytes;
+        out[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+    out
+}
+
+fn resize_bilinear_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    channels: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; dst_w * dst_h * channels];
+    let scale_x = src_w as f32 / dst_w as f32;
+    let scale_y = src_h as f32 / dst_h as f32;
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = sy - y0 as f32;
+        for dx in 0..dst_w {
+            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let fx = sx - x0 as f32;
+            let dst_base = (dy * dst_w + dx) * channels;
+            for ch in 0..channels {
+                let p00 = src[(y0 * src_w + x0) * channels + ch] as f32;
+                let p01 = src[(y0 * src_w + x1) * channels + ch] as f32;
+                let p10 = src[(y1 * src_w + x0) * channels + ch] as f32;
+                let p11 = src[(y1 * src_w + x1) * channels + ch] as f32;
+                let top = p00 + fx * (p01 - p00);
+                let bot = p10 + fx * (p11 - p10);
+                out[dst_base + ch] = (top + fy * (bot - top)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }

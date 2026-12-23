@@ -115,6 +115,8 @@ pub struct AugmentConfig {
     pub jpeg_quality_max: u8,
     pub jitter_px: f32,
     pub vertical_p: f32,
+    pub crop_shift_p: f32,
+    pub crop_shift_max_px: i32,
     pub profile_probs: VnProfileProbs,
     pub vn_heavy: bool,
 }
@@ -135,6 +137,8 @@ impl Default for AugmentConfig {
             jpeg_quality_max: 85,
             jitter_px: 1.0,
             vertical_p: 0.25,
+            crop_shift_p: 0.0,
+            crop_shift_max_px: 0,
             profile_probs: VnProfileProbs::default(),
             vn_heavy: false,
         }
@@ -153,6 +157,8 @@ impl AugmentConfig {
             lowres_p: 0.35,
             jpeg_p: 0.30,
             vertical_p: 0.30,
+            crop_shift_p: 0.30,
+            crop_shift_max_px: 2,
             profile_probs: VnProfileProbs::vn_heavy(),
             vn_heavy: true,
             ..Self::default()
@@ -547,6 +553,33 @@ fn composite_vn<R: Rng>(
     float_to_u8(&down)
 }
 
+fn apply_crop_shift<R: Rng>(
+    img: &[u8],
+    size: usize,
+    max_px: i32,
+    rng: &mut R,
+) -> Vec<u8> {
+    let mut dx = rng.gen_range(-max_px..=max_px);
+    let mut dy = rng.gen_range(-max_px..=max_px);
+    if dx == 0 && dy == 0 {
+        if rng.gen::<bool>() {
+            dx = if rng.gen::<bool>() { 1 } else { -1 };
+        } else {
+            dy = if rng.gen::<bool>() { 1 } else { -1 };
+        }
+    }
+    let s = size as i32;
+    let mut shifted = vec![0u8; size * size];
+    for y in 0..s {
+        let sy = (y - dy).clamp(0, s - 1) as usize;
+        for x in 0..s {
+            let sx = (x - dx).clamp(0, s - 1) as usize;
+            shifted[y as usize * size + x as usize] = img[sy * size + sx];
+        }
+    }
+    shifted
+}
+
 fn apply_post_degradations<R: Rng>(
     mut out: Vec<u8>,
     size: usize,
@@ -555,6 +588,10 @@ fn apply_post_degradations<R: Rng>(
 ) -> (Vec<u8>, bool) {
     let mut degraded = false;
     let mut jpeg_done = false;
+    if cfg.crop_shift_p > 0.0 && cfg.crop_shift_max_px > 0 && rng.gen::<f32>() < cfg.crop_shift_p {
+        out = apply_crop_shift(&out, size, cfg.crop_shift_max_px, rng);
+        degraded = true;
+    }
     if cfg.lowres_p > 0.0 && rng.gen::<f32>() < cfg.lowres_p {
         degraded = true;
         let lo = cfg.lowres_min_px.min(cfg.lowres_max_px).max(1);

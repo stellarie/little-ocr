@@ -507,6 +507,10 @@ impl Trainer {
                     let qkv_all = &la.qkv[..mb * seq * 3 * h];
                     let ctx_all = &mut la.attn_ctx[..mb * seq * h];
                     let probs_all = &mut la.attn_probs[..mb * nh * seq * seq];
+                    let grid = model.grid_size;
+                    let rel_len = 2 * grid - 1;
+                    let rel_h = &layer_w.rel_pos_h;
+                    let rel_w = &layer_w.rel_pos_w;
                     ctx_all
                         .par_chunks_exact_mut(seq * h)
                         .zip(probs_all.par_chunks_exact_mut(nh * seq * seq))
@@ -527,7 +531,15 @@ impl Trainer {
                                         for dd in 0..hd {
                                             dot += q_h[dd] * k_h[dd];
                                         }
-                                        let val = dot * attn_scale;
+                                        let mut val = dot * attn_scale;
+                                        if qi >= 1 && ki >= 1 {
+                                            let q_idx = qi - 1;
+                                            let k_idx = ki - 1;
+                                            let dy = (q_idx / grid) + (grid - 1) - (k_idx / grid);
+                                            let dx = (q_idx % grid) + (grid - 1) - (k_idx % grid);
+                                            val += rel_h[head * rel_len + dy]
+                                                + rel_w[head * rel_len + dx];
+                                        }
                                         probs[ki] = val;
                                         if val > max_l {
                                             max_l = val;
@@ -1241,48 +1253,81 @@ impl Trainer {
                     let qkv_all = &la.qkv[..mb * seq * 3 * h];
                     let dctx_all = &arena.d_attn_ctx[..mb * seq * h];
                     let probs_all = &la.attn_probs[..mb * nh * seq * seq];
-                    arena.d_qkv[..mb * seq * 3 * h]
+                    let grid = model.grid_size;
+                    let rel_len = 2 * grid - 1;
+                    let rel_size = nh * rel_len;
+                    let (drh_acc, drw_acc) = arena.d_qkv[..mb * seq * 3 * h]
                         .par_chunks_exact_mut(seq * 3 * h)
                         .enumerate()
-                        .for_each(|(b, dqkv_b)| {
-                            let qkv_b = &qkv_all[b * seq * 3 * h..(b + 1) * seq * 3 * h];
-                            let dctx_b = &dctx_all[b * seq * h..(b + 1) * seq * h];
-                            let mut dp = vec![0.0f32; seq];
-                            for head in 0..nh {
-                                let h_off = head * hd;
-                                for qi in 0..seq {
-                                    let q_h = &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
-                                    let dctx_h = &dctx_b[qi * h + h_off..qi * h + h_off + hd];
-                                    let p_off = ((b * nh + head) * seq + qi) * seq;
-                                    let probs = &probs_all[p_off..p_off + seq];
+                        .fold(
+                            || (vec![0.0f32; rel_size], vec![0.0f32; rel_size]),
+                            |mut rel_acc, (b, dqkv_b)| {
+                                let qkv_b = &qkv_all[b * seq * 3 * h..(b + 1) * seq * 3 * h];
+                                let dctx_b = &dctx_all[b * seq * h..(b + 1) * seq * h];
+                                let mut dp = vec![0.0f32; seq];
+                                for head in 0..nh {
+                                    let h_off = head * hd;
+                                    for qi in 0..seq {
+                                        let q_h =
+                                            &qkv_b[qi * 3 * h + h_off..qi * 3 * h + h_off + hd];
+                                        let dctx_h = &dctx_b[qi * h + h_off..qi * h + h_off + hd];
+                                        let p_off = ((b * nh + head) * seq + qi) * seq;
+                                        let probs = &probs_all[p_off..p_off + seq];
 
-                                    let mut dot_pw = 0.0f32;
-                                    for ki in 0..seq {
-                                        let v_h = &qkv_b[ki * 3 * h + 2 * h + h_off
-                                            ..ki * 3 * h + 2 * h + h_off + hd];
-                                        let dv_h = &mut dqkv_b[ki * 3 * h + 2 * h + h_off
-                                            ..ki * 3 * h + 2 * h + h_off + hd];
-                                        let p = probs[ki];
-                                        let mut dval = 0.0f32;
-                                        for dd in 0..hd {
-                                            dval += dctx_h[dd] * v_h[dd];
-                                            dv_h[dd] += p * dctx_h[dd];
+                                        let mut dot_pw = 0.0f32;
+                                        for ki in 0..seq {
+                                            let v_h = &qkv_b[ki * 3 * h + 2 * h + h_off
+                                                ..ki * 3 * h + 2 * h + h_off + hd];
+                                            let dv_h = &mut dqkv_b[ki * 3 * h + 2 * h + h_off
+                                                ..ki * 3 * h + 2 * h + h_off + hd];
+                                            let p = probs[ki];
+                                            let mut dval = 0.0f32;
+                                            for dd in 0..hd {
+                                                dval += dctx_h[dd] * v_h[dd];
+                                                dv_h[dd] += p * dctx_h[dd];
+                                            }
+                                            dp[ki] = dval;
+                                            dot_pw += p * dval;
                                         }
-                                        dp[ki] = dval;
-                                        dot_pw += p * dval;
-                                    }
-                                    for ki in 0..seq {
-                                        let ds = probs[ki] * (dp[ki] - dot_pw) * attn_scale;
-                                        let k_h = &qkv_b
-                                            [ki * 3 * h + h + h_off..ki * 3 * h + h + h_off + hd];
-                                        for dd in 0..hd {
-                                            dqkv_b[qi * 3 * h + h_off + dd] += ds * k_h[dd];
-                                            dqkv_b[ki * 3 * h + h + h_off + dd] += ds * q_h[dd];
+                                        for ki in 0..seq {
+                                            let ds_unscaled = probs[ki] * (dp[ki] - dot_pw);
+                                            if qi >= 1 && ki >= 1 {
+                                                let q_idx = qi - 1;
+                                                let k_idx = ki - 1;
+                                                let dy =
+                                                    (q_idx / grid) + (grid - 1) - (k_idx / grid);
+                                                let dx =
+                                                    (q_idx % grid) + (grid - 1) - (k_idx % grid);
+                                                rel_acc.0[head * rel_len + dy] += ds_unscaled;
+                                                rel_acc.1[head * rel_len + dx] += ds_unscaled;
+                                            }
+                                            let ds = ds_unscaled * attn_scale;
+                                            let k_h = &qkv_b[ki * 3 * h + h + h_off
+                                                ..ki * 3 * h + h + h_off + hd];
+                                            for dd in 0..hd {
+                                                dqkv_b[qi * 3 * h + h_off + dd] += ds * k_h[dd];
+                                                dqkv_b[ki * 3 * h + h + h_off + dd] += ds * q_h[dd];
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        });
+                                rel_acc
+                            },
+                        )
+                        .reduce(
+                            || (vec![0.0f32; rel_size], vec![0.0f32; rel_size]),
+                            |mut a, b| {
+                                for i in 0..rel_size {
+                                    a.0[i] += b.0[i];
+                                    a.1[i] += b.1[i];
+                                }
+                                a
+                            },
+                        );
+                    for i in 0..rel_size {
+                        layer_g.rel_pos_h[i] += drh_acc[i];
+                        layer_g.rel_pos_w[i] += drw_acc[i];
+                    }
                 }
 
                 // QKV backward into d_xn1 (d_tokens_tmp) and layer_g.qkv
@@ -1532,6 +1577,10 @@ impl Trainer {
                 {
                     let la = &mut arena.layers[li];
                     la.attn_ctx[..mb * seq * h].fill(0.0);
+                    let grid = model.grid_size;
+                    let rel_len = 2 * grid - 1;
+                    let rel_h = &layer_w.rel_pos_h;
+                    let rel_w = &layer_w.rel_pos_w;
                     for b in 0..mb {
                         let qkv_b = &la.qkv[b * seq * 3 * h..(b + 1) * seq * 3 * h];
                         let ctx_b = &mut la.attn_ctx[b * seq * h..(b + 1) * seq * h];
@@ -1549,7 +1598,15 @@ impl Trainer {
                                     for dd in 0..hd {
                                         dot += q_h[dd] * k_h[dd];
                                     }
-                                    let val = dot * attn_scale;
+                                    let mut val = dot * attn_scale;
+                                    if qi >= 1 && ki >= 1 {
+                                        let q_idx = qi - 1;
+                                        let k_idx = ki - 1;
+                                        let dy = (q_idx / grid) + (grid - 1) - (k_idx / grid);
+                                        let dx = (q_idx % grid) + (grid - 1) - (k_idx % grid);
+                                        val += rel_h[head * rel_len + dy]
+                                            + rel_w[head * rel_len + dx];
+                                    }
                                     probs[ki] = val;
                                     if val > max_l {
                                         max_l = val;

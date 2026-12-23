@@ -89,6 +89,8 @@ struct LayerWeights {
     out: QuantWeight,
     gate_up: QuantWeight,
     down: QuantWeight,
+    rel_pos_h: Option<Vec<f32>>,
+    rel_pos_w: Option<Vec<f32>>,
 }
 
 struct ScratchBuffers {
@@ -288,7 +290,34 @@ impl StandaloneRecogniser {
         };
 
         let mut layers = Vec::with_capacity(config.n_layers);
+        let rel_pos_expected = n_heads * (2 * grid_size - 1);
         for i in 0..config.n_layers {
+            let rel_h_key = format!("blocks.{i}.attn.rel_pos_h");
+            let rel_w_key = format!("blocks.{i}.attn.rel_pos_w");
+            let rel_pos_h = if tensors.contains_key(&rel_h_key) {
+                let v = take_fp32(&mut tensors, &rel_h_key)?;
+                if v.len() != rel_pos_expected {
+                    return Err(InferError::InvalidModel(format!(
+                        "{rel_h_key} len {} != expected {rel_pos_expected}",
+                        v.len()
+                    )));
+                }
+                Some(v)
+            } else {
+                None
+            };
+            let rel_pos_w = if tensors.contains_key(&rel_w_key) {
+                let v = take_fp32(&mut tensors, &rel_w_key)?;
+                if v.len() != rel_pos_expected {
+                    return Err(InferError::InvalidModel(format!(
+                        "{rel_w_key} len {} != expected {rel_pos_expected}",
+                        v.len()
+                    )));
+                }
+                Some(v)
+            } else {
+                None
+            };
             layers.push(LayerWeights {
                 n1: take_fp32(&mut tensors, &format!("blocks.{i}.n1.weight"))?,
                 n2: take_fp32(&mut tensors, &format!("blocks.{i}.n2.weight"))?,
@@ -296,6 +325,8 @@ impl StandaloneRecogniser {
                 out: take_quant(&mut tensors, &format!("blocks.{i}.attn.out.weight"))?,
                 gate_up: take_quant(&mut tensors, &format!("blocks.{i}.mlp.gate_up.weight"))?,
                 down: take_quant(&mut tensors, &format!("blocks.{i}.mlp.down.weight"))?,
+                rel_pos_h,
+                rel_pos_w,
             });
         }
 
@@ -654,6 +685,9 @@ impl StandaloneRecogniser {
                 // Multi-head self-attention independently per glyph
                 let qkv_all = &self.scratch.work[..total_seq * 3 * h];
                 self.scratch.attn_ctx[..total_seq * h].fill(0.0);
+                let grid = self.grid_size;
+                let rel_len = 2 * grid - 1;
+                let rel_pos = layer.rel_pos_h.as_deref().zip(layer.rel_pos_w.as_deref());
                 for b in 0..batch {
                     let qkv = &qkv_all[b * seq * 3 * h..(b + 1) * seq * 3 * h];
                     let attn_ctx = &mut self.scratch.attn_ctx[b * seq * h..(b + 1) * seq * h];
@@ -669,7 +703,16 @@ impl StandaloneRecogniser {
                                 for d in 0..hd {
                                     dot += q_h[d] * k_h[d];
                                 }
-                                let val = dot * self.attn_scale;
+                                let mut val = dot * self.attn_scale;
+                                if let Some((rh, rw)) = rel_pos {
+                                    if qi >= 1 && ki >= 1 {
+                                        let q_idx = qi - 1;
+                                        let k_idx = ki - 1;
+                                        let dy = (q_idx / grid) + (grid - 1) - (k_idx / grid);
+                                        let dx = (q_idx % grid) + (grid - 1) - (k_idx % grid);
+                                        val += rh[head * rel_len + dy] + rw[head * rel_len + dx];
+                                    }
+                                }
                                 self.scratch.attn_logits[ki] = val;
                                 if val > max_logit {
                                     max_logit = val;
@@ -1033,6 +1076,9 @@ impl StandaloneRecogniser {
                 let qkv = &self.scratch.work[..seq * 3 * h];
                 let attn_ctx = &mut self.scratch.attn_ctx[..seq * h];
                 attn_ctx.fill(0.0);
+                let grid = self.grid_size;
+                let rel_len = 2 * grid - 1;
+                let rel_pos = layer.rel_pos_h.as_deref().zip(layer.rel_pos_w.as_deref());
                 for head in 0..nh {
                     let h_off = head * hd;
                     for qi in 0..seq {
@@ -1044,7 +1090,16 @@ impl StandaloneRecogniser {
                             for d in 0..hd {
                                 dot += q_h[d] * k_h[d];
                             }
-                            let val = dot * self.attn_scale;
+                            let mut val = dot * self.attn_scale;
+                            if let Some((rh, rw)) = rel_pos {
+                                if qi >= 1 && ki >= 1 {
+                                    let q_idx = qi - 1;
+                                    let k_idx = ki - 1;
+                                    let dy = (q_idx / grid) + (grid - 1) - (k_idx / grid);
+                                    let dx = (q_idx % grid) + (grid - 1) - (k_idx % grid);
+                                    val += rh[head * rel_len + dy] + rw[head * rel_len + dx];
+                                }
+                            }
                             self.scratch.attn_logits[ki] = val;
                             if val > max_logit {
                                 max_logit = val;
@@ -1392,7 +1447,11 @@ impl StandaloneRecogniser {
         let mut backbone_t2_bytes = 0usize;
         let mut backbone_q8_bytes = 0usize;
         for layer in &self.layers {
-            backbone_fp32_bytes += (layer.n1.len() + layer.n2.len()) * 4;
+            backbone_fp32_bytes += (layer.n1.len()
+                + layer.n2.len()
+                + layer.rel_pos_h.as_ref().map_or(0, |v| v.len())
+                + layer.rel_pos_w.as_ref().map_or(0, |v| v.len()))
+                * 4;
             for w in [&layer.qkv, &layer.out, &layer.gate_up, &layer.down] {
                 backbone_t2_bytes += w.t2_bytes();
                 backbone_q8_bytes += w.q8_bytes();
@@ -1411,6 +1470,27 @@ impl StandaloneRecogniser {
             total_bytes: backbone_bytes + prototype_q8_bytes + scratch_bytes,
         }
     }
+}
+
+/// Clamp runs of repeated leader punctuation (`.`, `·`, `_`) of length >= 4 down to 3.
+pub fn clamp_repeated_punct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    let mut run = 0usize;
+    for ch in s.chars() {
+        let is_leader = matches!(ch, '.' | '·' | '_');
+        if is_leader && prev == Some(ch) {
+            run += 1;
+            if run <= 3 {
+                out.push(ch);
+            }
+        } else {
+            prev = Some(ch);
+            run = 1;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn rmsnorm_rows(x: &[f32], weight: &[f32], eps: f32, rows: usize, dim: usize, out: &mut [f32]) {
@@ -1771,6 +1851,17 @@ mod tests {
             },
             pack,
         )
+    }
+
+    #[test]
+    fn clamp_repeated_punct_clamps_leader_runs() {
+        assert_eq!(clamp_repeated_punct("..."), "...");
+        assert_eq!(clamp_repeated_punct("........"), "...");
+        assert_eq!(clamp_repeated_punct("······"), "···");
+        assert_eq!(clamp_repeated_punct("______"), "___");
+        assert_eq!(clamp_repeated_punct("Chapter 1.......42"), "Chapter 1...42");
+        assert_eq!(clamp_repeated_punct("aaaa"), "aaaa");
+        assert_eq!(clamp_repeated_punct("あ······い____う"), "あ···い___う");
     }
 
     #[test]

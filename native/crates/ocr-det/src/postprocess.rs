@@ -339,6 +339,11 @@ pub fn extract_lines(
         });
     }
 
+    sort_reading_order(&mut regions);
+    regions
+}
+
+fn sort_reading_order(regions: &mut [DetectedLineRegion]) {
     let n_vertical = regions.iter().filter(|r| r.is_vertical).count();
     if n_vertical * 2 > regions.len() {
         regions.sort_by(|a, b| {
@@ -353,6 +358,216 @@ pub fn extract_lines(
                 .then_with(|| a.center_xy[0].total_cmp(&b.center_xy[0]))
         });
     }
+}
 
-    regions
+#[inline]
+fn box_area(b: [i32; 4]) -> f32 {
+    ((b[2] - b[0]).max(0) as f32) * ((b[3] - b[1]).max(0) as f32)
+}
+
+#[inline]
+fn box_inter_area(a: [i32; 4], b: [i32; 4]) -> f32 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = a[2].min(b[2]);
+    let iy1 = a[3].min(b[3]);
+    ((ix1 - ix0).max(0) as f32) * ((iy1 - iy0).max(0) as f32)
+}
+
+/// Compute Intersection-over-Union (IoU) between two `[x0, y0, x1, y1]` boxes.
+pub fn box_iou(a: [i32; 4], b: [i32; 4]) -> f32 {
+    let inter = box_inter_area(a, b);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let union = box_area(a) + box_area(b) - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Containment-based nested box deduplication (ported from GLM-OCR `layout_postprocess_utils.py`).
+///
+/// Drops inner fragment boxes where `inter_area / area(inner) >= contain_thresh` (recommended `0.8`),
+/// unless the inner box is higher-scoring (`inner.score > outer.score + 0.05`) and distinct
+/// (`iou < 0.7`).
+pub fn dedup_contained_boxes(
+    boxes: Vec<DetectedLineRegion>,
+    contain_thresh: f32,
+) -> Vec<DetectedLineRegion> {
+    let n = boxes.len();
+    if n <= 1 {
+        return boxes;
+    }
+
+    let areas: Vec<f32> = boxes.iter().map(|b| box_area(b.bbox_xyxy)).collect();
+    let mut keep = vec![true; n];
+
+    for i in 0..n {
+        if !keep[i] {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if !keep[j] {
+                continue;
+            }
+            let inter = box_inter_area(boxes[i].bbox_xyxy, boxes[j].bbox_xyxy);
+            if inter <= 0.0 {
+                continue;
+            }
+            let (inner, outer) = if areas[i] <= areas[j] { (i, j) } else { (j, i) };
+            let inner_area = areas[inner];
+            if inner_area <= 0.0 {
+                keep[inner] = false;
+                continue;
+            }
+            let contain_ratio = inter / inner_area;
+            if contain_ratio >= contain_thresh {
+                let iou = box_iou(boxes[inner].bbox_xyxy, boxes[outer].bbox_xyxy);
+                let inner_higher = boxes[inner].score > boxes[outer].score + 0.05;
+                if inner_higher && iou < 0.7 {
+                    // Distinct, higher-scoring inner box: keep both.
+                } else if boxes[inner].score > boxes[outer].score && iou >= 0.7 {
+                    // Near-duplicate where inner has higher score: keep inner, drop outer.
+                    keep[outer] = false;
+                } else {
+                    keep[inner] = false;
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<DetectedLineRegion> = boxes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, b)| keep[i].then_some(b))
+        .collect();
+    sort_reading_order(&mut out);
+    out
+}
+
+/// Greedy score-ordered Non-Maximum Suppression (NMS) on `[x0, y0, x1, y1]` regions.
+pub fn nms_boxes(boxes: Vec<DetectedLineRegion>, iou_thresh: f32) -> Vec<DetectedLineRegion> {
+    if boxes.len() <= 1 {
+        return boxes;
+    }
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| boxes[b].score.total_cmp(&boxes[a].score));
+
+    let mut keep = vec![true; boxes.len()];
+    for idx_i in 0..order.len() {
+        let i = order[idx_i];
+        if !keep[i] {
+            continue;
+        }
+        for &j in &order[(idx_i + 1)..] {
+            if keep[j] && box_iou(boxes[i].bbox_xyxy, boxes[j].bbox_xyxy) >= iou_thresh {
+                keep[j] = false;
+            }
+        }
+    }
+
+    let mut out: Vec<DetectedLineRegion> = boxes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, b)| keep[i].then_some(b))
+        .collect();
+    sort_reading_order(&mut out);
+    out
+}
+
+/// Center-anchored box expansion/contraction clamped to `[0, img_w] x [0, img_h]`
+/// (ported from GLM-OCR `layout_postprocess_utils.py`).
+pub fn unclip_box(b: [i32; 4], w_ratio: f32, h_ratio: f32, img_w: i32, img_h: i32) -> [i32; 4] {
+    let cx = 0.5 * (b[0] + b[2]) as f32;
+    let cy = 0.5 * (b[1] + b[3]) as f32;
+    let new_w = ((b[2] - b[0]).max(0) as f32) * w_ratio.max(0.0);
+    let new_h = ((b[3] - b[1]).max(0) as f32) * h_ratio.max(0.0);
+    let max_w = img_w.max(0);
+    let max_h = img_h.max(0);
+    let x0 = (cx - 0.5 * new_w).round().clamp(0.0, max_w as f32) as i32;
+    let y0 = (cy - 0.5 * new_h).round().clamp(0.0, max_h as f32) as i32;
+    let x1 = (cx + 0.5 * new_w).round().clamp(0.0, max_w as f32) as i32;
+    let y1 = (cy + 0.5 * new_h).round().clamp(0.0, max_h as f32) as i32;
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
+#[inline]
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let intersects = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Crop the axis-aligned bounding box of `poly` from a grayscale image, filling pixels outside
+/// the polygon with `fill` to eliminate adjacent-line, furigana, or UI-chrome bleed
+/// (ported from GLM-OCR `image_utils.py`).
+pub fn crop_polygon_masked_gray(
+    img_gray: &[u8],
+    img_w: u32,
+    img_h: u32,
+    poly: &[(f32, f32)],
+    fill: u8,
+) -> (Vec<u8>, u32, u32) {
+    if poly.len() < 3 || img_w == 0 || img_h == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let w_usize = img_w as usize;
+    let h_usize = img_h as usize;
+    if img_gray.len() < w_usize * h_usize {
+        return (Vec::new(), 0, 0);
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in poly {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+
+    let x0 = (min_x.floor() as i32).clamp(0, img_w as i32);
+    let y0 = (min_y.floor() as i32).clamp(0, img_h as i32);
+    let x1 = (max_x.ceil() as i32).clamp(0, img_w as i32);
+    let y1 = (max_y.ceil() as i32).clamp(0, img_h as i32);
+
+    if x1 <= x0 || y1 <= y0 {
+        return (Vec::new(), 0, 0);
+    }
+
+    let crop_w = (x1 - x0) as u32;
+    let crop_h = (y1 - y0) as u32;
+    let mut out = vec![fill; (crop_w as usize) * (crop_h as usize)];
+
+    for py in 0..crop_h as usize {
+        let gy = y0 as usize + py;
+        let gy_f = gy as f32 + 0.5;
+        let src_row = &img_gray[gy * w_usize..(gy + 1) * w_usize];
+        let dst_row = &mut out[py * crop_w as usize..(py + 1) * crop_w as usize];
+        for px in 0..crop_w as usize {
+            let gx = x0 as usize + px;
+            let gx_f = gx as f32 + 0.5;
+            if point_in_polygon(gx_f, gy_f, poly) {
+                dst_row[px] = src_row[gx];
+            }
+        }
+    }
+
+    (out, crop_w, crop_h)
 }

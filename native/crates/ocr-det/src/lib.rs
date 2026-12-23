@@ -7,6 +7,9 @@ pub use ldet::{
     BLOCK_Q8, BLOCK_T2, LDET_MAGIC, LDET_VERSION, QMAX,
 };
 pub use postprocess::{
-    decode_orientation, extract_lines, DetectedLineRegion, ExtractOptions,
+    box_iou, crop_polygon_masked_gray, decode_orientation, dedup_contained_boxes, extract_lines,
+    nms_boxes, unclip_box, DetectedLineRegion, ExtractOptions,
 };
-pub use runtime::{MemoryFootprint, StandaloneDetector};
+pub use runtime::{
+    find_closest_aspect_ratio, merge_tiled_regions, MemoryFootprint, StandaloneDetector,
+};

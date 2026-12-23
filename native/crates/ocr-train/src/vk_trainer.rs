@@ -10,8 +10,8 @@ use crate::model::TrainableModel;
 use crate::ops::patchify_batch;
 use little_vk::host::{VkBuf, VkCmd, VkCtx};
 use little_vk::ops::{
-    ceil_div, record_attn_mha_bidir_bw, record_attn_mha_bidir_fwd, record_attn_mha_cls_bw,
-    record_attn_mha_cls_fwd, record_axpy, record_cosface_kl_fwbw, record_ema_update,
+    ceil_div, record_attn_mha_bidir_bw_relpos, record_attn_mha_bidir_fwd_relpos,
+    record_attn_mha_cls_bw, record_attn_mha_cls_fwd, record_attn_mha_relpos_reduce, record_axpy, record_cosface_kl_fwbw, record_ema_update,
     record_gemm_f32, record_l2norm_bw, record_l2norm_fwd, record_q8_ste_quant, record_swiglu,
     record_swiglu_bw, record_t2_qat_quant, CosFaceKlPush, GemmBwPush, RmsNormPush,
 };
@@ -290,6 +290,8 @@ struct VkLayerWeights {
     wout: VkBuf<'static>,
     wgu: VkBuf<'static>,
     wdown: VkBuf<'static>,
+    rel_pos_h: VkBuf<'static>,
+    rel_pos_w: VkBuf<'static>,
 }
 
 struct VkLayerQuant {
@@ -327,6 +329,8 @@ pub struct VkResidentTrainer {
     patch_size: usize,
     stride: usize,
     padding: usize,
+    grid_size: usize,
+    rel_len: usize,
     n_patches: usize,
     seq_len: usize,
     patch_dim: usize,
@@ -409,6 +413,8 @@ pub struct VkResidentTrainer {
     d_emb_patches: VkBuf<'static>, // [mb_cap * n_patches, h]
     rinv_tmp: VkBuf<'static>,    // [mb_cap * seq_len]
     dg_tmp: VkBuf<'static>,      // [h]
+    d_rel_h_part: VkBuf<'static>, // [mb_cap, nh, rel_len]
+    d_rel_w_part: VkBuf<'static>, // [mb_cap, nh, rel_len]
 
     // Host staging scratch for patchify
     host_patches_raw: Vec<f32>,
@@ -448,6 +454,9 @@ impl VkResidentTrainer {
 
         let patch_dim = model.patch_dim;
         let patch_dim_pad = pad16(patch_dim);
+        let grid_size = model.grid_size;
+        let rel_len = 2 * grid_size - 1;
+        let rel_pos_len = model.config.n_heads * rel_len;
         let n_patches = model.n_patches;
         let n_layers = model.layers.len();
 
@@ -476,6 +485,8 @@ impl VkResidentTrainer {
                 wout: ctx.alloc_slice(&lw.out, &format!("ocr.l{li}.wout"))?,
                 wgu: ctx.alloc_slice(&lw.gate_up, &format!("ocr.l{li}.wgu"))?,
                 wdown: ctx.alloc_slice(&lw.down, &format!("ocr.l{li}.wdown"))?,
+                rel_pos_h: ctx.alloc_slice(&lw.rel_pos_h, &format!("ocr.l{li}.rel_pos_h"))?,
+                rel_pos_w: ctx.alloc_slice(&lw.rel_pos_w, &format!("ocr.l{li}.rel_pos_w"))?,
             });
             layers_q.push(VkLayerQuant {
                 wq: ctx.alloc_zeros((hh * 4) as u64, &format!("ocr.l{li}.wq_q"))?,
@@ -494,6 +505,8 @@ impl VkResidentTrainer {
                 wout: ctx.alloc_zeros((hh * 4) as u64, &format!("ocr.l{li}.dwout"))?,
                 wgu: ctx.alloc_zeros((2 * ffn * h * 4) as u64, &format!("ocr.l{li}.dwgu"))?,
                 wdown: ctx.alloc_zeros((h * ffn * 4) as u64, &format!("ocr.l{li}.dwdown"))?,
+                rel_pos_h: ctx.alloc_zeros((rel_pos_len * 4) as u64, &format!("ocr.l{li}.drel_h"))?,
+                rel_pos_w: ctx.alloc_zeros((rel_pos_len * 4) as u64, &format!("ocr.l{li}.drel_w"))?,
             });
         }
 
@@ -532,6 +545,8 @@ impl VkResidentTrainer {
             specs.push(ParamSpec { name: format!("l{li}.wout"), len: (h * h) as u32, decay: true });
             specs.push(ParamSpec { name: format!("l{li}.wgu"), len: (2 * ffn * h) as u32, decay: true });
             specs.push(ParamSpec { name: format!("l{li}.wdown"), len: (h * ffn) as u32, decay: true });
+            specs.push(ParamSpec { name: format!("l{li}.rel_pos_h"), len: rel_pos_len as u32, decay: false });
+            specs.push(ParamSpec { name: format!("l{li}.rel_pos_w"), len: rel_pos_len as u32, decay: false });
         }
         specs.push(ParamSpec { name: "norm_w".into(), len: h as u32, decay: false });
         if embed_proj_w.is_some() {
@@ -564,6 +579,8 @@ impl VkResidentTrainer {
                 sh.push(ctx.alloc_slice(&lw.out, &format!("ema.l{li}.wout"))?);
                 sh.push(ctx.alloc_slice(&lw.gate_up, &format!("ema.l{li}.wgu"))?);
                 sh.push(ctx.alloc_slice(&lw.down, &format!("ema.l{li}.wdown"))?);
+                sh.push(ctx.alloc_slice(&lw.rel_pos_h, &format!("ema.l{li}.rel_pos_h"))?);
+                sh.push(ctx.alloc_slice(&lw.rel_pos_w, &format!("ema.l{li}.rel_pos_w"))?);
             }
             sh.push(ctx.alloc_slice(&model.norm_w, "ema.norm_w")?);
             if let Some(w) = &model.embed_proj_w {
@@ -630,6 +647,8 @@ impl VkResidentTrainer {
         let d_emb_patches = ctx.alloc_zeros((mb_cap * n_patches * h * 4) as u64, "bw.d_emb_patches")?;
         let rinv_tmp = ctx.alloc_zeros((mb_cap * seq * 4) as u64, "bw.rinv_tmp")?;
         let dg_tmp = ctx.alloc_zeros((h * 4) as u64, "bw.dg_tmp")?;
+        let d_rel_h_part = ctx.alloc_zeros((mb_cap * rel_pos_len * 4) as u64, "bw.d_rel_h_part")?;
+        let d_rel_w_part = ctx.alloc_zeros((mb_cap * rel_pos_len * 4) as u64, "bw.d_rel_w_part")?;
 
         Ok(Self {
             ctx,
@@ -640,6 +659,8 @@ impl VkResidentTrainer {
             patch_size: model.config.patch_size,
             stride: model.config.stride,
             padding: model.config.padding,
+            grid_size,
+            rel_len,
             n_patches,
             seq_len: seq,
             patch_dim,
@@ -708,6 +729,8 @@ impl VkResidentTrainer {
             d_emb_patches,
             rinv_tmp,
             dg_tmp,
+            d_rel_h_part,
+            d_rel_w_part,
             host_patches_raw: vec![0.0; mb_cap * n_patches * patch_dim],
             host_patches_pad: vec![0.0; mb_cap * n_patches * patch_dim_pad],
             host_zero_kl: vec![0u32; mb_cap],
@@ -932,7 +955,7 @@ impl VkResidentTrainer {
                         attn_scale,
                     )?;
                 } else {
-                    record_attn_mha_bidir_fwd(
+                    record_attn_mha_bidir_fwd_relpos(
                         &cmd,
                         &mut self.shaders,
                         &self.layer_acts[li].q,
@@ -940,11 +963,14 @@ impl VkResidentTrainer {
                         &self.layer_acts[li].v,
                         &self.layer_acts[li].attn_ctx,
                         &self.layer_acts[li].attn_p,
+                        &self.layers[li].rel_pos_h,
+                        &self.layers[li].rel_pos_w,
                         mb,
                         seq,
                         nh,
                         hd,
                         attn_scale,
+                        self.grid_size as u32,
                     )?;
                 }
                 cmd.barrier()?;
@@ -1195,7 +1221,7 @@ impl VkResidentTrainer {
                         attn_scale,
                     )?;
                 } else {
-                    record_attn_mha_bidir_bw(
+                    record_attn_mha_bidir_bw_relpos(
                         &cmd,
                         &mut self.shaders,
                         &self.layer_acts[li].q,
@@ -1206,11 +1232,27 @@ impl VkResidentTrainer {
                         &self.d_q,
                         &self.d_k,
                         &self.d_v,
+                        &self.d_rel_h_part,
+                        &self.d_rel_w_part,
                         mb,
                         seq,
                         nh,
                         hd,
                         attn_scale,
+                        self.grid_size as u32,
+                    )?;
+                    cmd.barrier()?;
+                    record_attn_mha_relpos_reduce(
+                        &cmd,
+                        &mut self.shaders,
+                        &self.d_rel_h_part,
+                        &self.d_rel_w_part,
+                        &dl.rel_pos_h,
+                        &dl.rel_pos_w,
+                        mb,
+                        nh,
+                        self.rel_len as u32,
+                        accum,
                     )?;
                 }
                 cmd.barrier()?;
@@ -1359,8 +1401,8 @@ impl VkResidentTrainer {
             for li in 0..self.n_layers {
                 let lw = &self.layers[li];
                 let dl = &self.d_layers[li];
-                params.extend_from_slice(&[&lw.n1, &lw.n2, &lw.wq, &lw.wk, &lw.wv, &lw.wout, &lw.wgu, &lw.wdown]);
-                grads.extend_from_slice(&[&dl.n1, &dl.n2, &dl.wq, &dl.wk, &dl.wv, &dl.wout, &dl.wgu, &dl.wdown]);
+                params.extend_from_slice(&[&lw.n1, &lw.n2, &lw.wq, &lw.wk, &lw.wv, &lw.wout, &lw.wgu, &lw.wdown, &lw.rel_pos_h, &lw.rel_pos_w]);
+                grads.extend_from_slice(&[&dl.n1, &dl.n2, &dl.wq, &dl.wk, &dl.wv, &dl.wout, &dl.wgu, &dl.wdown, &dl.rel_pos_h, &dl.rel_pos_w]);
             }
             params.push(&self.norm_w);
             grads.push(&self.d_norm_w);
@@ -1395,6 +1437,9 @@ impl VkResidentTrainer {
                     record_ema_update(&ema_cmd, &mut self.shaders, &shadow[idx + 5], &lw.wdown, h * ffn, self.ema_decay)?;
                 }
                 idx += 6;
+                let rel_n = (self.nh * self.rel_len) as u32;
+                record_ema_update(&ema_cmd, &mut self.shaders, &shadow[idx], &lw.rel_pos_h, rel_n, self.ema_decay)?; idx += 1;
+                record_ema_update(&ema_cmd, &mut self.shaders, &shadow[idx], &lw.rel_pos_w, rel_n, self.ema_decay)?; idx += 1;
             }
             record_ema_update(&ema_cmd, &mut self.shaders, &shadow[idx], &self.norm_w, h, self.ema_decay)?; idx += 1;
             if let Some(ref ep) = self.embed_proj_w {
@@ -1430,6 +1475,9 @@ impl VkResidentTrainer {
             model.layers[li].out = lw.wout.read_vec(0, hh)?;
             model.layers[li].gate_up = lw.wgu.read_vec(0, 2 * self.ffn * self.h)?;
             model.layers[li].down = lw.wdown.read_vec(0, self.h * self.ffn)?;
+            let rel_n = self.nh * self.rel_len;
+            model.layers[li].rel_pos_h = lw.rel_pos_h.read_vec(0, rel_n)?;
+            model.layers[li].rel_pos_w = lw.rel_pos_w.read_vec(0, rel_n)?;
         }
         model.norm_w = self.norm_w.read_vec(0, self.h)?;
         if let (Some(ref ep), Some(ref mut dst)) = (&self.embed_proj_w, &mut model.embed_proj_w) {
@@ -1465,6 +1513,9 @@ impl VkResidentTrainer {
             model.layers[li].out = shadow[idx].read_vec(0, hh)?; idx += 1;
             model.layers[li].gate_up = shadow[idx].read_vec(0, 2 * self.ffn * self.h)?; idx += 1;
             model.layers[li].down = shadow[idx].read_vec(0, self.h * self.ffn)?; idx += 1;
+            let rel_n = self.nh * self.rel_len;
+            model.layers[li].rel_pos_h = shadow[idx].read_vec(0, rel_n)?; idx += 1;
+            model.layers[li].rel_pos_w = shadow[idx].read_vec(0, rel_n)?; idx += 1;
         }
         model.norm_w = shadow[idx].read_vec(0, self.h)?; idx += 1;
         if let Some(ref mut dst) = model.embed_proj_w {
