@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="632" viewBox="0 0 1160 632" role="img" aria-label="little-ocr ネイティブ Rust アーキテクチャ概要図">
+  <defs>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#3d2f4a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e0679a"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d9a126"/>
+    </marker>
+    <style>
+      .sans { font-family: "Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #3d2f4a; }
+      .muted { font-family: "Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #6d5c7d; }
+      .mono { font-family: "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, "Yu Gothic UI", "Meiryo", "Hiragino Sans", sans-serif; fill: #3d2f4a; }
+      .title { font-size: 22px; font-weight: 700; letter-spacing: -0.2px; }
+      .subtitle { font-size: 13px; font-weight: 400; }
+      .sec-label { font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+      .card-title { font-size: 15.5px; font-weight: 700; }
+      .card-sub { font-size: 12px; font-weight: 500; }
+      .card-code { font-size: 10.6px; font-weight: 500; fill: #6d5c7d; }
+      .art-title { font-size: 13.5px; font-weight: 700; }
+      .art-sub { font-size: 11px; font-weight: 400; fill: #6d5c7d; }
+      .badge-txt { font-size: 10.5px; font-weight: 600; }
+      .edge-lbl { font-size: 10.5px; font-weight: 600; }
+      .legend-txt { font-size: 11.2px; font-weight: 500; fill: #5b4b6b; }
+    </style>
+  </defs>
+
+  <!-- Canvas & outer frame -->
+  <rect x="0" y="0" width="1160" height="632" fill="#fffdfe"/>
+  <rect x="16" y="14" width="1128" height="604" rx="20" fill="#fffdfe" stroke="#8b6fd6" stroke-width="1.8" stroke-opacity="0.55" stroke-dasharray="8 5"/>
+
+  <!-- Header -->
+  <text x="580" y="50" text-anchor="middle" class="sans title">little-ocr アーキテクチャ</text>
+  <text x="580" y="72" text-anchor="middle" class="muted subtitle">Python ゼロ・ネイティブ Rust 製パン CJK テキスト検出、1 文字認識、Vulkan 1.3 学習パイプライン</text>
+  <rect x="910" y="28" width="216" height="24" rx="12" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.2" stroke-opacity="0.6"/>
+  <text x="1018" y="43.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">100% Rust · Python ゼロ</text>
+
+  <!-- Tier 1: CPU Inference Pipeline -->
+  <text x="48" y="102" class="sans sec-label" style="fill:#e0679a;">CPU 推論パイプライン</text>
+
+  <!-- Input Image -->
+  <rect x="48" y="114" width="146" height="126" rx="16" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="121" y="150" text-anchor="middle" class="sans card-title">入力画像</text>
+  <text x="121" y="178" text-anchor="middle" class="sans card-sub">画面・VN・スキャン</text>
+  <text x="121" y="206" text-anchor="middle" class="mono card-code">RGB / グレースケール</text>
+
+  <!-- Arrow 1A -> 1B -->
+  <line x1="196" y1="177" x2="225" y2="177" stroke="#e0679a" stroke-width="2.2" marker-end="url(#arr-pink)"/>
+
+  <!-- 1. Detection -->
+  <rect x="230" y="114" width="392" height="126" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="248" y="146" class="sans card-title">1. テキスト検出</text>
+  <rect x="538" y="128" width="70" height="22" rx="11" fill="#fadce9"/>
+  <text x="573" y="142.8" text-anchor="middle" class="mono badge-txt" style="fill:#c0467a;">ocr-det</text>
+  <text x="248" y="174" class="sans card-sub">動的アスペクト比タイリング（detect_tiled）</text>
+  <text x="248" y="196" class="sans card-sub">Q8 MobileNet-FPN（text_prob + line_kernel）</text>
+  <text x="248" y="220" class="mono card-code">包含重複除去 · unclip_box · ポリゴンマスク切り出し</text>
+
+  <!-- Arrow 1B -> 1C -->
+  <line x1="624" y1="177" x2="659" y2="177" stroke="#e0679a" stroke-width="2.2" marker-end="url(#arr-pink)"/>
+
+  <!-- 2. Recognition -->
+  <rect x="664" y="114" width="448" height="126" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="682" y="146" class="sans card-title">2. 文字認識</text>
+  <rect x="1016" y="128" width="82" height="22" rx="11" fill="#fadce9"/>
+  <text x="1057" y="142.8" text-anchor="middle" class="mono badge-txt" style="fill:#c0467a;">ocr-infer</text>
+  <text x="682" y="174" class="sans card-sub">32×32 パッチ分割（8×8）→ 4 層 Nano-Wide ViT</text>
+  <text x="682" y="196" class="sans card-sub">RMSNorm · SwiGLU · 2D rel_pos_h/w · 最終層は CLS</text>
+  <text x="682" y="220" class="mono card-code">L2 CosFace · little-gemm AVX2 · ~264–277 ch/s</text>
+
+  <!-- Tier 2: Local Binary Artifacts -->
+  <text x="48" y="286" class="sans sec-label" style="fill:#b98316;">ローカルバイナリ成果物</text>
+
+  <!-- .ldet -->
+  <rect x="316" y="298" width="220" height="68" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="426" y="328" text-anchor="middle" class="mono art-title">.ldet</text>
+  <text x="426" y="348" text-anchor="middle" class="sans art-sub">Q8 検出器 · 48.8 ms CPU</text>
+
+  <!-- .locr -->
+  <rect x="664" y="298" width="210" height="68" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="769" y="328" text-anchor="middle" class="mono art-title">.locr</text>
+  <text x="769" y="348" text-anchor="middle" class="sans art-sub">ViT バックボーン（fp32/t2/q8）</text>
+
+  <!-- .q8pack -->
+  <rect x="902" y="298" width="210" height="68" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1007" y="328" text-anchor="middle" class="mono art-title">.q8pack</text>
+  <text x="1007" y="348" text-anchor="middle" class="sans art-sub">10,084 原型 · 136 B/クラス</text>
+
+  <!-- Vertical dashed arrows: Artifacts -> Inference -->
+  <line x1="426" y1="296" x2="426" y2="244" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="394" y="259" width="64" height="20" rx="10" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2"/>
+  <text x="426" y="272.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">読み込み</text>
+
+  <line x1="769" y1="296" x2="769" y2="244" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="737" y="259" width="64" height="20" rx="10" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2"/>
+  <text x="769" y="272.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">読み込み</text>
+
+  <line x1="1007" y1="296" x2="1007" y2="244" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="975" y="259" width="64" height="20" rx="10" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2"/>
+  <text x="1007" y="272.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">読み込み</text>
+
+  <!-- Tier 3: Native Training Pipeline -->
+  <text x="48" y="418" class="sans sec-label" style="fill:#e0679a;">ネイティブ学習パイプライン（VULKAN 1.3）</text>
+
+  <!-- 3a. Renderer -->
+  <rect x="48" y="430" width="452" height="126" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="66" y="462" class="sans card-title">3a. グリフ・シーンレンダラー</text>
+  <rect x="396" y="444" width="90" height="22" rx="11" fill="#fadce9"/>
+  <text x="441" y="458.8" text-anchor="middle" class="mono badge-txt" style="fill:#c0467a;">ocr-render</text>
+  <text x="66" y="490" class="sans card-sub">純 Rust ab_glyph + rayon オンザフライ合成</text>
+  <text x="66" y="512" class="sans card-sub">パン CJK フォント・縁取り・傾き・低コントラスト</text>
+  <text x="66" y="536" class="mono card-code">ocr-train と gen-mixed-bench へ直接供給</text>
+
+  <!-- Arrow 3A -> 3B -->
+  <line x1="502" y1="493" x2="543" y2="493" stroke="#e0679a" stroke-width="2.2" marker-end="url(#arr-pink)"/>
+
+  <!-- 3b. Trainer -->
+  <rect x="548" y="430" width="564" height="126" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="566" y="462" class="sans card-title">3b. Vulkan 1.3 学習器</text>
+  <rect x="944" y="444" width="154" height="22" rx="11" fill="#fadce9"/>
+  <text x="1021" y="458.8" text-anchor="middle" class="mono badge-txt" style="fill:#c0467a;">ocr-train · little-vk</text>
+  <text x="566" y="490" class="sans card-sub">デバイス常駐 GPU 学習（RX 6600 で ~2,180–2,430 smp/s）</text>
+  <text x="566" y="512" class="sans card-sub">Q8 / T2 STE QAT · Model EMA · 非対称 KL 蒸留</text>
+  <text x="566" y="536" class="mono card-code">量子化 .locr バックボーンと .q8pack スライスを出力</text>
+
+  <!-- Vertical dashed arrows: Trainer -> Artifacts -->
+  <line x1="769" y1="428" x2="769" y2="370" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="741" y="388" width="56" height="20" rx="10" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2"/>
+  <text x="769" y="401.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">出力</text>
+
+  <line x1="1007" y1="428" x2="1007" y2="370" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="979" y="388" width="56" height="20" rx="10" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2"/>
+  <text x="1007" y="401.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">出力</text>
+
+  <!-- Legend -->
+  <rect x="48" y="582" width="14" height="14" rx="4" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.6"/>
+  <text x="68" y="593" class="sans legend-txt">ネイティブ Rust クレート</text>
+
+  <rect x="218" y="582" width="14" height="14" rx="4" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.6"/>
+  <text x="238" y="593" class="sans legend-txt">入力</text>
+
+  <rect x="292" y="582" width="14" height="14" rx="4" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.6"/>
+  <text x="312" y="593" class="sans legend-txt">ローカルバイナリ成果物</text>
+
+  <line x1="466" y1="589" x2="498" y2="589" stroke="#e0679a" stroke-width="2" marker-end="url(#arr-pink)"/>
+  <text x="508" y="593" class="sans legend-txt">パイプライン流</text>
+
+  <line x1="618" y1="589" x2="650" y2="589" stroke="#d9a126" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
+  <text x="660" y="593" class="sans legend-txt">ファイル読み書き</text>
+</svg>

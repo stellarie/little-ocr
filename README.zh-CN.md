@@ -4,9 +4,9 @@
 
 **100% 原生零 Python 的 Rust 泛中日韩字符识别与训练引擎，纯 CPU 运行~**
 
-[English](README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
+[English](README.md) · 简体中文 · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-`little-ocr` (≧∀≦)
+`stellarie/little-ocr` (≧∀≦)
 
 </div>
 
@@ -16,53 +16,28 @@
 
 > 所有 Python 代码（`little_ocr/`、`tests/`、`pyproject.toml`）均已移除；此前的 Python 基线已冻结在 Git 标签 `v2-python-baseline-frozen`。
 
-- **主干网络（`.locr`）**：4 层 Nano-Wide ViT 视觉编码器（`32×32` 灰度输入 -> `8×8` 分块网格 -> RMSNorm + SwiGLU + 二维分解 `rel_pos_h`/`rel_pos_w`，末层仅保留 CLS -> 128 维 L2 CosFace 向量），支持 `fp32`、三值化（`t2`）与 `q8` 量化。
-- **模块化原型包（`.q8pack`）**：解耦的 `q8` 余弦原型表（`136 B/prototype`），覆盖 `10,084` 类 CJK/假名/标点/ASCII 字符，可按需切分为独立原型包（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`），或免重新训练追加零样本字符。
-- **原生 Rust 工作区（`native/Cargo.toml`）**：`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-render`、`ocr-train` 与 `ocr-cli` 编译为单个原生二进制 `little-ocr`，并搭配原生 Rust `ocr-det` `.ldet` 文本检测器。
-- **设备常驻 Vulkan 1.3 训练（`little-vk`）**：纯 Rust 字形/场景渲染搭配 GPU 训练（RX 6600 达 `~2,180–2,430 smp/s`），支持 Q8/T2 STE QAT、Model EMA 与非对称 KL 蒸馏。
+- **主干网络（`.locr`）。** 4 层 Nano-Wide ViT 视觉编码器（`32×32` 灰度输入 → `8×8` 分块网格 → RMSNorm、SwiGLU、二维分解 `rel_pos_h`/`rel_pos_w`，末层仅保留 CLS → 128 维 L2 CosFace 向量），支持 `fp32`、三值化（`t2`）与 `q8` 量化。
+- **模块化原型包（`.q8pack`）。** 解耦的 `q8` 余弦原型表（`136 B/prototype`），覆盖 `10,084` 类 CJK、假名、标点与 ASCII 字符，可切分为独立原型包（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`），或免重新训练追加零样本字符。
+- **原生 Rust 工作区（`native/Cargo.toml`）。** 7 个 crate（`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-det`、`ocr-render`、`ocr-train`、`ocr-cli`）编译为单个原生二进制 `little-ocr`，内置原生 `.ldet` 文本检测器。
+- **设备常驻 Vulkan 1.3 训练（`little-vk`）。** 纯 Rust 字形与场景渲染搭配 GPU 训练（RX 6600 约 `~2,180–2,430 smp/s`），支持 Q8/T2 STE QAT、Model EMA 与非对称 KL 蒸馏。
 
-直接运行 `little-ocr` 二进制文件或在 Rust 中链接 `ocr-infer`，即可在 CPU 上以毫秒级延迟完成检测、识别、评测、导出与训练。
+直接运行 `little-ocr` 二进制文件或在 Rust 中链接 `ocr-infer`，即可在 CPU 上以毫秒级延迟完成检测、识别、评测、导出与训练 ♡
 
 ## 架构概览
 
-```text
-+-----------------------------------------------------------------------------+
-|  1. 文本检测 (ocr-det, .ldet)                                               |
-|     输入图像                                                                |
-|       -> 动态宽高比分块 (detect_tiled)                                      |
-|       -> Q8 MobileNet-FPN (text_prob + line_kernel)                         |
-|       -> 包含去重 + unclip_box + 多边形掩码裁剪                             |
-+-----------------------------------------------------------------------------+
-                                      |
-                                      v
-+-----------------------------------------------------------------------------+
-|  2. 字符识别 (ocr-infer, .locr + .q8pack)                                   |
-|     32x32 分块 (8x8 网格)                                                   |
-|       -> 4 层 Nano-Wide ViT (hidden=192, heads=6, ffn=384)                  |
-|          RMSNorm + SwiGLU + 二维分解 rel_pos_h / rel_pos_w (末层仅 CLS)     |
-|       -> L2 归一化 CosFace 检索 10,084 类 .q8pack (little-gemm AVX2)        |
-+-----------------------------------------------------------------------------+
-                                      ^
-                                      : 导出 .locr + .q8pack
-+-----------------------------------------------------------------------------+
-|  3. 原生训练 (ocr-render + ocr-train)                                       |
-|     纯 Rust 字形与场景渲染器 (ocr-render)                                   |
-|       -> 设备常驻 Vulkan 1.3 训练 (little-vk)                               |
-|       -> Q8/T2 STE QAT + Model EMA + 非对称 KL 蒸馏                         |
-+-----------------------------------------------------------------------------+
-```
+<p align="center"><img src="docs/architecture.zh-CN.png" alt="little-ocr 架构总览图：顶部为从输入图像经 ocr-det 文本检测与 ocr-infer 字符识别的 CPU 推理管线，中部为 .ldet、.locr 与 .q8pack 本地二进制制品，底部为从 ocr-render 字形合成到 ocr-train 与 little-vk 的原生 Vulkan 1.3 训练管线。" width="860"></p>
 
 ### 模型宽度
 
 | 架构 | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` 体积（`t2` / `q8`） |
-| :--- | :--- | :--- | :--- | :--- | :--- |
+| :--- | ---: | ---: | ---: | ---: | :--- |
 | `nano` | `128` | `4` | `256` | `128` | `230 KB` / — |
 | `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` / `1.75 MB` |
 | `base` | `256` | `8` | `512` | `128` | — |
 
 ## 模型体积与速度 (´ ˘ `)
 
-发行版 [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2)（`nano_wide` `.locr` + 10,084 类 `.q8pack` + 原生 `.ldet` 检测器）的实测指标：
+发行版 [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2)（`nano_wide` `.locr` + 10,084 类 `.q8pack` + 原生 `.ldet` 检测器）的实测规格：
 
 | 指标 | 实测值 |
 | :--- | :--- |
@@ -76,7 +51,7 @@
 
 ## 可复现评测
 
-任何人都可以使用 `little-ocr` CLI 生成并运行内置的 1,500 条 5 领域评测集（`kanken`、`vn`、`hard`、`wiki`、`aozora`）：
+使用本地字体生成内置的 1,500 条 5 领域合成评测池并在 CPU 上直接评测，也可将 `--dir` 指向任意自定义标注数据集目录：
 
 ```bash
 # 1. 生成 1,500 条 5 领域评测池（每领域 300 条）
@@ -85,7 +60,7 @@ native/target/release/little-ocr gen-mixed-bench \
   --q8pack models/pan_cjk_10k.q8pack \
   --fonts data/fonts
 
-# 2. 在 CPU 上评测轮换抽取的 300 条样本
+# 2. 在 CPU 上评测轮换抽取的 300 条样本（或将 --dir 指向自有数据集）
 native/target/release/little-ocr bench \
   --locr models/little_ocr_v2_nano_wide.locr \
   --q8pack models/pan_cjk_10k.q8pack \
@@ -93,15 +68,13 @@ native/target/release/little-ocr bench \
   --sample 300
 ```
 
-在全部五个评测领域中，发行版 [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) 的 Top-1 字符准确率达到 **98–99%+**：
-
-| 领域 | 评测范围 | 典型 Top-1 准确率 |
-| :--- | :--- | :--- |
-| `kanken` | 汉字检定分级词组（10 级至 1 级） | `99%+` |
-| `wiki` | 分级日语与中文百科文章 | `99%+` |
-| `aozora` | 青空文库文学散文与旧字体文本 | `98–99%` |
-| `vn` | 视觉小说对话框、描边与多样背景 | `98–99%+` |
-| `hard` | 竖排、倾斜、低对比度与压力排版文本 | `96–98%+` |
+| 领域 | 评测范围 |
+| :--- | :--- |
+| `kanken` | 汉字检定分级词组（10 级至 1 级） |
+| `wiki` | 分级日语与中文百科文本 |
+| `aozora` | 青空文库文学散文与旧字体文本 |
+| `vn` | 视觉小说对话框、描边与多样背景 |
+| `hard` | 竖排、倾斜、低对比度与压力排版文本 |
 
 ## 环境要求
 
@@ -120,13 +93,13 @@ cd native && cargo build --release -p ocr-cli
 
 Cargo 会编译整个工作区并输出独立的 `native/target/release/little-ocr` 二进制文件。
 
-### 2. 运行测试套件
+### 2. 运行工作区测试
 
 ```bash
 cd native && cargo test --release --workspace
 ```
 
-Cargo 会运行工作区的全部单元测试与集成测试，并报告全部通过。
+Cargo 会运行工作区的单元测试与集成测试套件。
 
 ## 工作区与 API
 
@@ -136,6 +109,7 @@ Cargo 会运行工作区的全部单元测试与集成测试，并报告全部�
 | :--- | :--- |
 | `ocr-formats` | `.locr`（`fp32` / `t2` / `q8`）、`.q8pack` 与 `TaxonomyRegistry` 的二进制读写解析库。 |
 | `ocr-ffi` | 面向 `little_gemm.dll` / `liblittle_gemm.so` 的运行时校验动态 FFI。 |
+| `ocr-det` | 原生 `.ldet` Q8 MobileNet-FPN 文本检测器，支持动态宽高比分块（`detect_tiled`）与多边形掩码裁剪。 |
 | `ocr-infer` | `StandaloneRecogniser` CPU 推理运行时，支持 AVX2 行级批推理（`~264–277 ch/s`，`~3.61 MB` 内存）与日语连续性先验。 |
 | `ocr-render` | 基于 `ab_glyph` + `rayon` 的实时字形与场景渲染器，用于训练与评测集生成。 |
 | `ocr-train` | 原生 `Nano-Wide` 训练器，支持 Vulkan 1.3（`little-vk`）、Q8/T2 STE QAT、Model EMA 与非对称 KL 蒸馏。 |
@@ -192,7 +166,7 @@ println!("{:?}", hits[0]);
 cd native && cargo build --release -p ocr-cli
 ```
 
-运行完整工作区测试套件：
+运行工作区测试套件：
 
 ```bash
 cd native && cargo test --release --workspace

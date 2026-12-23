@@ -4,9 +4,9 @@
 
 **A 100% native zero-Python Rust Pan-CJK character recogniser and trainer that runs on CPU~**
 
-English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-`little-ocr` (≧∀≦)
+`stellarie/little-ocr` (≧∀≦)
 
 </div>
 
@@ -16,54 +16,28 @@ English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [�
 
 > All Python code (`little_ocr/`, `tests/`, `pyproject.toml`) has been removed. The previous Python baseline is frozen at git tag `v2-python-baseline-frozen`.
 
-- **Backbone (`.locr`)**: A 4-layer Nano-Wide ViT encoder (`32×32` grayscale -> `8×8` patch grid -> RMSNorm + SwiGLU + 2D decomposed `rel_pos_h`/`rel_pos_w`, CLS-only final block -> 128-d L2 CosFace embedding) supporting `fp32`, ternary (`t2`), and `q8` quantization.
-- **Modular prototype packs (`.q8pack`)**: Decoupled `q8` cosine-prototype tables (`136 B/prototype`) covering `10,084` CJK/kana/punct/ASCII classes, sliceable into selectable packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) or extensible with zero-shot characters without retraining.
-- **Native Rust workspace (`native/Cargo.toml`)**: `ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-render`, `ocr-train`, and `ocr-cli` compiled into a single native `little-ocr` binary, paired with the native Rust `ocr-det` `.ldet` text detector.
-- **Device-resident Vulkan 1.3 training (`little-vk`)**: Pure-Rust glyph/scene rendering paired with GPU training (`~2,180–2,430 smp/s` on RX 6600) using Q8/T2 STE QAT, Model EMA, and asymmetric KL distillation.
+- **Backbone (`.locr`).** 4-layer Nano-Wide ViT encoder (`32×32` grayscale → `8×8` patch grid → RMSNorm, SwiGLU, 2D decomposed `rel_pos_h`/`rel_pos_w`, CLS-only final block → 128-d L2 CosFace embedding) supporting `fp32`, ternary (`t2`), and `q8` quantization.
+- **Modular prototype packs (`.q8pack`).** Decoupled `q8` cosine-prototype tables (`136 B/prototype`) covering `10,084` CJK, kana, punctuation, and ASCII classes, sliceable into modular packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) or extensible with zero-shot characters without retraining.
+- **Native Rust workspace (`native/Cargo.toml`).** Seven crates (`ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-det`, `ocr-render`, `ocr-train`, `ocr-cli`) compiled into a single native `little-ocr` binary with the native `.ldet` text detector.
+- **Device-resident Vulkan 1.3 training (`little-vk`).** Pure-Rust glyph and scene rendering paired with GPU training (`~2,180–2,430 smp/s` on RX 6600) using Q8/T2 STE QAT, Model EMA, and asymmetric KL distillation.
 
-You run the `little-ocr` binary or link `ocr-infer` in Rust to detect, recognise, benchmark, export, and train Pan-CJK models in milliseconds on CPU.
+Run the `little-ocr` binary or link `ocr-infer` in Rust to detect, recognise, benchmark, export, and train Pan-CJK models in milliseconds on CPU ♡
 
 ## Architecture
 
-```text
-+-----------------------------------------------------------------------------+
-|  1. Detection (ocr-det, .ldet)                                              |
-|     Input Image                                                             |
-|       -> Dynamic Aspect-Ratio Tiling (detect_tiled)                         |
-|       -> Q8 MobileNet-FPN (text_prob + line_kernel)                         |
-|       -> Containment Dedup + unclip_box + Polygon-Masked Cropping           |
-+-----------------------------------------------------------------------------+
-                                      |
-                                      v
-+-----------------------------------------------------------------------------+
-|  2. Recognition (ocr-infer, .locr + .q8pack)                                |
-|     32x32 Patchify (8x8 Grid)                                               |
-|       -> 4-Layer Nano-Wide ViT (hidden=192, heads=6, ffn=384)               |
-|          RMSNorm + SwiGLU + 2D rel_pos_h / rel_pos_w (CLS-Only Final Block) |
-|       -> L2-Normalized CosFace Lookup vs 10,084-Class .q8pack               |
-|          (little-gemm AVX2)                                                 |
-+-----------------------------------------------------------------------------+
-                                      ^
-                                      : exports .locr + .q8pack
-+-----------------------------------------------------------------------------+
-|  3. Training (ocr-render + ocr-train)                                       |
-|     Pure-Rust Glyph & Scene Renderer (ocr-render)                           |
-|       -> Device-Resident Vulkan 1.3 Training (little-vk)                    |
-|       -> Q8/T2 STE QAT + Model EMA + Asymmetric KL Distillation             |
-+-----------------------------------------------------------------------------+
-```
+<p align="center"><img src="docs/architecture.png" alt="Architecture of little-ocr showing the CPU inference pipeline from input image through ocr-det text detection and ocr-infer character recognition at the top, local binary artifacts .ldet, .locr, and .q8pack in the middle, and the native Vulkan 1.3 training pipeline from ocr-render glyph synthesis to ocr-train and little-vk at the bottom." width="860"></p>
 
 ### Model widths
 
 | Arch | `hidden` | `heads` | `ffn` | `embed_dim` | `.locr` size (`t2` / `q8`) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
+| :--- | ---: | ---: | ---: | ---: | :--- |
 | `nano` | `128` | `4` | `256` | `128` | `230 KB` / — |
 | `nano_wide` | `192` | `6` | `384` | `128` | `668 KB` / `1.75 MB` |
 | `base` | `256` | `8` | `512` | `128` | — |
 
 ## Model footprint & speed (´ ˘ `)
 
-Verified figures for release [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) (`nano_wide` `.locr` + 10,084-class `.q8pack` + native `.ldet` detector):
+Verified specifications for release [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) (`nano_wide` `.locr` + 10,084-class `.q8pack` + native `.ldet` detector):
 
 | Metric | Measured value |
 | :--- | :--- |
@@ -77,16 +51,16 @@ Verified figures for release [`v1.2`](https://github.com/stellarie/little-ocr/re
 
 ## Reproducible evaluation
 
-Anyone can generate and run the built-in 1,500-item, 5-domain benchmark (`kanken`, `vn`, `hard`, `wiki`, `aozora`) using the `little-ocr` CLI:
+Generate the built-in 1,500-item, 5-domain synthetic pool with your own fonts and evaluate directly on CPU, or pass any custom labeled dataset directory to `--dir`:
 
 ```bash
-# 1. Generate the 1,500-item 5-domain benchmark pool (300 items per domain)
+# 1. Generate a 1,500-item 5-domain benchmark pool (300 items per domain)
 native/target/release/little-ocr gen-mixed-bench \
   --out bench_pool \
   --q8pack models/pan_cjk_10k.q8pack \
   --fonts data/fonts
 
-# 2. Evaluate a rotating 300-item sample on CPU
+# 2. Evaluate a rotating 300-item sample on CPU (or point --dir at your own dataset)
 native/target/release/little-ocr bench \
   --locr models/little_ocr_v2_nano_wide.locr \
   --q8pack models/pan_cjk_10k.q8pack \
@@ -94,15 +68,13 @@ native/target/release/little-ocr bench \
   --sample 300
 ```
 
-Across all five evaluation domains, release [`v1.2`](https://github.com/stellarie/little-ocr/releases/tag/v1.2) reaches **98–99%+** top-1 character accuracy:
-
-| Domain | Scope | Typical Top-1 accuracy |
-| :--- | :--- | :--- |
-| `kanken` | Graded Kanken kanji compounds (kyu 10 to kyu 1) | `99%+` |
-| `wiki` | Graded Japanese and Chinese encyclopedic articles | `99%+` |
-| `aozora` | Aozora Bunko literary prose and historical orthography | `98–99%` |
-| `vn` | Visual novel dialogue boxes, outlines, and varied backgrounds | `98–99%+` |
-| `hard` | Vertical, tilted, low-contrast, and stressed typography | `96–98%+` |
+| Domain | Scope |
+| :--- | :--- |
+| `kanken` | Graded Kanken kanji compounds (kyu 10 to kyu 1) |
+| `wiki` | Graded Japanese and Chinese encyclopedic text |
+| `aozora` | Aozora Bunko literary prose and historical orthography |
+| `vn` | Visual novel dialogue boxes, outlines, and varied backgrounds |
+| `hard` | Vertical, tilted, low-contrast, and stressed typography |
 
 ## Requirements
 
@@ -121,13 +93,13 @@ cd native && cargo build --release -p ocr-cli
 
 Cargo compiles the workspace and outputs the standalone `native/target/release/little-ocr` binary.
 
-### 2. Verify the test suite
+### 2. Run the workspace tests
 
 ```bash
 cd native && cargo test --release --workspace
 ```
 
-Cargo runs all workspace unit and integration tests and reports all tests passing.
+Cargo runs the workspace unit and integration test suites.
 
 ## Workspace & API
 
@@ -137,6 +109,7 @@ Cargo runs all workspace unit and integration tests and reports all tests passin
 | :--- | :--- |
 | `ocr-formats` | Binary parsers and writers for `.locr` (`fp32` / `t2` / `q8`), `.q8pack`, and `TaxonomyRegistry`. |
 | `ocr-ffi` | Runtime-validated dynamic FFI to `little_gemm.dll` / `liblittle_gemm.so`. |
+| `ocr-det` | Native `.ldet` Q8 MobileNet-FPN text detector with dynamic aspect-ratio tiling (`detect_tiled`) and polygon-masked cropping. |
 | `ocr-infer` | `StandaloneRecogniser` CPU inference runtime with line-batched AVX2 (`~264–277 ch/s`, `~3.61 MB` RAM) and Japanese continuity priors. |
 | `ocr-render` | On-the-fly `ab_glyph` + `rayon` glyph and scene renderer for training and benchmark generation. |
 | `ocr-train` | Native `Nano-Wide` trainer with Vulkan 1.3 (`little-vk`), Q8/T2 STE QAT, Model EMA, and asymmetric KL distillation. |
@@ -193,7 +166,7 @@ Build the release binary:
 cd native && cargo build --release -p ocr-cli
 ```
 
-Run the full workspace test suite:
+Run the workspace test suite:
 
 ```bash
 cd native && cargo test --release --workspace
