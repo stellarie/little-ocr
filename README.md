@@ -116,6 +116,17 @@ cd native && cargo test --release --workspace
 
 Cargo runs the workspace unit and integration test suites.
 
+### 3. Read text from an image
+
+```bash
+native/target/release/little-ocr read image.png \
+  --det det_q8.ldet \
+  --locr model.locr \
+  --q8pack pack.q8pack
+```
+
+If `context_adapter.bin` (or `context_adapter_v2.bin`) sits next to `model.locr`, `little-ocr read` auto-loads it by default (pass `--no-context-adapter` to disable, `--json` for structured output, or `--overlay out.png` to draw `#e0679a` line boxes).
+
 ## Workspace & API
 
 ### Native Rust crates (`native/Cargo.toml`)
@@ -128,7 +139,7 @@ Cargo runs the workspace unit and integration test suites.
 | `ocr-infer` | `StandaloneRecogniser` CPU inference runtime with line-batched AVX2 (`~264–277 ch/s`, `~3.61 MB` RAM) and Japanese continuity priors. |
 | `ocr-render` | On-the-fly `ab_glyph` + `rayon` glyph and scene renderer for training and benchmark generation. |
 | `ocr-train` | Native `Nano-Wide` trainer with Vulkan 1.3 (`little-vk`), Q8/T2 STE QAT, Model EMA, and asymmetric KL distillation. |
-| `ocr-cli` | Single native CLI binary `little-ocr` with `train`, `bench`, `gen-mixed-bench`, and `export` subcommands. |
+| `ocr-cli` | Single native CLI binary `little-ocr` with `read`, `train`, `bench`, `gen-mixed-bench`, and `export` subcommands. |
 
 ### `ocr_infer::StandaloneRecogniser`
 

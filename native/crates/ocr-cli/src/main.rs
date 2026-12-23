@@ -1,6 +1,7 @@
 mod context_adapter;
 mod mixed_bench;
 mod mixed_bench_corpus;
+mod read;
 
 use image::GrayImage;
 use ocr_formats::{LocrFile, Q8PackEntry, Q8PackFile, BLOCK_Q8};
@@ -25,6 +26,7 @@ fn usage() {
     eprintln!(
         "little-ocr — native Rust trainer, benchmark & pack exporter\n\n\
          USAGE:\n\
+         \tlittle-ocr read <IMAGE> --det <PATH> --locr <PATH> --q8pack <PATH> [--context-adapter <PATH>] [--no-context-adapter] [--overlay <PATH>] [--json]\n\
          \tlittle-ocr train [OPTIONS]\n\
          \tlittle-ocr bench --locr <PATH> --q8pack <PATH> [--q8pack <PATH>...] [--manifest <PATH> | --dir <DIR>] [--sample <N>] [--seed <U64>]\n\
          \tlittle-ocr gen-mixed-bench [--out <DIR>] [--q8pack <PATH>] [--fonts <DIR>] [--bgs <DIR>] [--per-category <N>] [--seed <U64>]\n\
@@ -76,6 +78,7 @@ fn main() {
         return;
     }
     let res = match args[0].as_str() {
+        "read" => read::cmd_read(&args[1..]),
         "train" => cmd_train(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "context-ab" => context_adapter::cmd_context_ab(&args[1..]),

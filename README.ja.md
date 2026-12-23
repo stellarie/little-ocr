@@ -116,6 +116,17 @@ cd native && cargo test --release --workspace
 
 Cargo がワークスペースの単体・統合テストスイートを実行します。
 
+### 3. 画像からテキストを読み取る
+
+```bash
+native/target/release/little-ocr read image.png \
+  --det det_q8.ldet \
+  --locr model.locr \
+  --q8pack pack.q8pack
+```
+
+`model.locr` と同じディレクトリに `context_adapter.bin`（または `context_adapter_v2.bin`）がある場合、`little-ocr read` はデフォルトで自動読み込みします（無効化は `--no-context-adapter`、JSON 出力は `--json`、`#e0679a` の検出枠描画は `--overlay out.png`）。
+
 ## ワークスペースと API
 
 ### ネイティブ Rust クレート（`native/Cargo.toml`）
@@ -128,7 +139,7 @@ Cargo がワークスペースの単体・統合テストスイートを実行�
 | `ocr-infer` | AVX2 行バッチ推論（`~264–277 ch/s`、`~3.61 MB` RAM）と日本語連続性事前分布を備えた `StandaloneRecogniser` CPU 推論ランタイム |
 | `ocr-render` | 学習およびベンチマーク生成向けの `ab_glyph` + `rayon` オンザフライ グリフ・シーンレンダラー |
 | `ocr-train` | Vulkan 1.3（`little-vk`）・Q8/T2 STE QAT・Model EMA・非対称 KL 蒸留を備えたネイティブ `Nano-Wide` 学習器 |
-| `ocr-cli` | `train`、`bench`、`gen-mixed-bench`、`export` サブコマンドを備えた単一ネイティブバイナリ `little-ocr` |
+| `ocr-cli` | `read`、`train`、`bench`、`gen-mixed-bench`、`export` サブコマンドを備えた単一ネイティブバイナリ `little-ocr` |
 
 ### `ocr_infer::StandaloneRecogniser`
 

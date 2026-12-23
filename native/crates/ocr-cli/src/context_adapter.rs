@@ -185,6 +185,64 @@ impl ContextAdapter {
         out
     }
 
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed to read context adapter {}: {e}", path.display()))?;
+        if bytes.len() < 16 || &bytes[0..4] != b"LCA1" {
+            return Err(format!(
+                "Invalid context adapter magic/header in {}",
+                path.display()
+            ));
+        }
+        let d = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let r = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let nh = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        if d == 0 || r == 0 || nh == 0 || r % nh != 0 {
+            return Err(format!(
+                "Invalid context adapter dims (d={d}, r={r}, nh={nh}) in {}",
+                path.display()
+            ));
+        }
+        let n_floats = d + r * d + r * d + r * d + d * r + nh * N_BINS;
+        let expected_bytes = 16 + n_floats * 4;
+        if bytes.len() != expected_bytes {
+            return Err(format!(
+                "Context adapter size mismatch in {}: got {} bytes, expected {}",
+                path.display(),
+                bytes.len(),
+                expected_bytes
+            ));
+        }
+        let mut off = 16usize;
+        let mut read_vec = |len: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                let val = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                v.push(val);
+                off += 4;
+            }
+            v
+        };
+        let norm_g = read_vec(d);
+        let wq = read_vec(r * d);
+        let wk = read_vec(r * d);
+        let wv = read_vec(r * d);
+        let wo = read_vec(d * r);
+        let rel_bias = read_vec(nh * N_BINS);
+        Ok(Self {
+            d,
+            r,
+            nh,
+            hd: r / nh,
+            norm_g,
+            wq,
+            wk,
+            wv,
+            wo,
+            rel_bias,
+        })
+    }
+
     /// Forward pass over a line of embeddings `x` (`[len, d]`), returning L2-normalized `[len, d]`.
     pub fn forward(&self, x: &[f32], len: usize) -> Vec<f32> {
         if len == 0 {

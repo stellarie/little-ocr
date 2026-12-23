@@ -116,6 +116,17 @@ cd native && cargo test --release --workspace
 
 Cargo 会运行工作区的单元测试与集成测试套件。
 
+### 3. 从图像读取文本
+
+```bash
+native/target/release/little-ocr read image.png \
+  --det det_q8.ldet \
+  --locr model.locr \
+  --q8pack pack.q8pack
+```
+
+当 `model.locr` 同目录下存在 `context_adapter.bin`（或 `context_adapter_v2.bin`）时，`little-ocr read` 会默认自动加载（可传 `--no-context-adapter` 禁用、`--json` 输出结构化 JSON，或 `--overlay out.png` 绘制 `#e0679a` 检测框）。
+
 ## 工作区与 API
 
 ### 原生 Rust crate（`native/Cargo.toml`）
@@ -128,7 +139,7 @@ Cargo 会运行工作区的单元测试与集成测试套件。
 | `ocr-infer` | `StandaloneRecogniser` CPU 推理运行时，支持 AVX2 行级批推理（`~264–277 ch/s`，`~3.61 MB` 内存）与日语连续性先验。 |
 | `ocr-render` | 基于 `ab_glyph` + `rayon` 的实时字形与场景渲染器，用于训练与评测集生成。 |
 | `ocr-train` | 原生 `Nano-Wide` 训练器，支持 Vulkan 1.3（`little-vk`）、Q8/T2 STE QAT、Model EMA 与非对称 KL 蒸馏。 |
-| `ocr-cli` | 单个原生 CLI 二进制 `little-ocr`，提供 `train`、`bench`、`gen-mixed-bench` 与 `export` 子命令。 |
+| `ocr-cli` | 单个原生 CLI 二进制 `little-ocr`，提供 `read`、`train`、`bench`、`gen-mixed-bench` 与 `export` 子命令。 |
 
 ### `ocr_infer::StandaloneRecogniser`
 
