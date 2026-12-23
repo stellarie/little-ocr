@@ -18,8 +18,9 @@ English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [�
 
 - **Backbone (`.locr`)**: A vision encoder (`32x32` grayscale -> `6x6` stride-4 pad-1 overlapping patches -> 4-layer RMSNorm/Attention/SwiGLU with final-block CLS-only -> 128-d L2 CosFace embedding) supporting `fp32`, ternary (`t2`), and `q8` quantization in `nano`, `nano_wide`, and `base` widths.
 - **Modular prototype packs (`.q8pack`)**: Decoupled `q8` cosine-prototype tables (`136 B/prototype`) sliced into selectable packs (`jp_core`, `jp_extended`, `zh_sc`, `zh_tc`, `pan_cjk_10k`) that you can load individually, combine, or extend with zero-shot characters without retraining.
-- **Native Rust workspace (`native/Cargo.toml`, 6 crates)**: `ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-render`, `ocr-train`, and `ocr-cli` compiled into a single native `little-ocr` binary, paired with the native Rust `ocr-det` `.ldet` detector (`48.82 ms` on `640×360`, `23/23` workspace tests passing).
-- **Line-batched inference & Japanese priors**: `encode_batch` / `predict_topk_batch` (`~277 ch/s` / `~3.6 ms/char` CPU AVX2 via `little_gemm`), pitch-anchored `em_side`, and line-level Japanese typography/script continuity priors.
+- **Native Rust workspace (`native/Cargo.toml`, 6 crates)**: `ocr-formats`, `ocr-ffi`, `ocr-infer`, `ocr-render`, `ocr-train`, and `ocr-cli` compiled into a single native `little-ocr` binary, paired with the native Rust `ocr-det` `.ldet` detector (`48.82 ms` on `640×360`, `27/27` workspace tests passing).
+- **Device-resident Vulkan training (`little-vk`)**: GPU training at `~2,330–2,434 smp/s` on RX 6600 (~12–17× faster than CPU AVX2) with 2× expanded VN backgrounds (`1,726`) and `72` active fonts.
+- **Line-batched inference & Japanese priors**: `encode_batch` / `predict_topk_batch` (`~272 ch/s` CPU AVX2 via `little_gemm`), pitch-anchored `em_side`, and line-level Japanese typography/script continuity priors.
 
 You run the `little-ocr` binary or link `ocr-infer` in Rust to train, benchmark, export, and recognise characters in milliseconds on CPU.
 
@@ -33,18 +34,21 @@ You run the `little-ocr` binary or link `ocr-infer` in Rust to train, benchmark,
 
 ## Verified numbers (´ ˘ `)
 
-All figures below come from verified CPU runs (`master` `8b436a2`) using `little-ocr bench` (`StandaloneRecogniser` with `little_gemm.dll` / `liblittle_gemm.so`) and end-to-end live runs in `chibipop`.
+All figures below come from verified runs of release [`v1.1`](https://github.com/stellarie/little-ocr/releases/tag/v1.1) (`v4_vk_r3` + `det_nano_q8_v3`) using `little-ocr bench` (`StandaloneRecogniser` with `little_gemm.dll` / `liblittle_gemm.so`) and prior end-to-end live runs in `chibipop`.
 
-### Champion model: `v3_vn_climb_r4` (`3.76 MiB` on disk)
+### Champion model: `v4_vk_r3` ([`v1.1`](https://github.com/stellarie/little-ocr/releases/tag/v1.1), `3.76 MiB` on disk)
 
-`model.locr` (`1.67 MiB`) + `pack.q8pack` (`2.08 MiB`, 10,000 CJK + kana + punct + ASCII classes), **`~3.61 MB`** inference RAM, **`274–277 ch/s`** (`~3.6 ms/char` standalone; `2.48 ms/ch` / `45.9 ms` p50 live in `chibipop`).
+`little_ocr_v2_nano_wide.locr` (`1,755,051 B`) + `pan_cjk_10k.q8pack` (`2,185,259 B`, 10,000 CJK + kana + punct + ASCII classes), **`~3.61 MB`** inference RAM, **`~272 ch/s`** CPU AVX2.
 
 | Benchmark | Top-1 / Top-5 | Category breakdown |
 | :--- | :--- | :--- |
-| **416-img `vn_benchmark`** (oracle boxes, `7,192` chars) | **`98.58%`** / **`99.96%`** | `articles_graded` `99.02%`, `kanken` `99.28%`, `orientations` `97.78%`, **`vn_scenes` `98.38%`** (`hd_pastel` `98.84%`, `hd_dark` `98.02%`, `lowres_crop` `98.51%`, `tricky_glyphs` `98.15%`) |
-| **832-img `vn_benchmark_v2`** (oracle boxes, `14,753` chars) | **`98.39%`** / **`99.93%`** | `articles_graded` `99.07%`, `kanken` `99.28%`, `orientations` `97.37%`, **`vn_scenes` `98.00%`** (`hd_pastel` `99.52%`, `hd_dark` `99.04%`, `lowres_crop` `95.20%`, `tricky_glyphs` `98.23%`) |
+| **416-img `vn_benchmark`** (oracle boxes, `7,192` chars) | **`99.35%`** / **`99.97%`** | **`vn_scenes` `99.68%`**, `articles_graded` `99.49%`, `kanken` `99.28%`, `orientations` `98.45%` |
+| **832-img `vn_benchmark_v2`** (oracle boxes, `14,753` chars) | **`98.85%`** / **`99.91%`** | **`vn_scenes` `98.59%`**, `lowres_crop` `96.88%`, `articles_graded` `99.54%`, `kanken` `99.28%`, `orientations` `97.66%` |
+| **Rotating 300-from-1,500 `mixed_benchmark_pool`** (`kanken` / `vn` / `hard` / `wiki` / `aozora`, 28 fonts) | **`98.19%`** mean (3 draws) / **`99.76%`** | `kanken` `99.73%`, `wiki` `99.03%`, `aozora` `98.71%`, `vn` `98.67%`, `hard` `96.15%` |
 
 ### End-to-end live in `chibipop` (`v3_vn_climb_r4` + `det_v3`, no oracle boxes)
+
+> Measured on the previous champion `v3_vn_climb_r4` + `det_v3` (`v4_vk_r3` live end-to-end runs in `chibipop` are pending).
 
 | Suite | Result | Highlights |
 | :--- | :--- | :--- |
@@ -55,10 +59,10 @@ All figures below come from verified CPU runs (`master` `8b436a2`) using `little
 
 | Component | Measured performance & footprint |
 | :--- | :--- |
-| `ocr-infer` (`StandaloneRecogniser`) | Line-batched `~274–277 ch/s` (`~3.6 ms/char`) via `little_gemm` AVX2, `~3.61 MB` inference RAM |
+| `ocr-infer` (`StandaloneRecogniser`) | Line-batched `~272 ch/s` via `little_gemm` AVX2, `~3.61 MB` inference RAM |
 | `ocr-det` (`.ldet` native detector) | **`48.82 ms`** on `640×360` CPU |
 | `ocr-render` (`ab_glyph` + `rayon`) | `16,000` glyphs/sec on-the-fly VN-box renderer, 32× `64×64` grayscale tiles = `128 KB` RAM |
-| `ocr-train` (`Nano-Wide` + `TrainArena`) | Bespoke 5-op trainer with fused CosFace, **`74.53 MB`** peak training RAM on 10,084 classes |
+| `ocr-train` (`Nano-Wide` + `little-vk` / `TrainArena`) | Device-resident Vulkan training via `little-vk` (**`~2,330–2,434 smp/s`** on RX 6600, ~12–17× faster than CPU AVX2; `1,726` VN backgrounds, `72` active fonts); CPU `TrainArena` peaks at **`74.53 MB`** RAM on 10,084 classes |
 
 ## Requirements
 
@@ -82,7 +86,7 @@ Cargo compiles the workspace and outputs the standalone `native/target/release/l
 cd native && cargo test --release --workspace
 ```
 
-Cargo runs all workspace unit and integration tests and reports `23/23` passing.
+Cargo runs all workspace unit and integration tests and reports `27/27` passing.
 
 ## Workspace & API
 
@@ -148,7 +152,7 @@ Build the release binary:
 cd native && cargo build --release -p ocr-cli
 ```
 
-Run the full workspace test suite (`23/23` passing):
+Run the full workspace test suite (`27/27` passing):
 
 ```bash
 cd native && cargo test --release --workspace

@@ -18,8 +18,9 @@
 
 - **主干网络（`.locr`）**：视觉编码器（`32x32` 灰度输入 -> `6x6` 步幅 4 填充 1 重叠分块 -> 4 层 RMSNorm/Attention/SwiGLU 且末层仅保留 CLS -> 128 维 L2 CosFace 向量），支持 `fp32`、三值化（`t2`）与 `q8` 量化，提供 `nano`、`nano_wide` 与 `base` 三种宽度配置。
 - **模块化原型包（`.q8pack`）**：解耦的 `q8` 余弦原型表（`136 B/prototype`），可按需切分为独立原型包（`jp_core`、`jp_extended`、`zh_sc`、`zh_tc`、`pan_cjk_10k`），支持单独加载、组合加载或免重新训练追加零样本字符。
-- **原生 Rust 工作区（`native/Cargo.toml`，6 个 crate）**：`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-render`、`ocr-train` 与 `ocr-cli`，编译为单个原生二进制 `little-ocr`，并搭配原生 Rust `ocr-det` `.ldet` 检测器（`640×360` 仅 `48.82 ms`，工作区测试 `23/23` 通过）。
-- **行级批量推理与日语先验**：支持 `encode_batch` / `predict_topk_batch`（经 `little_gemm` CPU AVX2 达 `~277 ch/s` / `~3.6 ms/char`）、字距锚定 `em_side` 与行级日语排版/文字连续性先验。
+- **原生 Rust 工作区（`native/Cargo.toml`，6 个 crate）**：`ocr-formats`、`ocr-ffi`、`ocr-infer`、`ocr-render`、`ocr-train` 与 `ocr-cli`，编译为单个原生二进制 `little-ocr`，并搭配原生 Rust `ocr-det` `.ldet` 检测器（`640×360` 仅 `48.82 ms`，工作区测试 `27/27` 通过）。
+- **设备常驻 Vulkan 训练（`little-vk`）**：RX 6600 上 GPU 训练吞吐达 `~2,330–2,434 smp/s`（较 CPU AVX2 快约 12–17×），配备 2× 扩充 VN 背景（`1,726` 张）与 `72` 个活跃字体。
+- **行级批量推理与日语先验**：支持 `encode_batch` / `predict_topk_batch`（经 `little_gemm` CPU AVX2 达 `~272 ch/s`）、字距锚定 `em_side` 与行级日语排版/文字连续性先验。
 
 直接运行 `little-ocr` 二进制文件或在 Rust 中链接 `ocr-infer`，即可在 CPU 上以毫秒级延迟完成训练、评测、导出与字符识别。
 
@@ -33,18 +34,21 @@
 
 ## 实测数据 (´ ˘ `)
 
-以下数据全部来自 `master`（`8b436a2`）上 `little-ocr bench`（`StandaloneRecogniser` 配合 `little_gemm.dll` / `liblittle_gemm.so`）与 `chibipop` 端到端实机运行的 CPU 实测结果。
+以下数据全部来自发行版 [`v1.1`](https://github.com/stellarie/little-ocr/releases/tag/v1.1)（`v4_vk_r3` + `det_nano_q8_v3`）上 `little-ocr bench`（`StandaloneRecogniser` 配合 `little_gemm.dll` / `liblittle_gemm.so`）与此前 `chibipop` 端到端实机运行的实测结果。
 
-### 冠军模型：`v3_vn_climb_r4`（磁盘占用 `3.76 MiB`）
+### 冠军模型：`v4_vk_r3`（[`v1.1`](https://github.com/stellarie/little-ocr/releases/tag/v1.1)，磁盘占用 `3.76 MiB`）
 
-`model.locr`（`1.67 MiB`）+ `pack.q8pack`（`2.08 MiB`，10,000 类 CJK + 假名 + 标点 + ASCII），推理内存 **`~3.61 MB`**，吞吐 **`274–277 ch/s`**（单机 `~3.6 ms/char`；`chibipop` 实机 `2.48 ms/ch` / `45.9 ms` p50）。
+`little_ocr_v2_nano_wide.locr`（`1,755,051 B`）+ `pan_cjk_10k.q8pack`（`2,185,259 B`，10,000 类 CJK + 假名 + 标点 + ASCII），推理内存 **`~3.61 MB`**，CPU AVX2 吞吐 **`~272 ch/s`**。
 
 | 评测集 | Top-1 / Top-5 | 分类明细 |
 | :--- | :--- | :--- |
-| **416 张 `vn_benchmark`**（oracle 框，`7,192` 字） | **`98.58%`** / **`99.96%`** | `articles_graded` `99.02%`、`kanken` `99.28%`、`orientations` `97.78%`、**`vn_scenes` `98.38%`**（`hd_pastel` `98.84%`、`hd_dark` `98.02%`、`lowres_crop` `98.51%`、`tricky_glyphs` `98.15%`） |
-| **832 张 `vn_benchmark_v2`**（oracle 框，`14,753` 字） | **`98.39%`** / **`99.93%`** | `articles_graded` `99.07%`、`kanken` `99.28%`、`orientations` `97.37%`、**`vn_scenes` `98.00%`**（`hd_pastel` `99.52%`、`hd_dark` `99.04%`、`lowres_crop` `95.20%`、`tricky_glyphs` `98.23%`） |
+| **416 张 `vn_benchmark`**（oracle 框，`7,192` 字） | **`99.35%`** / **`99.97%`** | **`vn_scenes` `99.68%`**、`articles_graded` `99.49%`、`kanken` `99.28%`、`orientations` `98.45%` |
+| **832 张 `vn_benchmark_v2`**（oracle 框，`14,753` 字） | **`98.85%`** / **`99.91%`** | **`vn_scenes` `98.59%`**、`lowres_crop` `96.88%`、`articles_graded` `99.54%`、`kanken` `99.28%`、`orientations` `97.66%` |
+| **轮换 300/1,500 `mixed_benchmark_pool`**（`kanken` / `vn` / `hard` / `wiki` / `aozora`，28 字体） | **`98.19%`** 均值（3 次抽样） / **`99.76%`** | `kanken` `99.73%`、`wiki` `99.03%`、`aozora` `98.71%`、`vn` `98.67%`、`hard` `96.15%` |
 
 ### `chibipop` 端到端实机表现（`v3_vn_climb_r4` + `det_v3`，无 oracle 框）
+
+> 以上为上一代冠军 `v3_vn_climb_r4` + `det_v3` 的实测数据（`v4_vk_r3` 的 `chibipop` 端到端实机评测待补测）。
 
 | 测试集 | 结果 | 亮点 |
 | :--- | :--- | :--- |
@@ -55,10 +59,10 @@
 
 | 组件 | 实测性能与资源占用 |
 | :--- | :--- |
-| `ocr-infer`（`StandaloneRecogniser`） | 经 `little_gemm` AVX2 行级批推理达 `~274–277 ch/s`（`~3.6 ms/char`），推理内存 `~3.61 MB` |
+| `ocr-infer`（`StandaloneRecogniser`） | 经 `little_gemm` AVX2 行级批推理达 `~272 ch/s`，推理内存 `~3.61 MB` |
 | `ocr-det`（`.ldet` 原生检测器） | `640×360` CPU 实测 **`48.82 ms`** |
 | `ocr-render`（`ab_glyph` + `rayon`） | 实时 VN 对话框渲染器达 `16,000` 字形/秒，32× `64×64` 灰度瓦片仅占 `128 KB` 内存 |
-| `ocr-train`（`Nano-Wide` + `TrainArena`） | 定制 5 算子训练器与融合 CosFace，10,084 类峰值训练内存仅 **`74.53 MB`** |
+| `ocr-train`（`Nano-Wide` + `little-vk` / `TrainArena`） | 经 `little-vk` 设备常驻 Vulkan 训练（RX 6600 达 **`~2,330–2,434 smp/s`**，较 CPU AVX2 快约 12–17×；`1,726` 张 VN 背景、`72` 个活跃字体）；CPU `TrainArena` 10,084 类峰值内存 **`74.53 MB`** |
 
 ## 环境要求
 
@@ -82,7 +86,7 @@ Cargo 会编译整个工作区并输出独立的 `native/target/release/little-o
 cd native && cargo test --release --workspace
 ```
 
-Cargo 会运行工作区的全部单元测试与集成测试，并报告 `23/23` 通过。
+Cargo 会运行工作区的全部单元测试与集成测试，并报告 `27/27` 通过。
 
 ## 工作区与 API
 
@@ -148,7 +152,7 @@ println!("{:?}", hits[0]);
 cd native && cargo build --release -p ocr-cli
 ```
 
-运行完整工作区测试套件（`23/23` 通过）：
+运行完整工作区测试套件（`27/27` 通过）：
 
 ```bash
 cd native && cargo test --release --workspace
