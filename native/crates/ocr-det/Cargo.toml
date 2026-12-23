@@ -3,7 +3,17 @@ name = "ocr-det"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "det-tool"
+path = "src/bin/det_tool.rs"
+
 [dependencies]
+ab_glyph = "0.2"
 half.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ocr-infer = { path = "../ocr-infer" }
+ocr-render = { path = "../ocr-render" }
+rand = { version = "0.8", features = ["small_rng"] }
+rayon = "1.10"
 serde.workspace = true
 serde_json.workspace = true

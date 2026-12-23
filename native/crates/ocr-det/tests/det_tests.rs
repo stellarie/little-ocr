@@ -287,3 +287,45 @@ fn test_find_closest_aspect_ratio_and_tiled_merge() {
         .expect("detect_tiled failed");
     assert!(regs.is_empty(), "expected 0 FP on blank 960x480 tiled image");
 }
+
+#[test]
+fn test_det_v4_trainer_single_step_and_e2e_metrics() {
+    use ocr_det::e2e_bench::levenshtein_chars;
+    use ocr_det::train::{DetTrainConfig, TrainableDetector};
+
+    assert_eq!(levenshtein_chars("一期一会", "一期一会"), 0);
+    assert_eq!(levenshtein_chars("一期一会", "一期一"), 1);
+
+    let mut model =
+        TrainableDetector::from_ldet_path(det_q8_path()).expect("failed to load warm-start");
+    let h = 64usize;
+    let w = 64usize;
+    let oh = h / 2;
+    let ow = w / 2;
+    let x = vec![0.5f32; 3 * h * w];
+    let mut tgt = vec![0.0f32; 4 * oh * ow];
+    for y in 12..20 {
+        for xx in 6..26 {
+            let idx = y * ow + xx;
+            tgt[idx] = 1.0;
+            if (14..18).contains(&y) && (8..24).contains(&xx) {
+                tgt[oh * ow + idx] = 1.0;
+                tgt[2 * oh * ow + idx] = 1.0;
+            }
+        }
+    }
+    let cfg = DetTrainConfig::default();
+    let mut g1 = model.zero_grads();
+    let loss1 = model.forward_backward_sample(&x, h, w, &tgt, &cfg, &mut g1);
+    assert!(loss1.total.is_finite());
+    model.adamw_step(&g1, 1.0, 1e-3, 0.0, 2.0);
+    let mut g2 = model.zero_grads();
+    let loss2 = model.forward_backward_sample(&x, h, w, &tgt, &cfg, &mut g2);
+    assert!(loss2.total.is_finite());
+    assert!(
+        loss2.total < loss1.total,
+        "expected loss to decrease after 1 AdamW step: {} -> {}",
+        loss1.total,
+        loss2.total
+    );
+}

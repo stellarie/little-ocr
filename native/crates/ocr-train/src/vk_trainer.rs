@@ -318,6 +318,262 @@ struct VkLayerActs {
     act: VkBuf<'static>,
 }
 
+struct VkTeacherActs {
+    x_a: VkBuf<'static>,
+    x_b: VkBuf<'static>,
+    xn: VkBuf<'static>,
+    q: VkBuf<'static>,
+    k: VkBuf<'static>,
+    v: VkBuf<'static>,
+    attn_p: VkBuf<'static>,
+    attn_ctx: VkBuf<'static>,
+    gu: VkBuf<'static>,
+    act: VkBuf<'static>,
+    x_final_cls: VkBuf<'static>,
+    cls_norm: VkBuf<'static>,
+    emb: VkBuf<'static>,
+    emb_norm: VkBuf<'static>,
+    emb_inv_norm: VkBuf<'static>,
+    tmp_cls: VkBuf<'static>,
+}
+
+struct VkTeacher {
+    h: usize,
+    nh: usize,
+    hd: usize,
+    ffn: usize,
+    d: usize,
+    seq_len: usize,
+    n_patches: usize,
+    patch_dim_pad: usize,
+    grid_size: usize,
+    n_layers: usize,
+    n_classes: usize,
+    eps: f32,
+    cos_scale: f32,
+    final_cls_only: bool,
+
+    patch_embed_w: VkBuf<'static>,
+    cls_tok: VkBuf<'static>,
+    pos_emb: VkBuf<'static>,
+    layers: Vec<VkLayerWeights>,
+    norm_w: VkBuf<'static>,
+    embed_proj_w: Option<VkBuf<'static>>,
+    proto_norm: VkBuf<'static>,
+
+    acts: VkTeacherActs,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_teacher_fwd(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    t: &VkTeacher,
+    dummy: &VkBuf<'_>,
+    patches_pad: &VkBuf<'_>,
+    teacher_logits: &VkBuf<'_>,
+    mb: u32,
+) -> Result<(), String> {
+    let h = t.h as u32;
+    let ffn = t.ffn as u32;
+    let d = t.d as u32;
+    let seq = t.seq_len as u32;
+    let nh = t.nh as u32;
+    let hd = t.hd as u32;
+    let nc = t.n_classes as u32;
+    let pdim_pad = t.patch_dim_pad as u32;
+    let m_seq = mb * seq;
+    let n_rows = mb * t.n_patches as u32;
+    let attn_scale = 1.0 / (t.hd as f32).sqrt();
+
+    // Reuse x_b as emb_patches scratch (mb_cap * seq * h >= mb_cap * n_patches * h).
+    record_gemm_f32(
+        cmd,
+        shaders,
+        &t.patch_embed_w,
+        patches_pad,
+        &t.acts.x_b,
+        dummy,
+        n_rows,
+        h,
+        pdim_pad,
+    )?;
+    cmd.barrier()?;
+    record_ocr_tok_fwd(
+        cmd,
+        shaders,
+        &t.acts.x_b,
+        &t.cls_tok,
+        &t.pos_emb,
+        &t.acts.x_a,
+        mb,
+        seq,
+        h,
+    )?;
+    cmd.barrier()?;
+
+    for li in 0..t.n_layers {
+        let cls_only = t.final_cls_only && li + 1 == t.n_layers;
+        let m_out = if cls_only { mb } else { m_seq };
+        let lw = &t.layers[li];
+
+        record_rmsnorm_fwd(cmd, shaders, &t.acts.x_a, &lw.n1, &t.acts.xn, dummy, m_seq, h, t.eps)?;
+        cmd.barrier()?;
+
+        if cls_only {
+            record_cls_extract(cmd, shaders, &t.acts.xn, &t.acts.tmp_cls, mb, seq, h)?;
+            cmd.barrier()?;
+            record_gemm_f32(cmd, shaders, &lw.wq, &t.acts.tmp_cls, &t.acts.q, dummy, mb, h, h)?;
+        } else {
+            record_gemm_f32(cmd, shaders, &lw.wq, &t.acts.xn, &t.acts.q, dummy, m_seq, h, h)?;
+        }
+        record_gemm_f32(cmd, shaders, &lw.wk, &t.acts.xn, &t.acts.k, dummy, m_seq, h, h)?;
+        record_gemm_f32(cmd, shaders, &lw.wv, &t.acts.xn, &t.acts.v, dummy, m_seq, h, h)?;
+        cmd.barrier()?;
+
+        if cls_only {
+            record_attn_mha_cls_fwd(
+                cmd,
+                shaders,
+                &t.acts.q,
+                &t.acts.k,
+                &t.acts.v,
+                &t.acts.attn_ctx,
+                &t.acts.attn_p,
+                mb,
+                seq,
+                nh,
+                hd,
+                attn_scale,
+            )?;
+        } else {
+            record_attn_mha_bidir_fwd_relpos(
+                cmd,
+                shaders,
+                &t.acts.q,
+                &t.acts.k,
+                &t.acts.v,
+                &t.acts.attn_ctx,
+                &t.acts.attn_p,
+                &lw.rel_pos_h,
+                &lw.rel_pos_w,
+                mb,
+                seq,
+                nh,
+                hd,
+                attn_scale,
+                t.grid_size as u32,
+            )?;
+        }
+        cmd.barrier()?;
+
+        record_gemm_f32(cmd, shaders, &lw.wout, &t.acts.attn_ctx, &t.acts.x_b, dummy, m_out, h, h)?;
+        cmd.barrier()?;
+        if cls_only {
+            record_cls_extract(cmd, shaders, &t.acts.x_a, &t.acts.tmp_cls, mb, seq, h)?;
+            cmd.barrier()?;
+            record_axpy(cmd, shaders, &t.acts.tmp_cls, &t.acts.x_b, mb * h, 1.0)?;
+        } else {
+            record_axpy(cmd, shaders, &t.acts.x_a, &t.acts.x_b, m_seq * h, 1.0)?;
+        }
+        cmd.barrier()?;
+
+        record_rmsnorm_fwd(cmd, shaders, &t.acts.x_b, &lw.n2, &t.acts.xn, dummy, m_out, h, t.eps)?;
+        cmd.barrier()?;
+        record_gemm_f32(cmd, shaders, &lw.wgu, &t.acts.xn, &t.acts.gu, dummy, m_out, 2 * ffn, h)?;
+        cmd.barrier()?;
+        record_swiglu(cmd, shaders, &t.acts.gu, &t.acts.act, m_out, ffn)?;
+        cmd.barrier()?;
+
+        if li + 1 < t.n_layers {
+            record_gemm_f32(cmd, shaders, &lw.wdown, &t.acts.act, &t.acts.x_a, dummy, m_seq, h, ffn)?;
+            cmd.barrier()?;
+            record_axpy(cmd, shaders, &t.acts.x_b, &t.acts.x_a, m_seq * h, 1.0)?;
+            cmd.barrier()?;
+        } else if cls_only {
+            record_gemm_f32(cmd, shaders, &lw.wdown, &t.acts.act, &t.acts.x_final_cls, dummy, mb, h, ffn)?;
+            cmd.barrier()?;
+            record_axpy(cmd, shaders, &t.acts.x_b, &t.acts.x_final_cls, mb * h, 1.0)?;
+            cmd.barrier()?;
+        } else {
+            record_gemm_f32(cmd, shaders, &lw.wdown, &t.acts.act, &t.acts.x_a, dummy, m_seq, h, ffn)?;
+            cmd.barrier()?;
+            record_axpy(cmd, shaders, &t.acts.x_b, &t.acts.x_a, m_seq * h, 1.0)?;
+            cmd.barrier()?;
+            record_cls_extract(cmd, shaders, &t.acts.x_a, &t.acts.x_final_cls, mb, seq, h)?;
+            cmd.barrier()?;
+        }
+    }
+
+    record_rmsnorm_fwd(
+        cmd,
+        shaders,
+        &t.acts.x_final_cls,
+        &t.norm_w,
+        &t.acts.cls_norm,
+        dummy,
+        mb,
+        h,
+        t.eps,
+    )?;
+    cmd.barrier()?;
+
+    if let Some(ref ep_w) = t.embed_proj_w {
+        record_gemm_f32(cmd, shaders, ep_w, &t.acts.cls_norm, &t.acts.emb, dummy, mb, d, h)?;
+        cmd.barrier()?;
+        record_l2norm_fwd(
+            cmd,
+            shaders,
+            &t.acts.emb,
+            &t.acts.emb_norm,
+            &t.acts.emb_inv_norm,
+            mb,
+            d,
+            1e-12,
+        )?;
+    } else {
+        record_l2norm_fwd(
+            cmd,
+            shaders,
+            &t.acts.cls_norm,
+            &t.acts.emb_norm,
+            &t.acts.emb_inv_norm,
+            mb,
+            d,
+            1e-12,
+        )?;
+    }
+    cmd.barrier()?;
+
+    record_gemm_f32(
+        cmd,
+        shaders,
+        &t.proto_norm,
+        &t.acts.emb_norm,
+        teacher_logits,
+        dummy,
+        mb,
+        nc,
+        d,
+    )?;
+    cmd.barrier()?;
+
+    let sc_pipe = shaders.get("scale")?;
+    let sc_push = little_vk::ops::AxpyPush {
+        n: mb * nc,
+        a: t.cos_scale,
+    };
+    cmd.dispatch(
+        sc_pipe,
+        &[teacher_logits],
+        None,
+        Some(&sc_push),
+        ceil_div(mb * nc, 256),
+        1,
+        1,
+    )
+}
+
 pub struct VkResidentTrainer {
     ctx: &'static VkCtx,
     shaders: ShaderLib<'static>,
@@ -416,10 +672,14 @@ pub struct VkResidentTrainer {
     d_rel_h_part: VkBuf<'static>, // [mb_cap, nh, rel_len]
     d_rel_w_part: VkBuf<'static>, // [mb_cap, nh, rel_len]
 
+    // Optional frozen device-resident teacher (forward-only)
+    teacher: Option<VkTeacher>,
+
     // Host staging scratch for patchify
     host_patches_raw: Vec<f32>,
     host_patches_pad: Vec<f32>,
     host_zero_kl: Vec<u32>,
+    host_ones_kl: Vec<u32>,
 }
 
 impl VkResidentTrainer {
@@ -731,10 +991,162 @@ impl VkResidentTrainer {
             dg_tmp,
             d_rel_h_part,
             d_rel_w_part,
+            teacher: None,
             host_patches_raw: vec![0.0; mb_cap * n_patches * patch_dim],
             host_patches_pad: vec![0.0; mb_cap * n_patches * patch_dim_pad],
             host_zero_kl: vec![0u32; mb_cap],
+            host_ones_kl: vec![1u32; mb_cap],
         })
+    }
+
+    pub fn has_teacher(&self) -> bool {
+        self.teacher.is_some()
+    }
+
+    /// Attach a frozen FP32 teacher model in GPU VRAM for zero-PCIe-roundtrip KL distillation.
+    pub fn attach_teacher(&mut self, model: &TrainableModel) -> Result<(), String> {
+        let h = model.config.hidden;
+        let ffn = model.config.ffn;
+        let d = model.config.embed_dim;
+        let seq = model.seq_len;
+        let hd = model.head_dim;
+        let n_classes = model.n_classes;
+
+        if h % 16 != 0 || ffn % 16 != 0 || d % 16 != 0 {
+            return Err(format!(
+                "VkTeacher requires h ({h}), ffn ({ffn}), d ({d}) multiples of 16"
+            ));
+        }
+        if model.config.img_size != self.img_size
+            || model.config.patch_size != self.patch_size
+            || model.config.stride != self.stride
+            || model.config.padding != self.padding
+        {
+            return Err("VkTeacher patchify geometry must match student".into());
+        }
+        if n_classes != self.n_classes {
+            return Err(format!(
+                "VkTeacher class count ({n_classes}) != student ({})",
+                self.n_classes
+            ));
+        }
+        if seq > 128 || hd > 64 {
+            return Err(format!(
+                "VkTeacher requires seq_len ({seq}) <= 128 and head_dim ({hd}) <= 64"
+            ));
+        }
+
+        let ctx = self.ctx;
+        let patch_dim = model.patch_dim;
+        let patch_dim_pad = pad16(patch_dim);
+        let grid_size = model.grid_size;
+        let n_patches = model.n_patches;
+        let n_layers = model.layers.len();
+        let nh = model.config.n_heads;
+
+        let mut pe_pad = vec![0.0f32; h * patch_dim_pad];
+        for r in 0..h {
+            pe_pad[r * patch_dim_pad..r * patch_dim_pad + patch_dim]
+                .copy_from_slice(&model.patch_embed_w[r * patch_dim..(r + 1) * patch_dim]);
+        }
+
+        let patch_embed_w = ctx.alloc_slice(&pe_pad, "tchr.patch_embed_w")?;
+        let cls_tok = ctx.alloc_slice(&model.cls_tok, "tchr.cls_tok")?;
+        let pos_emb = ctx.alloc_slice(&model.pos_emb, "tchr.pos_emb")?;
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for (li, lw) in model.layers.iter().enumerate() {
+            let hh = h * h;
+            layers.push(VkLayerWeights {
+                n1: ctx.alloc_slice(&lw.n1, &format!("tchr.l{li}.n1"))?,
+                n2: ctx.alloc_slice(&lw.n2, &format!("tchr.l{li}.n2"))?,
+                wq: ctx.alloc_slice(&lw.qkv[0..hh], &format!("tchr.l{li}.wq"))?,
+                wk: ctx.alloc_slice(&lw.qkv[hh..2 * hh], &format!("tchr.l{li}.wk"))?,
+                wv: ctx.alloc_slice(&lw.qkv[2 * hh..3 * hh], &format!("tchr.l{li}.wv"))?,
+                wout: ctx.alloc_slice(&lw.out, &format!("tchr.l{li}.wout"))?,
+                wgu: ctx.alloc_slice(&lw.gate_up, &format!("tchr.l{li}.wgu"))?,
+                wdown: ctx.alloc_slice(&lw.down, &format!("tchr.l{li}.wdown"))?,
+                rel_pos_h: ctx.alloc_slice(&lw.rel_pos_h, &format!("tchr.l{li}.rel_pos_h"))?,
+                rel_pos_w: ctx.alloc_slice(&lw.rel_pos_w, &format!("tchr.l{li}.rel_pos_w"))?,
+            });
+        }
+
+        let norm_w = ctx.alloc_slice(&model.norm_w, "tchr.norm_w")?;
+        let embed_proj_w = match &model.embed_proj_w {
+            Some(w) => Some(ctx.alloc_slice(w, "tchr.embed_proj_w")?),
+            None => None,
+        };
+        let proto_raw = ctx.alloc_slice(&model.prototypes, "tchr.proto_raw")?;
+        let proto_norm = ctx.alloc_zeros((n_classes * d * 4) as u64, "tchr.proto_norm")?;
+        let proto_inv_norm = ctx.alloc_zeros((n_classes * 4) as u64, "tchr.proto_inv_norm")?;
+        {
+            let prep = ctx.cmd()?;
+            prep.begin(false)?;
+            record_l2norm_fwd(
+                &prep,
+                &mut self.shaders,
+                &proto_raw,
+                &proto_norm,
+                &proto_inv_norm,
+                n_classes as u32,
+                d as u32,
+                1e-12,
+            )?;
+            prep.end()?;
+            prep.submit(true)?;
+        }
+
+        let mb_cap = self.mb_cap;
+        let has_full_attn = n_layers > 1 || !model.config.final_cls_only;
+        let p_len = if has_full_attn {
+            mb_cap * nh * seq * seq
+        } else {
+            mb_cap * nh * seq
+        };
+        let acts = VkTeacherActs {
+            x_a: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.x_a")?,
+            x_b: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.x_b")?,
+            xn: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.xn")?,
+            q: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.q")?,
+            k: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.k")?,
+            v: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.v")?,
+            attn_p: ctx.alloc_zeros((p_len * 4) as u64, "tchr.act.p")?,
+            attn_ctx: ctx.alloc_zeros((mb_cap * seq * h * 4) as u64, "tchr.act.ctx")?,
+            gu: ctx.alloc_zeros((mb_cap * seq * 2 * ffn * 4) as u64, "tchr.act.gu")?,
+            act: ctx.alloc_zeros((mb_cap * seq * ffn * 4) as u64, "tchr.act.act")?,
+            x_final_cls: ctx.alloc_zeros((mb_cap * h * 4) as u64, "tchr.act.x_final_cls")?,
+            cls_norm: ctx.alloc_zeros((mb_cap * h * 4) as u64, "tchr.act.cls_norm")?,
+            emb: ctx.alloc_zeros((mb_cap * d * 4) as u64, "tchr.act.emb")?,
+            emb_norm: ctx.alloc_zeros((mb_cap * d * 4) as u64, "tchr.act.emb_norm")?,
+            emb_inv_norm: ctx.alloc_zeros((mb_cap * 4) as u64, "tchr.act.emb_inv_norm")?,
+            tmp_cls: ctx.alloc_zeros((mb_cap * h * 4) as u64, "tchr.act.tmp_cls")?,
+        };
+
+        self.teacher = Some(VkTeacher {
+            h,
+            nh,
+            hd,
+            ffn,
+            d,
+            seq_len: seq,
+            n_patches,
+            patch_dim_pad,
+            grid_size,
+            n_layers,
+            n_classes,
+            eps: model.config.eps,
+            cos_scale: model.config.cos_scale,
+            final_cls_only: model.config.final_cls_only,
+            patch_embed_w,
+            cls_tok,
+            pos_emb,
+            layers,
+            norm_w,
+            embed_proj_w,
+            proto_norm,
+            acts,
+        });
+        Ok(())
     }
 
     pub fn vram_bytes(&self) -> u64 {
@@ -851,9 +1263,14 @@ impl VkResidentTrainer {
                 self.patches_pad.write_slice(0, &self.host_patches_pad[..n_rows * self.patch_dim_pad])?;
             }
 
+            let use_vk_teacher = self.teacher.is_some() && teacher_logits_host.is_none();
+            let kl_active = teacher_logits_host.is_some() || use_vk_teacher;
+
             self.labels.write_slice(0, &labels[start..end])?;
             if let Some(flags) = use_kl_flags {
                 self.use_kl.write_slice(0, &flags[start..end])?;
+            } else if kl_active {
+                self.use_kl.write_slice(0, &self.host_ones_kl[..cur_mb])?;
             } else {
                 self.use_kl.write_slice(0, &self.host_zero_kl[..cur_mb])?;
             }
@@ -1060,6 +1477,21 @@ impl VkResidentTrainer {
             }
             cmd.barrier()?;
 
+            if use_vk_teacher {
+                if let Some(ref teacher) = self.teacher {
+                    record_teacher_fwd(
+                        &cmd,
+                        &mut self.shaders,
+                        teacher,
+                        &self.dummy,
+                        &self.patches_pad,
+                        &self.teacher_logits,
+                        mb,
+                    )?;
+                    cmd.barrier()?;
+                }
+            }
+
             // CosFace logits + argmax + loss/grad
             record_gemm_f32(&cmd, &mut self.shaders, &self.proto_norm, &self.emb_norm, &self.cos_sim, &self.dummy, mb, nc, d)?;
             cmd.barrier()?;
@@ -1077,7 +1509,7 @@ impl VkResidentTrainer {
                 s: self.cos_scale,
                 margin,
                 smooth: self.label_smoothing,
-                kl_alpha: if teacher_logits_host.is_some() { self.kl_alpha } else { 0.0 },
+                kl_alpha: if kl_active { self.kl_alpha } else { 0.0 },
                 kl_temp: self.kl_temp,
             };
             record_cosface_kl_fwbw(

@@ -463,4 +463,119 @@ mod tests {
 
         set_compute_device(prev_dev);
     }
+
+    #[test]
+    fn vk_live_teacher_cpu_parity() {
+        let _guard = DEVICE_TEST_LOCK.lock().unwrap();
+        let prev_dev = compute_device();
+
+        let mut cfg = preset_config("tiny", QuantMode::Fp32);
+        cfg.img_size = 16;
+        cfg.patch_size = 4;
+        cfg.stride = 4;
+        cfg.padding = 0;
+        cfg.hidden = 32;
+        cfg.n_heads = 2;
+        cfg.n_layers = 2;
+        cfg.ffn = 128;
+        cfg.embed_dim = 16;
+        cfg.final_cls_only = true;
+        cfg.cos_scale = 8.0;
+
+        let n_classes = 8;
+        let batch = 4;
+        let model_cpu = TrainableModel::from_random(cfg.clone(), n_classes, 4242);
+        let model_vk = model_cpu.clone();
+        // Distinct teacher with zero rel_pos (mimics v4 -> v5 distillation)
+        let teacher_model = TrainableModel::from_random(cfg.clone(), n_classes, 7777);
+
+        let mut rng = SmallRng::seed_from_u64(8888);
+        let images: Vec<f32> = (0..batch * cfg.img_size * cfg.img_size)
+            .map(|_| rng.gen_range(-1.0..1.0))
+            .collect();
+        let labels = vec![0u32, 3, 5, 7];
+
+        for (case_name, hard_flags) in [
+            ("asymmetric", Some(vec![false, true, false, true])),
+            ("all_kl", None),
+        ] {
+            let tcfg = TrainConfig {
+                batch_size: batch,
+                micro_batch: batch,
+                total_steps: 10,
+                warmup_steps: 0,
+                lr: 1e-3,
+                min_lr: 1e-3,
+                weight_decay: 0.01,
+                cos_scale: 8.0,
+                margin_start: 0.0,
+                margin_end: 0.0,
+                kl_alpha: 0.5,
+                kl_temp: 3.0,
+                cos_weight: 0.0,
+                quant_mode: QuantMode::Fp32,
+                ema_decay: 0.0,
+                ..TrainConfig::default()
+            };
+
+            // CPU reference
+            set_compute_device(ComputeDevice::Cpu);
+            let mut cpu_trainer = Trainer::new(model_cpu.clone(), tcfg.clone());
+            let mut cpu_teacher = TeacherDistiller::new(teacher_model.clone(), batch, QuantMode::Fp32);
+            let cpu_m = cpu_trainer.train_step_batch_with_teacher_and_flags(
+                &images,
+                &labels,
+                hard_flags.as_deref(),
+                None,
+                None,
+                Some(&mut cpu_teacher),
+            );
+
+            // VK resident teacher
+            set_compute_device(ComputeDevice::Vk);
+            let mut vk_trainer = Trainer::new(model_vk.clone(), tcfg);
+            if !vk_trainer.is_vk_resident() {
+                set_compute_device(prev_dev);
+                return;
+            }
+            vk_trainer
+                .attach_vk_teacher(&teacher_model)
+                .expect("attach_vk_teacher failed");
+            let vk_m = vk_trainer.train_step_batch_with_teacher_and_flags(
+                &images,
+                &labels,
+                hard_flags.as_deref(),
+                None,
+                None,
+                None,
+            );
+            vk_trainer.sync_from_vk();
+
+            let loss_diff = (cpu_m.loss - vk_m.loss).abs();
+            assert!(
+                loss_diff < 1e-4,
+                "[{case_name}] CPU vs VK live teacher loss mismatch: cpu={} vk={} diff={}",
+                cpu_m.loss,
+                vk_m.loss,
+                loss_diff
+            );
+            assert_eq!(cpu_m.acc, vk_m.acc, "[{case_name}] CPU vs VK live teacher acc mismatch");
+
+            let cpu_w = cpu_trainer.model.flat_weights();
+            let vk_w = vk_trainer.model.flat_weights();
+            let mut max_w_diff = 0.0f32;
+            for (&a, &b) in cpu_w.iter().zip(vk_w.iter()) {
+                let diff = (a - b).abs();
+                if diff > max_w_diff {
+                    max_w_diff = diff;
+                }
+            }
+            assert!(
+                max_w_diff < 1e-4,
+                "[{case_name}] CPU vs VK live teacher weight max_diff={max_w_diff} (expected < 1e-4)"
+            );
+        }
+
+        set_compute_device(prev_dev);
+    }
 }

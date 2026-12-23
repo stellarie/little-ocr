@@ -248,7 +248,13 @@ dependencies = [
 name = "ocr-det"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "half",
+ "image",
+ "ocr-infer",
+ "ocr-render",
+ "rand",
+ "rayon",
  "serde",
  "serde_json",
 ]

@@ -1,6 +1,8 @@
+pub mod e2e_bench;
 pub mod ldet;
 pub mod postprocess;
 pub mod runtime;
+pub mod train;
 
 pub use ldet::{
     LdetConfig, LdetError, LdetFile, LdetHeader, LdetTensor, LdetTensorEntry, TensorFormat,

@@ -214,6 +214,22 @@ impl Trainer {
         self.vk_trainer.is_some()
     }
 
+    pub fn has_vk_teacher(&self) -> bool {
+        self.vk_trainer.as_ref().is_some_and(|vk| vk.has_teacher())
+    }
+
+    pub fn attach_vk_teacher(&mut self, teacher_model: &TrainableModel) -> Result<(), String> {
+        if let Some(ref mut vk) = self.vk_trainer {
+            vk.attach_teacher(teacher_model)
+        } else {
+            Err("Vulkan resident trainer is not active".into())
+        }
+    }
+
+    pub fn vk_vram_bytes(&self) -> u64 {
+        self.vk_trainer.as_ref().map_or(0, |vk| vk.vram_bytes())
+    }
+
     /// Sync device-resident Vulkan weights back to `self.model` (no-op on CPU).
     pub fn sync_from_vk(&mut self) {
         if let Some(ref vk) = self.vk_trainer {
@@ -1821,8 +1837,10 @@ impl Trainer {
         }
 
         // Fast path: 100% device-resident Vulkan training step
+        let vk_live_teacher_ready = live_teacher.is_none()
+            || self.vk_trainer.as_ref().is_some_and(|vk| vk.has_teacher());
         if compute_device() != ComputeDevice::Cpu
-            && live_teacher.is_none()
+            && vk_live_teacher_ready
             && teacher_embs.is_none()
             && self.vk_trainer.is_some()
         {
