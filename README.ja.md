@@ -80,6 +80,10 @@ native/target/release/little-ocr bench \
 
 <p align="center"><img src="docs/samples_showcase.png" alt="5 つの評価ドメイン（kanken・wiki・aozora・vn・hard）における little-ocr の検出・認識サンプル。ocr-det のバウンディングボックスと ocr-infer の 100% 完全一致出力を示します。" width="860"></p>
 
+公開 Steam ストアのビジュアルノベル実スクリーンショットに対する CPU での実検出・認識例（`ocr-det` + `ocr-infer`）：
+
+<p align="center"><img src="docs/vn_real_showcase.png" alt="日本語・簡体字中国語・繁体字中国語の公開 Steam ビジュアルノベル実スクリーンショットにおける ocr-det のバウンディングボックスと ocr-infer の 100% 完全一致出力サンプル。" width="860"></p>
+
 ## 動作要件
 
 - Rust ツールチェーン（Edition 2021、`cargo`）

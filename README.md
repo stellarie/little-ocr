@@ -80,6 +80,10 @@ native/target/release/little-ocr bench \
 
 <p align="center"><img src="docs/samples_showcase.png" alt="Detection and OCR read showcase across all five evaluation domains (kanken, wiki, aozora, vn, hard) showing ocr-det bounding boxes and 100% exact ocr-infer reads." width="860"></p>
 
+Real visual novel dialogue reads on public Steam store screenshots (`ocr-det` + `ocr-infer` on CPU):
+
+<p align="center"><img src="docs/vn_real_showcase.png" alt="Real Steam visual novel screenshot showcase in Japanese, Simplified Chinese, and Traditional Chinese showing ocr-det bounding boxes and 100% exact ocr-infer reads." width="860"></p>
+
 ## Requirements
 
 - Rust toolchain (Edition 2021, `cargo`)

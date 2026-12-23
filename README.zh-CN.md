@@ -80,6 +80,10 @@ native/target/release/little-ocr bench \
 
 <p align="center"><img src="docs/samples_showcase.png" alt="little-ocr 覆盖五个评测领域（kanken、wiki、aozora、vn、hard）的端到端检测与识别示例，展示 ocr-det 检测框与 ocr-infer 100% 精确识别输出。" width="860"></p>
 
+基于公开 Steam 商店视觉小说截图的真实端到端检测与识别结果（CPU 运行 `ocr-det` + `ocr-infer`）：
+
+<p align="center"><img src="docs/vn_real_showcase.png" alt="little-ocr 在日文、简体中文与繁体中文公开 Steam 视觉小说截图上的真实检测框与 100% 精确识别输出示例。" width="860"></p>
+
 ## 环境要求
 
 - Rust 工具链（Edition 2021，`cargo`）
