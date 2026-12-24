@@ -188,6 +188,30 @@ fn test_ctc_model_end_to_end_grad_check() {
 }
 
 #[test]
+fn sc3_1_check_crop_before_resize() {
+    use ocr_ctc::preprocess_line_u8;
+
+    let gray = [0, 255, 128, 64];
+    for (w, h, limit) in [
+        (0, 2, 32),
+        (2, 0, 32),
+        (3, 2, 32),
+        (1, 2, 32),
+        (usize::MAX, 2, 32),
+        (2, 2, 0),
+    ] {
+        assert_eq!(preprocess_line_u8(&gray, w, h, limit), (vec![], 0, 0));
+    }
+    assert_eq!(preprocess_line_u8(&[], 0, 0, 32), (vec![], 0, 0));
+    let (pixels, width, steps) = preprocess_line_u8(&gray, 2, 2, 32);
+    assert_eq!((width, steps), (32, 8));
+    let image = image::GrayImage::from_raw(2, 2, gray.to_vec()).unwrap();
+    let resized = image::imageops::resize(&image, 32, 32, image::imageops::FilterType::Triangle);
+    let expected: Vec<_> = resized.iter().map(|&p| p as f32 / 127.5 - 1.0).collect();
+    assert_eq!(pixels, expected);
+}
+
+#[test]
 fn test_lctc_save_load_q8_and_runtime() {
     let root = repo_root();
     let pack_path = root.join("runs/v5_vk_r1/pack.q8pack");
@@ -219,6 +243,9 @@ fn test_lctc_save_load_q8_and_runtime() {
     );
 
     let rt = CtcRuntime::load(&q8_path, &pack_path).expect("load Q8 runtime");
+    assert!(rt.recognize_line_u8(&[], 0, 0).is_empty());
+    assert!(rt.recognize_line_u8(&[0; 3], 2, 2).is_empty());
+    assert!(rt.recognize_line_u8(&[0; 5], 2, 2).is_empty());
     let dummy = vec![0.0f32; 32 * 64];
     let _pred = rt.recognize_normalized(&dummy, 64, 16);
     let _ = std::fs::remove_dir_all(&tmp_dir);

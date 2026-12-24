@@ -1666,8 +1666,8 @@ impl DetSceneGenerator {
         let ohw = oh * ow;
         let half_w = line_w * 0.5;
         let half_h = line_h * 0.5;
-        let kern_half_w = (half_w - font_px * 0.15).max(half_w * 0.85);
-        let kern_half_h = (half_h * 0.45).max(1.5);
+        let kern_half_w = (half_w - font_px * 0.10).max(half_w * 0.88);
+        let kern_half_h = (half_h * 0.38).max(1.5);
         let cos_2t = (2.0 * rad).cos();
         let sin_2t = (2.0 * rad).sin();
 
@@ -1726,8 +1726,8 @@ impl DetSceneGenerator {
         let ohw = oh * ow;
         let half_w = col_w * 0.5;
         let half_h = col_h * 0.5;
-        let kern_half_w = (half_w * 0.45).max(1.5);
-        let kern_half_h = (half_h - font_px * 0.15).max(half_h * 0.85);
+        let kern_half_w = (half_w * 0.38).max(1.5);
+        let kern_half_h = (half_h - font_px * 0.10).max(half_h * 0.88);
 
         for oy in 0..oh {
             let py = (oy as f32 + 0.5) * self.out_stride as f32;

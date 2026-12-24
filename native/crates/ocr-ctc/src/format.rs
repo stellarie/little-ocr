@@ -1,7 +1,6 @@
 //! `.lctc` binary format (FP32 / Q8) and low-RAM Q8 single-line inference runtime.
 
 use crate::config::CtcConfig;
-use crate::ctc::ctc_greedy_decode;
 use crate::model::CtcModel;
 use crate::ops::{
     avgpool2x1_nhwc_fwd, conv3x3_fwd, dot_f32, dwconv3x3_fwd, l2_norm_fwd, nchw_to_nhwc,
@@ -749,53 +748,130 @@ impl CtcRuntime {
         let mut z = vec![0.0; t * d];
         l2_norm_fwd(&u, t, d, 1e-6, &mut z, &mut rstd[..t]);
 
-        // Direct Q8 dot-product against pack.q8pack (no FP32 prototype matrix copy in RAM!)
-        let v_size = cfg.vocab_size;
-        let n_cls = v_size + 1;
-        let scale = cfg.cos_scale;
-        let mut logits_v = vec![0.0; vt * v_size];
-        q8_matmul_nt(&z[..vt * d], vt, &self.pack.wq, &self.pack.ws, v_size, d, &mut logits_v);
-        let mut logits = vec![0.0; vt * n_cls];
-        for i in 0..vt {
-            let lv = &logits_v[i * v_size..(i + 1) * v_size];
-            let row = &mut logits[i * n_cls..(i + 1) * n_cls];
-            for c in 0..v_size {
-                row[c] = lv[c] * scale;
-            }
-            row[v_size] = dot_f32(&z[i * d..(i + 1) * d], &self.blank_unit) * scale + self.blank_bias;
-        }
-        let ids = ctc_greedy_decode(&logits, vt, n_cls, v_size);
+        // Stream greedy argmax over Q8 prototype blocks (512 classes at a time)
+        // instead of allocating full [vt, vocab_size] + [vt, vocab_size + 1] logit matrices.
+        let ids = stream_ctc_greedy_decode(
+            &z,
+            vt,
+            d,
+            &self.pack.wq,
+            &self.pack.ws,
+            cfg.vocab_size,
+            &self.blank_unit,
+            self.blank_bias,
+            cfg.cos_scale,
+            512,
+        );
         ids.into_iter().map(|id| self.id_to_char[id]).collect()
     }
 
     /// Resize an arbitrary grayscale line crop `[h, w]` (0..=255) to height=32 preserving aspect
     /// ratio, pad width right-side to multiple of 4, normalize to `[-1, 1]`, and run greedy CTC.
     pub fn recognize_line_u8(&self, gray: &[u8], width: usize, height: usize) -> String {
-        let (input, padded_w, valid_t) = preprocess_line_u8(gray, width, height, 1024);
+        let (input, padded_w, valid_t) = preprocess_line_u8(gray, width, height, 1536);
+        if input.is_empty() {
+            return String::new();
+        }
         self.recognize_normalized(&input, padded_w, valid_t)
     }
 }
 
-/// Resize grayscale line `[height, width]` preserving aspect ratio to height=32, pad right to
-/// multiple of 4 (edge-replicated), clamp width to `[32, max_width]`, and normalize to `[-1, 1]`.
-pub fn preprocess_line_u8(gray: &[u8], width: usize, height: usize, max_width: usize) -> (Vec<f32>, usize, usize) {
-    if width == 0 || height == 0 {
-        return (vec![-1.0; 32 * 32], 32, 8);
+/// Stream greedy CTC argmax over Q8 prototype blocks of `block_cls` classes at a time.
+/// Reduces peak logit scratch RAM from `O(T * V)` (~19.7 MiB) to `O(T * block_cls)` (~0.2 MiB)
+/// with exact argmax parity against full-matrix `ctc_greedy_decode`.
+fn stream_ctc_greedy_decode(
+    z: &[f32],
+    vt: usize,
+    d: usize,
+    wq: &[i8],
+    ws: &[u16],
+    v_size: usize,
+    blank_unit: &[f32],
+    blank_bias: f32,
+    scale: f32,
+    block_cls: usize,
+) -> Vec<usize> {
+    if vt == 0 {
+        return Vec::new();
     }
+    let nb = d / BLOCK_Q8;
+    let blk = block_cls.max(1);
+    let mut best_val = vec![f32::NEG_INFINITY; vt];
+    let mut best_id = vec![v_size; vt];
+
+    let mut block_logits = vec![0.0f32; vt * blk.min(v_size.max(1))];
+    let mut c0 = 0usize;
+    while c0 < v_size {
+        let c_len = blk.min(v_size - c0);
+        let wq_slice = &wq[c0 * d..(c0 + c_len) * d];
+        let ws_slice = &ws[c0 * nb..(c0 + c_len) * nb];
+        let out_slice = &mut block_logits[..vt * c_len];
+        q8_matmul_nt(&z[..vt * d], vt, wq_slice, ws_slice, c_len, d, out_slice);
+        for i in 0..vt {
+            let row = &out_slice[i * c_len..(i + 1) * c_len];
+            let mut bv = best_val[i];
+            let mut bi = best_id[i];
+            for c in 0..c_len {
+                let v = row[c] * scale;
+                if v > bv {
+                    bv = v;
+                    bi = c0 + c;
+                }
+            }
+            best_val[i] = bv;
+            best_id[i] = bi;
+        }
+        c0 += c_len;
+    }
+
+    for i in 0..vt {
+        let bv = dot_f32(&z[i * d..(i + 1) * d], blank_unit) * scale + blank_bias;
+        if bv > best_val[i] {
+            best_val[i] = bv;
+            best_id[i] = v_size;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut prev = v_size;
+    for &id in &best_id {
+        if id != prev && id != v_size {
+            out.push(id);
+        }
+        prev = id;
+    }
+    out
+}
+
+/// Empty on invalid input.
+pub fn preprocess_line_u8(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    max_width: usize,
+) -> (Vec<f32>, usize, usize) {
+    if gray.is_empty() || max_width == 0 || width.checked_mul(height) != Some(gray.len()) {
+        return Default::default();
+    }
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Default::default();
+    };
+    let Some(img) = image::ImageBuffer::<image::Luma<u8>, _>::from_raw(w, h, gray) else {
+        return Default::default();
+    };
     let scale = 32.0 / height as f32;
     let raw_w = ((width as f32) * scale).round().max(4.0) as usize;
     let content_w = raw_w.min(max_width);
+    let Ok(target_w) = u32::try_from(content_w) else {
+        return Default::default();
+    };
+    if content_w > isize::MAX as usize / (32 * size_of::<f32>()) - 3 {
+        return Default::default();
+    }
     let padded_w = content_w.max(16).div_ceil(4) * 4;
-    let valid_t = content_w.div_ceil(4).min(padded_w / 4);
-
-    let img = image::GrayImage::from_raw(width as u32, height as u32, gray.to_vec())
-        .expect("gray buffer size mismatch");
-    let resized = image::imageops::resize(
-        &img,
-        content_w as u32,
-        32,
-        image::imageops::FilterType::Triangle,
-    );
+    let valid_t = content_w.div_ceil(4);
+    let resized =
+        image::imageops::resize(&img, target_w, 32, image::imageops::FilterType::Triangle);
 
     // Use median of left/right border column for right-padding so dark/light panels blend naturally.
     let mut border_vals = Vec::with_capacity(64);
@@ -814,4 +890,92 @@ pub fn preprocess_line_u8(gray: &[u8], width: usize, height: usize, max_width: u
         }
     }
     (out, padded_w, valid_t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctc::ctc_greedy_decode;
+
+    #[test]
+    fn test_stream_ctc_greedy_decode_exact_parity() {
+        let vt = 48usize;
+        let d = 64usize;
+        let v_size = 1300usize; // non-multiple of 512 to test tail block
+        let scale = 14.0f32;
+        let blank_bias = -0.35f32;
+
+        // Deterministic pseudo-random inputs.
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_f32 = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        let mut z = vec![0.0f32; vt * d];
+        for i in 0..vt {
+            let mut ss = 0.0f32;
+            for k in 0..d {
+                let v = next_f32();
+                z[i * d + k] = v;
+                ss += v * v;
+            }
+            let inv = 1.0 / ss.sqrt().max(1e-6);
+            for k in 0..d {
+                z[i * d + k] *= inv;
+            }
+        }
+
+        let mut proto_fp32 = vec![0.0f32; v_size * d];
+        for r in 0..v_size {
+            let mut ss = 0.0f32;
+            for k in 0..d {
+                let v = next_f32();
+                proto_fp32[r * d + k] = v;
+                ss += v * v;
+            }
+            let inv = 1.0 / ss.sqrt().max(1e-6);
+            for k in 0..d {
+                proto_fp32[r * d + k] *= inv;
+            }
+        }
+        let (wq, ws) = quantize_q8_matrix(&proto_fp32, v_size, d);
+
+        let mut blank_unit = vec![0.0f32; d];
+        let mut bss = 0.0f32;
+        for k in 0..d {
+            let v = next_f32();
+            blank_unit[k] = v;
+            bss += v * v;
+        }
+        let binv = 1.0 / bss.sqrt().max(1e-6);
+        for v in &mut blank_unit {
+            *v *= binv;
+        }
+
+        // Reference full-matrix decode.
+        let n_cls = v_size + 1;
+        let mut logits_v = vec![0.0f32; vt * v_size];
+        q8_matmul_nt(&z, vt, &wq, &ws, v_size, d, &mut logits_v);
+        let mut logits = vec![0.0f32; vt * n_cls];
+        for i in 0..vt {
+            let lv = &logits_v[i * v_size..(i + 1) * v_size];
+            let row = &mut logits[i * n_cls..(i + 1) * n_cls];
+            for c in 0..v_size {
+                row[c] = lv[c] * scale;
+            }
+            row[v_size] = dot_f32(&z[i * d..(i + 1) * d], &blank_unit) * scale + blank_bias;
+        }
+        let expected = ctc_greedy_decode(&logits, vt, n_cls, v_size);
+
+        let streamed_512 = stream_ctc_greedy_decode(
+            &z, vt, d, &wq, &ws, v_size, &blank_unit, blank_bias, scale, 512,
+        );
+        let streamed_128 = stream_ctc_greedy_decode(
+            &z, vt, d, &wq, &ws, v_size, &blank_unit, blank_bias, scale, 128,
+        );
+        assert_eq!(streamed_512, expected);
+        assert_eq!(streamed_128, expected);
+        assert!(!expected.is_empty());
+    }
 }

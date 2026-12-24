@@ -45,6 +45,96 @@ const ZH_TC_COMMON: &str = "的一是不了人我在有他這為之大來以個�
 const ZH_PUNCT: &str = "「」『』“”‘’，。！？…—；：（）《》・";
 const ASCII_NUM: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!?.,-/:()%+";
 
+/// Leak-free natural Japanese dialogue & article sentences for realistic CTC language patterns.
+const JP_SENTENCES: &[&str] = &[
+    "「おはよう、今日もいい天気だね。」",
+    "「ちょっと待って！まだ準備ができてないよ！」",
+    "「そんなこと、最初から分かってたはずなのに……」",
+    "「ねえ、放課後に駅前の喫茶店で話さない？」",
+    "「大丈夫、きっとうまくいくから心配しないで。」",
+    "「えっ、本当なの？嘘じゃないよね？」",
+    "「もう遅いから、今日はここで解散しよう。」",
+    "「ありがとう。君がいてくれて本当に助かったよ。」",
+    "「ふふっ、そんなに慌てなくても逃げないってば。」",
+    "「信じられない……こんな偶然があるなんて。」",
+    "「約束したじゃないか、絶対に諦めないって！」",
+    "「窓の外を見ると、静かに雪が降り始めていた。」",
+    "「あの日の記憶は、今でも鮮明に心に残っている。」",
+    "「風が少し冷たくなってきたね。そろそろ帰ろうか。」",
+    "「図書室の隅で、彼女は古びた本をじっと読んでいた。」",
+    "「理由は分からないけれど、なぜか懐かしい気がした。」",
+    "「次の電車まであと五分しかない！急ごう！」",
+    "「ごめんね、昨日は連絡できなくて悪かったよ。」",
+    "「もし時間を戻せるなら、もう一度やり直したい。」",
+    "「夕焼けに染まった校舎の廊下を二人で歩いた。」",
+    "「この街の景色は、十年前とほとんど変わっていない。」",
+    "「何か隠していることがあるなら、正直に話してほしい。」",
+    "「コーヒーを一口飲んで、大きくため息をついた。」",
+    "「新しい季節の始まりに、少しだけ胸が高鳴る。」",
+    "「計画は予定通り進んでいる。あとは本番を待つだけだ。」",
+    "「夜空に広がる星を見上げながら、静かに願いを込めた。」",
+    "「そんな冗談を言ってる場合じゃないでしょ！」",
+    "「分かった、君の意見を信じて任せることにするよ。」",
+    "「雨音が窓ガラスを叩く音が、部屋の中に響いていた。」",
+    "「大切なのは結果だけじゃない、そこまでの過程だよ。」",
+    "『システムを起動します。しばらくお待ちください。』",
+    "『セーブデータを読み込みました。続きから再開します。』",
+    "「おい、その書類はもう確認が終わったのか？」",
+    "「はい、先ほど部長の机の上に置いておきました。」",
+    "「最近、仕事が忙しくてなかなか休みが取れないんだ。」",
+    "「たまには息抜きも必要だよ。週末に温泉でも行こう。」",
+    "「この小説の結末、予想外すぎて驚いちゃった！」",
+    "「料理の腕が上がったね、すごく美味しいよ。」",
+    "「猫が日向でのんびり昼寝をしている姿に癒やされる。」",
+    "「遠くから祭りの太鼓と笛の音が聞こえてきた。」",
+];
+
+/// Leak-free natural Simplified Chinese dialogue & article sentences.
+const SC_SENTENCES: &[&str] = &[
+    "「早上好，今天的天气真不错啊。」",
+    "「等一下！我还没有准备好呢！」",
+    "「这种事情，从一开始你就应该知道的吧……」",
+    "「放学后我们去车站旁边的咖啡馆聊聊吧？」",
+    "「放心吧，一切都会顺利解决的，别太担心。」",
+    "「真的吗？你没有在开玩笑吧？」",
+    "「时间不早了，今天就先到这里吧。」",
+    "「谢谢你，有你在身边真的帮了大忙。」",
+    "「窗外不知什么时候开始下起了细雨。」",
+    "「那天的记忆直到现在依然清晰地留在脑海里。」",
+    "「风有点凉了，我们还是早点回去吧。」",
+    "「图书馆的角落里，她正安静地翻阅着一本旧书。」",
+    "「距离下一班列车只剩五分钟了，快跑！」",
+    "「抱歉，昨天太忙了忘记给你回消息。」",
+    "「如果时间能够倒流，我一定会做出不同的选择。」",
+    "「夕阳把教学楼的走廊染成了一片温暖的橘红色。」",
+    "「这座城市的风景和十年前几乎没有什么变化。」",
+    "「如果你有什么隐瞒的事情，请直接告诉我。」",
+    "「计划正在按部就班地推进，剩下的就是等待结果了。」",
+    "「最重要的不只是结果，还有我们一起努力的过程。」",
+    "“系统正在初始化，请稍候片刻。”",
+    "“这份报告的数据已经全部核对完毕，没有发现异常。”",
+    "“最近工作压力有点大，周末一起出去散散心吧。”",
+    "“这本小说的结局完全出乎意料，写得太精彩了！”",
+];
+
+/// Leak-free natural Traditional Chinese dialogue & article sentences.
+const TC_SENTENCES: &[&str] = &[
+    "「早安，今天的天氣真是不錯呢。」",
+    "「等一下！我還沒有準備好啊！」",
+    "「這種事情，從一開始你就應該明白的吧……」",
+    "「放學後我們去車站附近的咖啡廳聊聊好嗎？」",
+    "「別擔心，一切都會順利解決的。」",
+    "「真的嗎？你不是在開玩笑吧？」",
+    "「時間已經很晚了，今天就先解散吧。」",
+    "「謝謝你，幸好有你在才幫了這麼大的忙。」",
+    "「窗外不知何時開始下起了細雨，空氣變得微涼。」",
+    "「那天的記憶至今依然清晰地留在心底。」",
+    "「圖書館的角落裡，她正專注地讀著一本舊書。」",
+    "「距離下一班列車只剩五分鐘了，快點走吧！」",
+    "「這座城市的風景與十年前幾乎沒有什麼改變。」",
+    "『系統啟動完成，正在載入儲存資料。』",
+];
+
 pub struct LineRenderer {
     fonts: FontBank,
     backgrounds: BackgroundBank,
@@ -65,6 +155,10 @@ pub struct LineRenderer {
     jp_fonts: Vec<usize>,
     sc_fonts: Vec<usize>,
     tc_fonts: Vec<usize>,
+    /// Pre-mapped leak-free natural dialogue & article sentence pools.
+    jp_sentences: Vec<Vec<usize>>,
+    sc_sentences: Vec<Vec<usize>>,
+    tc_sentences: Vec<Vec<usize>>,
 }
 
 impl LineRenderer {
@@ -131,6 +225,18 @@ impl LineRenderer {
             }
         }
 
+        let map_sentences = |list: &[&str]| -> Vec<Vec<usize>> {
+            list.iter()
+                .map(|s| {
+                    s.chars()
+                        .filter(|c| !c.is_control() && *c != ' ' && *c != '\u{3000}')
+                        .filter_map(|c| char_to_id.get(&c).copied())
+                        .collect::<Vec<usize>>()
+                })
+                .filter(|v| v.len() >= 3)
+                .collect()
+        };
+
         Self {
             fonts,
             backgrounds,
@@ -149,6 +255,9 @@ impl LineRenderer {
             jp_fonts,
             sc_fonts,
             tc_fonts,
+            jp_sentences: map_sentences(JP_SENTENCES),
+            sc_sentences: map_sentences(SC_SENTENCES),
+            tc_sentences: map_sentences(TC_SENTENCES),
         }
     }
 
@@ -212,6 +321,31 @@ impl LineRenderer {
         let jp_end = uniform_prob + non_u * 0.60;
         let sc_end = jp_end + non_u * 0.30;
 
+        let sample_natural = |pool: &[Vec<usize>], rng: &mut SmallRng, target_len: usize| -> Option<Vec<usize>> {
+            if pool.is_empty() || rng.gen::<f32>() >= 0.65 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(target_len);
+            let s1 = &pool[rng.gen_range(0..pool.len())];
+            if s1.len() >= target_len {
+                let start = rng.gen_range(0..=s1.len() - target_len);
+                out.extend_from_slice(&s1[start..start + target_len]);
+            } else {
+                out.extend_from_slice(s1);
+                while out.len() < target_len {
+                    let s2 = &pool[rng.gen_range(0..pool.len())];
+                    let need = target_len - out.len();
+                    if s2.len() >= need {
+                        let start = rng.gen_range(0..=s2.len() - need);
+                        out.extend_from_slice(&s2[start..start + need]);
+                    } else {
+                        out.extend_from_slice(s2);
+                    }
+                }
+            }
+            Some(out)
+        };
+
         let script: u8 = if mode < uniform_prob {
             // Uniform across ALL 10,084 vocabulary characters (ensures rare kanji/hanzi coverage).
             for _ in 0..len {
@@ -219,129 +353,141 @@ impl LineRenderer {
             }
             0
         } else if mode < jp_end {
-            // Synthetic Japanese VN-style line (quotes, ellipses, kana + kanji + punct + occasional ASCII).
-            let q_roll: f32 = rng.gen();
-            let quote_pair = if q_roll < 0.45 && len >= 4 && self.jp_punct.len() >= 4 {
-                Some((self.jp_punct[0], self.jp_punct[1])) // 「」
-            } else if q_roll < 0.58 && len >= 4 && self.jp_punct.len() >= 4 {
-                Some((self.jp_punct[2], self.jp_punct[3])) // 『』
+            if let Some(nat) = sample_natural(&self.jp_sentences, rng, len) {
+                ids = nat;
             } else {
-                None
-            };
-            if let Some((qo, _)) = quote_pair {
-                ids.push(qo);
-            }
-            let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
-            let mut k = 0;
-            while k < inner {
-                let r: f32 = rng.gen();
-                if r < 0.04 && k + 2 <= inner && self.jp_punct.len() >= 9 {
-                    // Paired ellipsis ……
-                    ids.push(self.jp_punct[8]);
-                    ids.push(self.jp_punct[8]);
-                    k += 2;
-                    continue;
-                }
-                let id = if r < 0.42 {
-                    self.pick_from(&self.jp_hira, rng)
-                } else if r < 0.68 {
-                    self.pick_from(&self.jp_kanji_ids, rng)
-                } else if r < 0.82 {
-                    self.pick_from(&self.jp_kata, rng)
-                } else if r < 0.89 {
-                    self.pick_from(&self.all_kanji_ids, rng)
-                } else if r < 0.96 {
-                    self.pick_from(&self.jp_punct, rng)
+                // Synthetic Japanese VN-style line (quotes, ellipses, kana + kanji + punct + occasional ASCII).
+                let q_roll: f32 = rng.gen();
+                let quote_pair = if q_roll < 0.45 && len >= 4 && self.jp_punct.len() >= 4 {
+                    Some((self.jp_punct[0], self.jp_punct[1])) // 「」
+                } else if q_roll < 0.58 && len >= 4 && self.jp_punct.len() >= 4 {
+                    Some((self.jp_punct[2], self.jp_punct[3])) // 『』
                 } else {
-                    self.pick_from(&self.ascii_ids, rng)
+                    None
                 };
-                ids.push(id);
-                k += 1;
-            }
-            if let Some((_, qc)) = quote_pair {
-                ids.push(qc);
+                if let Some((qo, _)) = quote_pair {
+                    ids.push(qo);
+                }
+                let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
+                let mut k = 0;
+                while k < inner {
+                    let r: f32 = rng.gen();
+                    if r < 0.04 && k + 2 <= inner && self.jp_punct.len() >= 9 {
+                        // Paired ellipsis ……
+                        ids.push(self.jp_punct[8]);
+                        ids.push(self.jp_punct[8]);
+                        k += 2;
+                        continue;
+                    }
+                    let id = if r < 0.42 {
+                        self.pick_from(&self.jp_hira, rng)
+                    } else if r < 0.68 {
+                        self.pick_from(&self.jp_kanji_ids, rng)
+                    } else if r < 0.82 {
+                        self.pick_from(&self.jp_kata, rng)
+                    } else if r < 0.89 {
+                        self.pick_from(&self.all_kanji_ids, rng)
+                    } else if r < 0.96 {
+                        self.pick_from(&self.jp_punct, rng)
+                    } else {
+                        self.pick_from(&self.ascii_ids, rng)
+                    };
+                    ids.push(id);
+                    k += 1;
+                }
+                if let Some((_, qc)) = quote_pair {
+                    ids.push(qc);
+                }
             }
             1
         } else if mode < sc_end {
-            // Synthetic Simplified Chinese VN/article line (common SC + modern_zh_sc + shared CJK + punct).
-            let q_roll: f32 = rng.gen();
-            let quote_pair = if q_roll < 0.30 && len >= 4 && self.zh_punct.len() >= 6 {
-                Some((self.zh_punct[0], self.zh_punct[1])) // 「」
-            } else if q_roll < 0.55 && len >= 4 && self.zh_punct.len() >= 6 {
-                Some((self.zh_punct[4], self.zh_punct[5])) // “”
+            if let Some(nat) = sample_natural(&self.sc_sentences, rng, len) {
+                ids = nat;
             } else {
-                None
-            };
-            if let Some((qo, _)) = quote_pair {
-                ids.push(qo);
-            }
-            let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
-            let mut k = 0;
-            while k < inner {
-                let r: f32 = rng.gen();
-                if r < 0.04 && k + 2 <= inner && self.zh_punct.len() >= 14 {
-                    ids.push(self.zh_punct[12]); // …
-                    ids.push(self.zh_punct[12]);
-                    k += 2;
-                    continue;
-                }
-                let id = if r < 0.52 {
-                    self.pick_from(&self.zh_sc_common, rng)
-                } else if r < 0.80 {
-                    self.pick_from(&self.sc_hanzi_ids, rng)
-                } else if r < 0.89 {
-                    self.pick_from(&self.all_kanji_ids, rng)
-                } else if r < 0.96 {
-                    self.pick_from(&self.zh_punct, rng)
+                // Synthetic Simplified Chinese VN/article line (common SC + modern_zh_sc + shared CJK + punct).
+                let q_roll: f32 = rng.gen();
+                let quote_pair = if q_roll < 0.30 && len >= 4 && self.zh_punct.len() >= 6 {
+                    Some((self.zh_punct[0], self.zh_punct[1])) // 「」
+                } else if q_roll < 0.55 && len >= 4 && self.zh_punct.len() >= 6 {
+                    Some((self.zh_punct[4], self.zh_punct[5])) // “”
                 } else {
-                    self.pick_from(&self.ascii_ids, rng)
+                    None
                 };
-                ids.push(id);
-                k += 1;
-            }
-            if let Some((_, qc)) = quote_pair {
-                ids.push(qc);
+                if let Some((qo, _)) = quote_pair {
+                    ids.push(qo);
+                }
+                let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
+                let mut k = 0;
+                while k < inner {
+                    let r: f32 = rng.gen();
+                    if r < 0.04 && k + 2 <= inner && self.zh_punct.len() >= 14 {
+                        ids.push(self.zh_punct[12]); // …
+                        ids.push(self.zh_punct[12]);
+                        k += 2;
+                        continue;
+                    }
+                    let id = if r < 0.52 {
+                        self.pick_from(&self.zh_sc_common, rng)
+                    } else if r < 0.80 {
+                        self.pick_from(&self.sc_hanzi_ids, rng)
+                    } else if r < 0.89 {
+                        self.pick_from(&self.all_kanji_ids, rng)
+                    } else if r < 0.96 {
+                        self.pick_from(&self.zh_punct, rng)
+                    } else {
+                        self.pick_from(&self.ascii_ids, rng)
+                    };
+                    ids.push(id);
+                    k += 1;
+                }
+                if let Some((_, qc)) = quote_pair {
+                    ids.push(qc);
+                }
             }
             2
         } else {
-            // Synthetic Traditional Chinese VN/article line (common TC + modern_zh_tc + shared CJK + punct).
-            let q_roll: f32 = rng.gen();
-            let quote_pair = if q_roll < 0.45 && len >= 4 && self.zh_punct.len() >= 4 {
-                Some((self.zh_punct[0], self.zh_punct[1])) // 「」
-            } else if q_roll < 0.60 && len >= 4 && self.zh_punct.len() >= 4 {
-                Some((self.zh_punct[2], self.zh_punct[3])) // 『』
+            if let Some(nat) = sample_natural(&self.tc_sentences, rng, len) {
+                ids = nat;
             } else {
-                None
-            };
-            if let Some((qo, _)) = quote_pair {
-                ids.push(qo);
-            }
-            let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
-            let mut k = 0;
-            while k < inner {
-                let r: f32 = rng.gen();
-                if r < 0.04 && k + 2 <= inner && self.zh_punct.len() >= 14 {
-                    ids.push(self.zh_punct[12]);
-                    ids.push(self.zh_punct[12]);
-                    k += 2;
-                    continue;
-                }
-                let id = if r < 0.52 {
-                    self.pick_from(&self.zh_tc_common, rng)
-                } else if r < 0.80 {
-                    self.pick_from(&self.tc_hanzi_ids, rng)
-                } else if r < 0.89 {
-                    self.pick_from(&self.all_kanji_ids, rng)
-                } else if r < 0.96 {
-                    self.pick_from(&self.zh_punct, rng)
+                // Synthetic Traditional Chinese VN/article line (common TC + modern_zh_tc + shared CJK + punct).
+                let q_roll: f32 = rng.gen();
+                let quote_pair = if q_roll < 0.45 && len >= 4 && self.zh_punct.len() >= 4 {
+                    Some((self.zh_punct[0], self.zh_punct[1])) // 「」
+                } else if q_roll < 0.60 && len >= 4 && self.zh_punct.len() >= 4 {
+                    Some((self.zh_punct[2], self.zh_punct[3])) // 『』
                 } else {
-                    self.pick_from(&self.ascii_ids, rng)
+                    None
                 };
-                ids.push(id);
-                k += 1;
-            }
-            if let Some((_, qc)) = quote_pair {
-                ids.push(qc);
+                if let Some((qo, _)) = quote_pair {
+                    ids.push(qo);
+                }
+                let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
+                let mut k = 0;
+                while k < inner {
+                    let r: f32 = rng.gen();
+                    if r < 0.04 && k + 2 <= inner && self.zh_punct.len() >= 14 {
+                        ids.push(self.zh_punct[12]);
+                        ids.push(self.zh_punct[12]);
+                        k += 2;
+                        continue;
+                    }
+                    let id = if r < 0.52 {
+                        self.pick_from(&self.zh_tc_common, rng)
+                    } else if r < 0.80 {
+                        self.pick_from(&self.tc_hanzi_ids, rng)
+                    } else if r < 0.89 {
+                        self.pick_from(&self.all_kanji_ids, rng)
+                    } else if r < 0.96 {
+                        self.pick_from(&self.zh_punct, rng)
+                    } else {
+                        self.pick_from(&self.ascii_ids, rng)
+                    };
+                    ids.push(id);
+                    k += 1;
+                }
+                if let Some((_, qc)) = quote_pair {
+                    ids.push(qc);
+                }
             }
             3
         };
@@ -417,18 +563,37 @@ impl LineRenderer {
         let ss = 2usize;
         let out_h = 32usize;
         let canvas_h = out_h * ss;
+        // Detector crop jitter / loose vertical margins (30% loose crop mode).
+        let loose_crop = rng.gen::<f32>() < 0.30;
         let max_px_for_len = if chars.len() > 26 { 24.0f32 } else { 26.5f32 };
-        let font_px = rng.gen_range(16.5f32..=max_px_for_len) * ss as f32;
+        let font_px = if loose_crop {
+            rng.gen_range(12.5f32..=20.0f32.min(max_px_for_len)) * ss as f32
+        } else {
+            rng.gen_range(16.5f32..=max_px_for_len) * ss as f32
+        };
         let scale = PxScale::from(font_px);
 
-        // Compute horizontal layout with realistic tracking jitter (can be tight/touching!).
+        // Compute horizontal layout with realistic tracking & asymmetric detector crop jitter.
         let tracking_px = rng.gen_range(-1.8f32..=3.2f32) * ss as f32;
-        let pad_x = rng.gen_range(4.0f32..=12.0f32) * ss as f32;
-        let base_y_off = rng.gen_range(-2.5f32..=2.5f32) * ss as f32;
+        let pad_left = if loose_crop {
+            rng.gen_range(2.0f32..=18.0f32) * ss as f32
+        } else {
+            rng.gen_range(4.0f32..=12.0f32) * ss as f32
+        };
+        let pad_right = if loose_crop {
+            rng.gen_range(2.0f32..=18.0f32) * ss as f32
+        } else {
+            rng.gen_range(4.0f32..=12.0f32) * ss as f32
+        };
+        let base_y_off = if loose_crop {
+            rng.gen_range(-4.5f32..=4.5f32) * ss as f32
+        } else {
+            rng.gen_range(-2.5f32..=2.5f32) * ss as f32
+        };
 
         let mut glyph_infos: Vec<(&FontVec, ab_glyph::GlyphId, f32, f32)> = Vec::with_capacity(chars.len());
         let mut char_cx_px: Vec<f32> = Vec::with_capacity(chars.len());
-        let mut cur_x = pad_x;
+        let mut cur_x = pad_left;
         let baseline_y = (canvas_h as f32) * 0.78 + base_y_off;
 
         for &ch in &chars {
@@ -447,8 +612,8 @@ impl LineRenderer {
             cur_x += (adv + tracking_px).max(font_px * 0.55);
         }
 
-        let canvas_w = ((cur_x + pad_x).ceil() as usize).max(32 * ss);
-        let out_w = (canvas_w / ss).max(32).min(1024);
+        let canvas_w = ((cur_x + pad_right).ceil() as usize).max(32 * ss);
+        let out_w = (canvas_w / ss).max(32).min(1536);
         let canvas_w = out_w * ss;
         let max_frame = (out_w.div_ceil(4)).saturating_sub(1);
         let char_frames: Vec<usize> = char_cx_px
@@ -567,12 +732,19 @@ impl LineRenderer {
                 }
             }
 
-            // Drop shadow
-            if rng.gen::<f32>() < 0.70 {
+            // Drop shadow (hard or soft-blurred)
+            if rng.gen::<f32>() < 0.72 {
                 let dx = rng.gen_range(1isize..=3) * ss as isize;
                 let dy = rng.gen_range(1isize..=3) * ss as isize;
                 let shadow_alpha = rng.gen_range(0.40f32..=0.85f32);
                 let shadow_lum = if pastel_panel { rng.gen_range(140.0..=210.0) } else { 0.0 };
+                let soft_shadow = rng.gen::<f32>() < 0.45;
+                let shadow_mask = if soft_shadow {
+                    let sig = rng.gen_range(0.8f32..=1.8f32) * ss as f32;
+                    gaussian_blur(&mask, canvas_w, canvas_h, sig)
+                } else {
+                    mask.clone()
+                };
                 for y in 0..canvas_h {
                     let sy = y as isize - dy;
                     if sy < 0 || sy >= canvas_h as isize {
@@ -583,7 +755,7 @@ impl LineRenderer {
                         if sx < 0 || sx >= canvas_w as isize {
                             continue;
                         }
-                        let a = (mask[sy as usize * canvas_w + sx as usize] / 255.0) * shadow_alpha;
+                        let a = (shadow_mask[sy as usize * canvas_w + sx as usize] / 255.0) * shadow_alpha;
                         if a > 0.0 {
                             let idx = y * canvas_w + x;
                             bg[idx] = bg[idx] * (1.0 - a) + shadow_lum * a;
@@ -592,7 +764,7 @@ impl LineRenderer {
                 }
             }
 
-            // Thick external outline
+            // Thick external outline / colored outer glow
             if pastel_panel {
                 if rng.gen::<f32>() < 0.55 {
                     let r_px = rng.gen_range(1usize..=2) * ss;
@@ -610,6 +782,19 @@ impl LineRenderer {
                     bg[i] = bg[i] * (1.0 - a) + fill * a;
                 }
             } else {
+                // Colored outer glow (luminous halo on translucent dark panels)
+                if rng.gen::<f32>() < 0.35 {
+                    let r_px = rng.gen_range(1usize..=2) * ss;
+                    let gm = max_filter(&mask, canvas_w, canvas_h, r_px);
+                    let sig = rng.gen_range(1.0f32..=2.4f32) * ss as f32;
+                    let glow = gaussian_blur(&gm, canvas_w, canvas_h, sig);
+                    let glow_lum = rng.gen_range(120.0f32..=245.0f32);
+                    let glow_alpha = rng.gen_range(0.35f32..=0.80f32);
+                    for i in 0..bg.len() {
+                        let a = (glow[i] / 255.0) * glow_alpha;
+                        bg[i] = bg[i] * (1.0 - a) + glow_lum * a;
+                    }
+                }
                 if rng.gen::<f32>() < 0.72 {
                     let r_px = rng.gen_range(1usize..=2) * ss;
                     let om = max_filter(&mask, canvas_w, canvas_h, r_px);
@@ -701,7 +886,7 @@ impl LineRenderer {
         seed: u64,
         vn_heavy: bool,
     ) -> LineBatch {
-        self.render_batch_ex(batch_size, min_len, max_len, seed, vn_heavy, 0.08)
+        self.render_batch_ex(batch_size, min_len, max_len, seed, vn_heavy, 0.15)
     }
 
     /// Render a padded batch with explicit uniform-vocab probability (for clean-first curriculum).

@@ -2,6 +2,9 @@ use ocr_ctc::train::train_ctc;
 use ocr_ctc::{CerStats, CtcConfig, CtcRuntime, LctcFile, LineRenderer, TrainConfig};
 use ocr_formats::Q8PackFile;
 use ocr_render::{BackgroundBank, FontBank};
+use rand::rngs::SmallRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -320,6 +323,112 @@ fn crop_whole_line(path: &Path, char_boxes: &[[f32; 4]]) -> Result<(Vec<u8>, usi
     Ok((out, cw, ch))
 }
 
+fn select_sample_indices(total: usize, sample_n: usize, seed: u64) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..total).collect();
+    if sample_n > 0 && sample_n < total {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        indices.shuffle(&mut rng);
+        indices.truncate(sample_n);
+    }
+    indices
+}
+
+fn bench_manifest(
+    rt: &CtcRuntime,
+    label: &str,
+    manifest_path: &Path,
+    sample_n: usize,
+    seed: u64,
+) -> Result<(), String> {
+    let data = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let entries: Vec<VnManifestEntry> =
+        serde_json::from_str(&data).map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let selected = select_sample_indices(entries.len(), sample_n, seed);
+
+    let mut overall = CerStats::default();
+    let mut by_cat: std::collections::BTreeMap<String, CerStats> = std::collections::BTreeMap::new();
+    let mut by_sub: std::collections::BTreeMap<String, CerStats> = std::collections::BTreeMap::new();
+    let mut lats = Vec::new();
+    let mut skipped_non_horiz = 0usize;
+    let mut skipped_vertical = 0usize;
+    let mut skipped_tilted = 0usize;
+    let mut shown = 0usize;
+
+    for idx in selected {
+        let e = &entries[idx];
+        if e.orientation != "horizontal" {
+            skipped_non_horiz += 1;
+            if e.orientation == "vertical" {
+                skipped_vertical += 1;
+            } else if e.orientation == "tilted" {
+                skipped_tilted += 1;
+            }
+            continue;
+        }
+        let img_path = base_dir.join(&e.image_path);
+        let (gray, w, h) = crop_whole_line(&img_path, &e.char_boxes)?;
+        let t0 = Instant::now();
+        let pred = rt.recognize_line_u8(&gray, w, h);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        lats.push(ms);
+        overall.record(&pred, &e.text);
+        by_cat.entry(e.category.clone()).or_default().record(&pred, &e.text);
+        by_sub
+            .entry(format!("{}/{}", e.category, e.subtype))
+            .or_default()
+            .record(&pred, &e.text);
+        if shown < 4 {
+            println!(
+                "  [{label} {} ({}/{})] gt=\"{}\" | pred=\"{}\" ({:.1} ms)",
+                e.id, e.category, e.subtype, e.text, pred, ms
+            );
+            shown += 1;
+        }
+    }
+
+    let mean_ms = lats.iter().sum::<f64>() / lats.len().max(1) as f64;
+    let p50_ms = percentile_ms(&mut lats, 0.50);
+    println!(
+        "[{label}] sampled={} horiz_eval={} skipped_non_horiz={} (vert={} tilted={}) chars={} CER={:.2}% LineExact={:.2}% ({}/{}) mean={:.2}ms/line p50={:.2}ms/line",
+        if sample_n > 0 && sample_n < entries.len() { sample_n } else { entries.len() },
+        overall.total_lines,
+        skipped_non_horiz,
+        skipped_vertical,
+        skipped_tilted,
+        overall.total_ref_chars,
+        overall.cer_pct(),
+        overall.line_exact_pct(),
+        overall.exact_lines,
+        overall.total_lines,
+        mean_ms,
+        p50_ms
+    );
+    for (cat, st) in &by_cat {
+        println!(
+            "  [cat={cat}] lines={} chars={} CER={:.2}% LineExact={:.2}% ({}/{})",
+            st.total_lines,
+            st.total_ref_chars,
+            st.cer_pct(),
+            st.line_exact_pct(),
+            st.exact_lines,
+            st.total_lines
+        );
+    }
+    if by_cat.len() == 1 || by_sub.len() <= 16 {
+        for (sub, st) in &by_sub {
+            println!(
+                "    - {sub}: lines={} CER={:.2}% LineExact={:.2}%",
+                st.total_lines,
+                st.cer_pct(),
+                st.line_exact_pct()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let root = repo_root();
     let model_path = get_arg(args, "--model")
@@ -343,6 +452,29 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         (model_bytes + pack_bytes) as f64 / (1024.0 * 1024.0),
         rss_after_load
     );
+
+    if let Some(manifest_arg) = get_arg(args, "--manifest") {
+        let manifest_path = PathBuf::from(&manifest_arg);
+        let sample_n: usize = get_arg(args, "--sample")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let seed: u64 = get_arg(args, "--seed")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(101);
+        let label = manifest_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("manifest");
+        let label_full = if sample_n > 0 {
+            format!("{label}_sample{sample_n}_seed{seed}")
+        } else {
+            label.to_string()
+        };
+        bench_manifest(&rt, &label_full, &manifest_path, sample_n, seed)?;
+        println!("[ctc-bench] Peak RSS={:.1} MB", peak_rss_mb());
+        return Ok(());
+    }
 
     // 1. vn_benchmark/manifest.json -> vn_scenes (whole-line union bbox ONLY, zero char splitting!)
     let manifest_path = root.join("runs/vn_benchmark/manifest.json");
@@ -467,7 +599,7 @@ fn main() {
         _ => {
             println!("Usage:");
             println!("  ctc-tool train [--pack P] [--out DIR] [--steps N] [--batch-size B] [--lr LR] [--resume M]");
-            println!("  ctc-tool bench [--model M.lctc] [--pack P.q8pack]");
+            println!("  ctc-tool bench [--model M.lctc] [--pack P.q8pack] [--manifest M.json] [--sample N] [--seed S]");
             println!("  ctc-tool info  --model M.lctc");
             Ok(())
         }

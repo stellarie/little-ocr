@@ -45,7 +45,7 @@ pub struct TrainConfig {
 }
 
 fn default_uniform_prob() -> f32 {
-    0.08
+    0.15
 }
 
 fn default_bucket_lengths() -> bool {

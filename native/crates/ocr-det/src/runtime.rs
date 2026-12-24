@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::ldet::{LdetConfig, LdetError, LdetFile, TensorFormat, QMAX};
+use rayon::prelude::*;
+
+use crate::ldet::{LdetConfig, LdetError, LdetFile};
 use crate::postprocess::{
-    dedup_contained_boxes, extract_lines, nms_boxes, stitch_split_lines, DetectedLineRegion,
-    ExtractOptions,
+    compute_deskew_deg, dedup_contained_boxes, extract_lines, nms_boxes, stitch_split_lines,
+    tighten_box_vertical, DetectedLineRegion, ExtractOptions,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -17,21 +19,16 @@ pub struct MemoryFootprint {
 
 #[derive(Default)]
 struct ScratchBuffers {
-    /// Ping-pong buffer A: reused for `input_chw` -> `blk_a` -> `skip` (out_stride == 2).
     buf_a: Vec<f32>,
-    /// Ping-pong buffer B: reused for `blk_b` -> `head_h`.
     buf_b: Vec<f32>,
     inv_rms: Vec<f32>,
-    act_q: Vec<f32>,
     up_tmp: Vec<f32>,
     // Feature buffers for stages
     s0: Vec<f32>,
     s1: Vec<f32>,
     s2: Vec<f32>,
     s3: Vec<f32>,
-    /// Ping-pong FPN buffers: `fpn_a` holds `p3` -> `p2` -> `p1`; `fpn_b` holds `lat2` -> `lat1`.
-    fpn_a: Vec<f32>,
-    fpn_b: Vec<f32>,
+    fpn: Vec<f32>,
     out: Vec<f32>,
 }
 
@@ -40,14 +37,12 @@ impl ScratchBuffers {
         let cap = self.buf_a.capacity()
             + self.buf_b.capacity()
             + self.inv_rms.capacity()
-            + self.act_q.capacity()
             + self.up_tmp.capacity()
             + self.s0.capacity()
             + self.s1.capacity()
             + self.s2.capacity()
             + self.s3.capacity()
-            + self.fpn_a.capacity()
-            + self.fpn_b.capacity()
+            + self.fpn.capacity()
             + self.out.capacity();
         cap * std::mem::size_of::<f32>()
     }
@@ -57,7 +52,6 @@ struct Conv1x1Weight {
     out_c: usize,
     in_c: usize,
     data: Vec<f32>,
-    is_t2: bool,
 }
 
 struct Dw3x3Weight {
@@ -75,6 +69,34 @@ pub struct StandaloneDetector {
     head_bias: Vec<f32>,
     unpacked_weights_bytes: usize,
     scratch: ScratchBuffers,
+}
+
+fn release_large(buf: &mut Vec<f32>) {
+    if buf.capacity() * size_of::<f32>() > 3 * 1024 * 1024 {
+        *buf = Vec::new();
+    }
+}
+
+fn zero_buffer(buf: &mut Vec<f32>, len: usize) {
+    buf.clear();
+    buf.reserve_exact(len);
+    buf.resize(len, 0.0);
+}
+
+fn image_channels(len: usize, w: usize, h: usize) -> Result<usize, LdetError> {
+    let invalid = || LdetError::InvalidFormat(format!("invalid {w}x{h} image with {len} elements"));
+    if w > i32::MAX as usize || h > i32::MAX as usize {
+        return Err(invalid());
+    }
+    let hw = w.checked_mul(h).ok_or_else(invalid)?;
+    let rgb = hw.checked_mul(3).ok_or_else(invalid)?;
+    if len == hw {
+        Ok(1)
+    } else if len == rgb {
+        Ok(3)
+    } else {
+        Err(invalid())
+    }
 }
 
 impl StandaloneDetector {
@@ -115,7 +137,6 @@ impl StandaloneDetector {
                         out_c: t.shape[0],
                         in_c: t.shape[1],
                         data: t.data.clone(),
-                        is_t2: t.format == TensorFormat::T2,
                     },
                 );
             }
@@ -177,26 +198,16 @@ impl StandaloneDetector {
         h: usize,
         opts: &ExtractOptions,
     ) -> Result<Vec<DetectedLineRegion>, LdetError> {
+        let channels = image_channels(rgb_or_gray.len(), w, h)?;
+        if rgb_or_gray.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
-        let res = self.detect_lines_with_scratch(rgb_or_gray, w, h, opts, &mut scratch, true);
-        self.scratch = scratch;
-        res
-    }
-
-    fn detect_lines_with_scratch(
-        &self,
-        rgb_or_gray: &[u8],
-        w: usize,
-        h: usize,
-        opts: &ExtractOptions,
-        scratch: &mut ScratchBuffers,
-        parallel_inner: bool,
-    ) -> Result<Vec<DetectedLineRegion>, LdetError> {
         let hw = w * h;
         let inv255 = 1.0f32 / 255.0;
-        scratch.buf_a.resize(3 * hw, 0.0);
+        zero_buffer(&mut scratch.buf_a, 3 * hw);
 
-        if rgb_or_gray.len() == hw * 3 {
+        if channels == 3 {
             let (r_plane, rest) = scratch.buf_a.split_at_mut(hw);
             let (g_plane, b_plane) = rest.split_at_mut(hw);
             for i in 0..hw {
@@ -204,7 +215,7 @@ impl StandaloneDetector {
                 g_plane[i] = rgb_or_gray[i * 3 + 1] as f32 * inv255;
                 b_plane[i] = rgb_or_gray[i * 3 + 2] as f32 * inv255;
             }
-        } else if rgb_or_gray.len() == hw {
+        } else {
             let (r_plane, rest) = scratch.buf_a.split_at_mut(hw);
             let (g_plane, b_plane) = rest.split_at_mut(hw);
             for i in 0..hw {
@@ -213,182 +224,90 @@ impl StandaloneDetector {
                 g_plane[i] = v;
                 b_plane[i] = v;
             }
-        } else {
-            return Err(LdetError::InvalidFormat(format!(
-                "expected {} (gray) or {} (RGB) bytes for {}x{}, got {}",
-                hw,
-                hw * 3,
-                w,
-                h,
-                rgb_or_gray.len()
-            )));
         }
 
-        let (out_h, out_w) = self.forward_with_scratch(h, w, scratch, parallel_inner);
-        Ok(extract_lines(
-            &scratch.out,
-            out_h,
-            out_w,
-            self.config.out_stride,
-            opts,
-        ))
+        let (out_h, out_w) = self.forward_with_scratch(h, w, &mut scratch, true);
+        let regions = extract_lines(&scratch.out, out_h, out_w, self.config.out_stride, opts);
+        self.retain_scratch(scratch);
+        Ok(regions)
     }
 
-    /// 1:1 overlapping sliding-window tiled detection (`tile_size = 768`, `overlap = 128`).
-    ///
-    /// - For images with `w <= 768 && h <= 768`, delegates directly to `detect_lines_with_options`.
-    /// - For larger or extreme-aspect-ratio images (A4, 1440p, 4K, ultrawide strips, tall narrow
-    ///   strips, odd dimensions), slides `768×768` overlapping windows at 1:1 native scale,
-    ///   skips blank/low-variance tiles, runs non-blank tiles in parallel with Rayon, adds a
-    ///   coarse global pass when `w > 768 && h > 768` for giant headlines, and merges via
-    ///   cross-tile seam stitching + containment deduplication + NMS.
+    fn retain_scratch(&mut self, scratch: ScratchBuffers) {
+        if scratch.total_bytes() <= 32 * 1024 * 1024 {
+            self.scratch = scratch;
+        }
+    }
+
+    /// Detect and join line tiles.
     pub fn detect_tiled(
         &mut self,
         rgb_or_gray: &[u8],
         w: usize,
         h: usize,
         opts: &ExtractOptions,
-        _min_tiles: usize,
-        _max_tiles: usize,
+        min_tiles: usize,
+        max_tiles: usize,
     ) -> Result<Vec<DetectedLineRegion>, LdetError> {
-        const TILE_SIZE: usize = 256;
-        const TILE_OVERLAP: usize = 48;
-
-        if w <= TILE_SIZE && h <= TILE_SIZE {
-            return self.detect_lines_with_options(rgb_or_gray, w, h, opts);
-        }
-
-        let hw = w * h;
-        let channels = if rgb_or_gray.len() == hw * 3 {
-            3usize
-        } else if rgb_or_gray.len() == hw {
-            1usize
-        } else {
-            return Err(LdetError::InvalidFormat(format!(
-                "expected {} (gray) or {} (RGB) bytes for {}x{}, got {}",
-                hw,
-                hw * 3,
-                w,
-                h,
-                rgb_or_gray.len()
-            )));
-        };
-
-        enum TileTask {
-            Global { gw: usize, gh: usize },
-            Crop { x0: usize, y0: usize, tw: usize, th: usize },
-        }
-
-        let xs = sliding_window_starts(w, TILE_SIZE, TILE_OVERLAP);
-        let ys = sliding_window_starts(h, TILE_SIZE, TILE_OVERLAP);
-        let mut tasks = Vec::with_capacity(xs.len() * ys.len() + 1);
-
-        for &y0 in &ys {
-            let th = TILE_SIZE.min(h - y0);
-            if th == 0 {
-                continue;
-            }
-            for &x0 in &xs {
-                let tw = TILE_SIZE.min(w - x0);
-                if tw == 0 {
-                    continue;
-                }
-                if tile_has_contrast(rgb_or_gray, w, x0, y0, tw, th, channels) {
-                    tasks.push(TileTask::Crop { x0, y0, tw, th });
-                }
-            }
-        }
-
-        if tasks.is_empty() {
+        let channels = image_channels(rgb_or_gray.len(), w, h)?;
+        if rgb_or_gray.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Add 1 coarse global pass whenever max(w, h) > TILE_SIZE so giant 80-150px
-        // headlines/memes are also caught on any window aspect ratio.
-        if w > TILE_SIZE || h > TILE_SIZE {
-            let g_scale = TILE_SIZE as f32 / (w.max(h) as f32);
-            let gw = ((w as f32 * g_scale).round() as usize).max(16);
-            let gh = ((h as f32 * g_scale).round() as usize).max(16);
-            tasks.push(TileTask::Global { gw, gh });
+        let (cols, rows) = tile_grid(w, h, min_tiles, max_tiles);
+        let mut regions = Vec::new();
+        for row in 0..rows {
+            let (y, th) = tile_span(h, rows, row);
+            for col in 0..cols {
+                let (x, tw) = tile_span(w, cols, col);
+                let (dw, dh) = detection_size(tw, th, self.config.out_stride.max(2));
+                let resized;
+                let pixels = if (dw, dh) == (w, h) {
+                    rgb_or_gray
+                } else {
+                    resized = resize_bilinear_u8(
+                        &rgb_or_gray[(y * w + x) * channels..],
+                        w,
+                        (tw, th),
+                        (dw, dh),
+                        channels,
+                    );
+                    &resized
+                };
+                let found = self.detect_lines_with_options(pixels, dw, dh, opts)?;
+                let sx = tw as f32 / dw as f32;
+                let sy = th as f32 / dh as f32;
+                regions.extend(found.into_iter().map(|r| {
+                    map_region_to_global(r, x as i32, y as i32, sx, sy, w as i32, h as i32)
+                }));
+            }
         }
-
-        let run_task = |det: &Self,
-                        task: &TileTask,
-                        scratch: &mut ScratchBuffers,
-                        parallel_inner: bool|
-         -> Result<Vec<DetectedLineRegion>, LdetError> {
-            match *task {
-                TileTask::Global { gw, gh } => {
-                    let global_buf = resize_bilinear_u8(rgb_or_gray, w, h, gw, gh, channels);
-                    let regs = det.detect_lines_with_scratch(
-                        &global_buf,
-                        gw,
-                        gh,
-                        opts,
-                        scratch,
-                        parallel_inner,
-                    )?;
-                    let sx = w as f32 / gw as f32;
-                    let sy = h as f32 / gh as f32;
-                    Ok(regs
-                        .into_iter()
-                        .map(|r| map_region_to_global(r, 0, 0, sx, sy, w as i32, h as i32))
-                        .collect())
-                }
-                TileTask::Crop { x0, y0, tw, th } => {
-                    let crop = crop_u8(rgb_or_gray, w, x0, y0, tw, th, channels);
-                    let regs = det.detect_lines_with_scratch(
-                        &crop,
-                        tw,
-                        th,
-                        opts,
-                        scratch,
-                        parallel_inner,
-                    )?;
-                    Ok(regs
-                        .into_iter()
-                        .map(|r| {
-                            map_region_to_global(
-                                r,
-                                x0 as i32,
-                                y0 as i32,
-                                1.0,
-                                1.0,
-                                w as i32,
-                                h as i32,
-                            )
-                        })
-                        .collect())
-                }
-            }
-        };
-
-        // Reuse a single ScratchBuffers across all tiles with inner conv/GEMM parallelism
-        // so peak working set stays ~1x tile scratch instead of N_threads x tile scratch.
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let mut all_regions: Vec<DetectedLineRegion> = Vec::new();
-        let res: Result<(), LdetError> = (|| {
-            for task in &tasks {
-                let regs = run_task(self, task, &mut scratch, true)?;
-                all_regions.extend(regs);
-            }
-            Ok(())
-        })();
-        self.scratch = scratch;
-        res?;
-
-        Ok(merge_tiled_regions(all_regions, 0.8, 0.5))
+        let mut regions = merge_tiled_regions(regions, 0.8, 0.5);
+        for r in &mut regions {
+            tighten_box_vertical(r, rgb_or_gray, w, h, channels);
+        }
+        Ok(regions)
     }
 
     /// Run forward pass on a `[3, H, W]` float32 tensor, returning `(logits_4ch, out_h, out_w)`.
-    pub fn predict_chw(&mut self, x_chw: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
+    pub fn predict_chw(
+        &mut self,
+        x_chw: &[f32],
+        h: usize,
+        w: usize,
+    ) -> Result<(Vec<f32>, usize, usize), LdetError> {
+        if image_channels(x_chw.len(), w, h)? != 3 {
+            return Err(LdetError::InvalidFormat(
+                "expected nonempty [3, H, W]".into(),
+            ));
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.buf_a.clear();
+        scratch.buf_a.reserve_exact(x_chw.len());
         scratch.buf_a.extend_from_slice(x_chw);
         let (out_h, out_w) = self.forward_with_scratch(h, w, &mut scratch, true);
-        let out = scratch.out.clone();
-        self.scratch = scratch;
-        (out, out_h, out_w)
+        let out = std::mem::take(&mut scratch.out);
+        self.retain_scratch(scratch);
+        Ok((out, out_h, out_w))
     }
 
     fn forward_with_scratch(
@@ -441,10 +360,10 @@ impl StandaloneDetector {
             &self.dw_w,
             &self.norm_w,
             &mut scratch.s1,
+            &mut scratch.fpn,
             &mut scratch.buf_a,
             &mut scratch.buf_b,
             &mut scratch.inv_rms,
-            &mut scratch.act_q,
             parallel_inner,
         );
 
@@ -464,10 +383,10 @@ impl StandaloneDetector {
             &self.dw_w,
             &self.norm_w,
             &mut scratch.s2,
+            &mut scratch.fpn,
             &mut scratch.buf_a,
             &mut scratch.buf_b,
             &mut scratch.inv_rms,
-            &mut scratch.act_q,
             parallel_inner,
         );
 
@@ -487,22 +406,20 @@ impl StandaloneDetector {
             &self.dw_w,
             &self.norm_w,
             &mut scratch.s3,
+            &mut scratch.fpn,
             &mut scratch.buf_a,
             &mut scratch.buf_b,
             &mut scratch.inv_rms,
-            &mut scratch.act_q,
             parallel_inner,
         );
 
-        // FPN (ping-pong fpn_a = p3 -> p2 -> p1, fpn_b = lat2 -> lat1)
         let fpn_ch = self.config.fpn_channels;
         conv1x1(
             &scratch.s3,
             h3 * w3,
             &self.w1x1["lat3.weight"],
             None,
-            &mut scratch.fpn_a,
-            &mut scratch.act_q,
+            &mut scratch.fpn,
             parallel_inner,
         );
 
@@ -511,22 +428,21 @@ impl StandaloneDetector {
             h2 * w2,
             &self.w1x1["lat2.weight"],
             None,
-            &mut scratch.fpn_b,
-            &mut scratch.act_q,
+            &mut scratch.buf_b,
             parallel_inner,
         );
         bilinear_upsample_add(
-            &scratch.fpn_a,
+            &scratch.fpn,
             fpn_ch,
             h3,
             w3,
             h2,
             w2,
-            &mut scratch.fpn_b,
+            &mut scratch.buf_b,
             &mut scratch.up_tmp,
         );
         run_fpn_fuse(
-            &scratch.fpn_b,
+            &scratch.buf_b,
             h2,
             w2,
             "fuse2",
@@ -535,9 +451,8 @@ impl StandaloneDetector {
             &self.w1x1,
             &self.norm_w,
             &mut scratch.buf_a,
-            &mut scratch.fpn_a,
+            &mut scratch.fpn,
             &mut scratch.inv_rms,
-            &mut scratch.act_q,
             parallel_inner,
         );
 
@@ -546,22 +461,21 @@ impl StandaloneDetector {
             h1 * w1,
             &self.w1x1["lat1.weight"],
             None,
-            &mut scratch.fpn_b,
-            &mut scratch.act_q,
+            &mut scratch.buf_b,
             parallel_inner,
         );
         bilinear_upsample_add(
-            &scratch.fpn_a,
+            &scratch.fpn,
             fpn_ch,
             h2,
             w2,
             h1,
             w1,
-            &mut scratch.fpn_b,
+            &mut scratch.buf_b,
             &mut scratch.up_tmp,
         );
         run_fpn_fuse(
-            &scratch.fpn_b,
+            &scratch.buf_b,
             h1,
             w1,
             "fuse1",
@@ -570,12 +484,13 @@ impl StandaloneDetector {
             &self.w1x1,
             &self.norm_w,
             &mut scratch.buf_a,
-            &mut scratch.fpn_a,
+            &mut scratch.fpn,
             &mut scratch.inv_rms,
-            &mut scratch.act_q,
             parallel_inner,
         );
 
+        release_large(&mut scratch.buf_b);
+        release_large(&mut scratch.buf_a);
         let (feat_h, feat_w) = if self.config.out_stride == 2 {
             conv1x1(
                 &scratch.s0,
@@ -583,11 +498,10 @@ impl StandaloneDetector {
                 &self.w1x1["stem_skip.weight"],
                 None,
                 &mut scratch.buf_a,
-                &mut scratch.act_q,
                 parallel_inner,
             );
             bilinear_upsample_add(
-                &scratch.fpn_a,
+                &scratch.fpn,
                 fpn_ch,
                 h1,
                 w1,
@@ -601,11 +515,10 @@ impl StandaloneDetector {
             (h1, w1)
         };
 
-        // Head (reads skip from buf_a or p1 from fpn_a; writes head_h into buf_b)
         let feat_slice = if self.config.out_stride == 2 {
             &scratch.buf_a
         } else {
-            &scratch.fpn_a
+            &scratch.fpn
         };
         dw_conv3x3(
             feat_slice,
@@ -614,11 +527,11 @@ impl StandaloneDetector {
             &self.dw_w["head_dw.weight"],
             1,
             1,
-            &mut scratch.buf_b,
+            &mut scratch.s0,
             parallel_inner,
         );
         rmsnorm2d_silu_inplace(
-            &mut scratch.buf_b,
+            &mut scratch.s0,
             fpn_ch,
             feat_h * feat_w,
             &self.norm_w["head_norm.weight"],
@@ -626,15 +539,16 @@ impl StandaloneDetector {
             &mut scratch.inv_rms,
         );
         conv1x1(
-            &scratch.buf_b,
+            &scratch.s0,
             feat_h * feat_w,
             &self.w1x1["head_pw.weight"],
             Some(&self.head_bias),
             &mut scratch.out,
-            &mut scratch.act_q,
             parallel_inner,
         );
 
+        release_large(&mut scratch.buf_a);
+        release_large(&mut scratch.s0);
         (feat_h, feat_w)
     }
 }
@@ -658,8 +572,7 @@ fn rmsnorm2d_silu_inplace(
     eps: f32,
     inv_rms: &mut Vec<f32>,
 ) {
-    inv_rms.clear();
-    inv_rms.resize(hw, 0.0);
+    zero_buffer(inv_rms, hw);
     for ch in 0..c {
         let plane = &x[ch * hw..(ch + 1) * hw];
         for i in 0..hw {
@@ -688,8 +601,7 @@ fn rmsnorm2d_inplace(
     eps: f32,
     inv_rms: &mut Vec<f32>,
 ) {
-    inv_rms.clear();
-    inv_rms.resize(hw, 0.0);
+    zero_buffer(inv_rms, hw);
     for ch in 0..c {
         let plane = &x[ch * hw..(ch + 1) * hw];
         for i in 0..hw {
@@ -709,31 +621,6 @@ fn rmsnorm2d_inplace(
     }
 }
 
-fn act_int8_chw(x: &[f32], c: usize, hw: usize, out: &mut Vec<f32>) {
-    out.resize(c * hw, 0.0);
-    for i in 0..hw {
-        let mut amax = 0.0f32;
-        for ch in 0..c {
-            amax = amax.max(x[ch * hw + i].abs());
-        }
-        if amax > 0.0 {
-            let scale_to_q = QMAX / amax;
-            let scale_back = amax / QMAX;
-            for ch in 0..c {
-                let idx = ch * hw + i;
-                let q = (x[idx] * scale_to_q)
-                    .round_ties_even()
-                    .clamp(-QMAX, QMAX);
-                out[idx] = q * scale_back;
-            }
-        } else {
-            for ch in 0..c {
-                out[ch * hw + i] = 0.0;
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stem_conv3x3(
     x: &[f32],
@@ -748,36 +635,30 @@ fn stem_conv3x3(
     let h_out = (h + 2 - 3) / 2 + 1;
     let w_out = (w + 2 - 3) / 2 + 1;
     let hw_out = h_out * w_out;
-    out.clear();
-    out.resize(c_out * hw_out, 0.0);
+    zero_buffer(out, c_out * hw_out);
 
-    let run_oc_range = |oc_start: usize, out_slice: &mut [f32]| {
-        let n_oc = out_slice.len() / hw_out;
-        for local_oc in 0..n_oc {
-            let oc = oc_start + local_oc;
-            let out_plane = &mut out_slice[local_oc * hw_out..(local_oc + 1) * hw_out];
-            for ic in 0..c_in {
-                let in_plane = &x[ic * h * w..(ic + 1) * h * w];
-                let w_base = (oc * c_in + ic) * 9;
-                for kh in 0..3 {
-                    for kw in 0..3 {
-                        let wv = weight[w_base + kh * 3 + kw];
-                        for oy in 0..h_out {
-                            let iy = oy * 2 + kh;
-                            if iy == 0 || iy > h {
-                                continue;
-                            }
-                            let in_row = &in_plane[(iy - 1) * w..iy * w];
-                            let out_row = &mut out_plane[oy * w_out..(oy + 1) * w_out];
-                            let ox_start = if kw == 0 { 1 } else { 0 };
-                            let ox_end = if kw == 2 && (w_out - 1) * 2 + 2 > w {
-                                w_out - 1
-                            } else {
-                                w_out
-                            };
-                            for ox in ox_start..ox_end {
-                                out_row[ox] += wv * in_row[ox * 2 + kw - 1];
-                            }
+    let run_oc = |oc: usize, out_plane: &mut [f32]| {
+        for ic in 0..c_in {
+            let in_plane = &x[ic * h * w..(ic + 1) * h * w];
+            let w_base = (oc * c_in + ic) * 9;
+            for kh in 0..3 {
+                for kw in 0..3 {
+                    let wv = weight[w_base + kh * 3 + kw];
+                    for oy in 0..h_out {
+                        let iy = oy * 2 + kh;
+                        if iy == 0 || iy > h {
+                            continue;
+                        }
+                        let in_row = &in_plane[(iy - 1) * w..iy * w];
+                        let out_row = &mut out_plane[oy * w_out..(oy + 1) * w_out];
+                        let ox_start = if kw == 0 { 1 } else { 0 };
+                        let ox_end = if kw == 2 && (w_out - 1) * 2 + 2 > w {
+                            w_out - 1
+                        } else {
+                            w_out
+                        };
+                        for ox in ox_start..ox_end {
+                            out_row[ox] += wv * in_row[ox * 2 + kw - 1];
                         }
                     }
                 }
@@ -785,26 +666,14 @@ fn stem_conv3x3(
         }
     };
 
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4)
-        .min(c_out);
-    if parallel_inner && n_threads > 1 && c_out * hw_out >= 65536 {
-        let oc_per_thread = c_out.div_ceil(n_threads);
-        std::thread::scope(|s| {
-            let mut rem = out.as_mut_slice();
-            let mut oc_start = 0;
-            while !rem.is_empty() {
-                let take_oc = oc_per_thread.min(c_out - oc_start);
-                let (chunk, rest) = rem.split_at_mut(take_oc * hw_out);
-                rem = rest;
-                let os = oc_start;
-                s.spawn(move || run_oc_range(os, chunk));
-                oc_start += take_oc;
-            }
-        });
+    if parallel_inner && c_out >= 4 && c_out * hw_out >= 32768 {
+        out.par_chunks_mut(hw_out)
+            .enumerate()
+            .for_each(|(oc, out_plane)| run_oc(oc, out_plane));
     } else {
-        run_oc_range(0, out.as_mut_slice());
+        for (oc, out_plane) in out.chunks_mut(hw_out).enumerate() {
+            run_oc(oc, out_plane);
+        }
     }
 }
 
@@ -819,49 +688,70 @@ fn dw_conv3x3(
     out: &mut Vec<f32>,
     parallel_inner: bool,
 ) -> (usize, usize) {
+    let h_out = h.div_ceil(stride);
+    let w_out = w.div_ceil(stride);
+    zero_buffer(out, weight.channels * h_out * w_out);
+    dw_rows(
+        x,
+        h,
+        w,
+        weight,
+        stride,
+        dilation,
+        0..h_out,
+        out,
+        parallel_inner,
+    );
+    (h_out, w_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dw_rows(
+    x: &[f32],
+    h: usize,
+    w: usize,
+    weight: &Dw3x3Weight,
+    stride: usize,
+    dilation: usize,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+    parallel_inner: bool,
+) {
     let c = weight.channels;
     let pad = dilation;
-    let h_out = (h + 2 * pad - (2 * dilation + 1)) / stride + 1;
-    let w_out = (w + 2 * pad - (2 * dilation + 1)) / stride + 1;
+    let w_out = w.div_ceil(stride);
+    let hw_out = out.len() / c;
     let hw = h * w;
-    let hw_out = h_out * w_out;
+    let first = (rows.start * stride).saturating_sub(pad);
 
-    out.clear();
-    out.resize(c * hw_out, 0.0);
-
-    let run_ch_range = |ch_start: usize, out_slice: &mut [f32]| {
-        let n_ch = out_slice.len() / hw_out;
-        for local_ch in 0..n_ch {
-            let ch = ch_start + local_ch;
-            let in_plane = &x[ch * hw..(ch + 1) * hw];
-            let out_plane = &mut out_slice[local_ch * hw_out..(local_ch + 1) * hw_out];
-            let w_base = ch * 9;
-            for kh in 0..3 {
-                let y_off = kh * dilation;
-                for kw in 0..3 {
-                    let x_off = kw * dilation;
-                    let wv = weight.data[w_base + kh * 3 + kw];
-                    for oy in 0..h_out {
-                        let iy_p = oy * stride + y_off;
-                        if iy_p < pad || iy_p >= h + pad {
-                            continue;
+    let run_ch = |ch: usize, out_plane: &mut [f32]| {
+        let in_plane = &x[ch * hw..(ch + 1) * hw];
+        let w_base = ch * 9;
+        for kh in 0..3 {
+            let y_off = kh * dilation;
+            for kw in 0..3 {
+                let x_off = kw * dilation;
+                let wv = weight.data[w_base + kh * 3 + kw];
+                for oy in rows.clone() {
+                    let iy_p = oy * stride + y_off - first;
+                    if iy_p < pad || iy_p >= h + pad {
+                        continue;
+                    }
+                    let in_row = &in_plane[(iy_p - pad) * w..(iy_p - pad + 1) * w];
+                    let out_row = &mut out_plane[oy * w_out..(oy + 1) * w_out];
+                    if stride == 1 {
+                        let ox_start = pad.saturating_sub(x_off);
+                        let ox_end = w_out.min((w + pad).saturating_sub(x_off));
+                        for ox in ox_start..ox_end {
+                            out_row[ox] += wv * in_row[ox + x_off - pad];
                         }
-                        let in_row = &in_plane[(iy_p - pad) * w..(iy_p - pad + 1) * w];
-                        let out_row = &mut out_plane[oy * w_out..(oy + 1) * w_out];
-                        if stride == 1 {
-                            let ox_start = pad.saturating_sub(x_off);
-                            let ox_end = w_out.min((w + pad).saturating_sub(x_off));
-                            for ox in ox_start..ox_end {
-                                out_row[ox] += wv * in_row[ox + x_off - pad];
+                    } else {
+                        for ox in 0..w_out {
+                            let ix_p = ox * stride + x_off;
+                            if ix_p < pad || ix_p >= w + pad {
+                                continue;
                             }
-                        } else {
-                            for ox in 0..w_out {
-                                let ix_p = ox * stride + x_off;
-                                if ix_p < pad || ix_p >= w + pad {
-                                    continue;
-                                }
-                                out_row[ox] += wv * in_row[ix_p - pad];
-                            }
+                            out_row[ox] += wv * in_row[ix_p - pad];
                         }
                     }
                 }
@@ -869,28 +759,15 @@ fn dw_conv3x3(
         }
     };
 
-    if parallel_inner && c >= 8 && c * hw_out >= 65536 {
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4)
-            .min(c);
-        let ch_per_thread = c.div_ceil(n_threads);
-        std::thread::scope(|s| {
-            let mut rem = out.as_mut_slice();
-            let mut ch_start = 0;
-            while !rem.is_empty() {
-                let take_ch = ch_per_thread.min(c - ch_start);
-                let (chunk, rest) = rem.split_at_mut(take_ch * hw_out);
-                rem = rest;
-                let cs = ch_start;
-                s.spawn(move || run_ch_range(cs, chunk));
-                ch_start += take_ch;
-            }
-        });
+    if parallel_inner && c >= 8 && c * hw_out >= 32768 {
+        out.par_chunks_mut(hw_out)
+            .enumerate()
+            .for_each(|(ch, out_plane)| run_ch(ch, out_plane));
     } else {
-        run_ch_range(0, out.as_mut_slice());
+        for (ch, out_plane) in out.chunks_mut(hw_out).enumerate() {
+            run_ch(ch, out_plane);
+        }
     }
-    (h_out, w_out)
 }
 
 fn conv1x1(
@@ -899,24 +776,27 @@ fn conv1x1(
     weight: &Conv1x1Weight,
     bias: Option<&[f32]>,
     out: &mut Vec<f32>,
-    act_q: &mut Vec<f32>,
     parallel_inner: bool,
 ) {
-    let inp = if weight.is_t2 {
-        act_int8_chw(x, weight.in_c, hw, act_q);
-        act_q.as_slice()
-    } else {
-        x
-    };
+    conv1x1_span(x, hw, hw, weight, bias, out, parallel_inner);
+}
 
-    out.clear();
-    out.resize(weight.out_c * hw, 0.0);
+fn conv1x1_span(
+    x: &[f32],
+    plane: usize,
+    hw: usize,
+    weight: &Conv1x1Weight,
+    bias: Option<&[f32]>,
+    out: &mut Vec<f32>,
+    parallel_inner: bool,
+) {
+    zero_buffer(out, weight.out_c * hw);
 
     const TILE: usize = 512;
     let in_c = weight.in_c;
     let out_c = weight.out_c;
 
-    let run_oc_range = |oc_start: usize, out_slice: &mut [f32]| {
+    let run_oc_chunk = |oc_start: usize, out_slice: &mut [f32]| {
         let n_oc = out_slice.len() / hw;
         let mut local_oc = 0;
         while local_oc + 4 <= n_oc {
@@ -951,13 +831,13 @@ fn conv1x1(
                     let a1 = w1_row[ic];
                     let a2 = w2_row[ic];
                     let a3 = w3_row[ic];
-                    let r = &inp[ic * hw + start..ic * hw + end];
+                    let r = &x[ic * plane + start..ic * plane + end];
                     for j in 0..len {
-                        let x = r[j];
-                        t0[j] += a0 * x;
-                        t1[j] += a1 * x;
-                        t2[j] += a2 * x;
-                        t3[j] += a3 * x;
+                        let xv = r[j];
+                        t0[j] += a0 * xv;
+                        t1[j] += a1 * xv;
+                        t2[j] += a2 * xv;
+                        t3[j] += a3 * xv;
                     }
                 }
                 start = end;
@@ -980,7 +860,7 @@ fn conv1x1(
 
                 for ic in 0..in_c {
                     let wv = w_row[ic];
-                    let r = &inp[ic * hw + start..ic * hw + end];
+                    let r = &x[ic * plane + start..ic * plane + end];
                     for j in 0..len {
                         out_tile[j] += wv * r[j];
                     }
@@ -991,26 +871,12 @@ fn conv1x1(
         }
     };
 
-    if parallel_inner && out_c >= 8 && out_c * in_c * hw >= 500_000 {
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4)
-            .min(out_c);
-        let oc_per_thread = out_c.div_ceil(n_threads);
-        std::thread::scope(|s| {
-            let mut rem = out.as_mut_slice();
-            let mut oc_start = 0;
-            while !rem.is_empty() {
-                let take_oc = oc_per_thread.min(out_c - oc_start);
-                let (chunk, rest) = rem.split_at_mut(take_oc * hw);
-                rem = rest;
-                let os = oc_start;
-                s.spawn(move || run_oc_range(os, chunk));
-                oc_start += take_oc;
-            }
-        });
+    if parallel_inner && out_c >= 8 && out_c * in_c * hw >= 262_144 {
+        out.par_chunks_mut(4 * hw)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| run_oc_chunk(chunk_idx * 4, chunk));
     } else {
-        run_oc_range(0, out.as_mut_slice());
+        run_oc_chunk(0, out.as_mut_slice());
     }
 }
 
@@ -1106,39 +972,56 @@ fn run_dwsep_block(
     tmp_a: &mut Vec<f32>,
     tmp_b: &mut Vec<f32>,
     inv_rms: &mut Vec<f32>,
-    act_q: &mut Vec<f32>,
     parallel_inner: bool,
 ) -> (usize, usize) {
     let use_residual = stride == 1 && in_ch == out_ch;
     let mid_ch = in_ch * expand_ratio;
 
-    let (dw_in, dw_c): (&[f32], usize) = if mid_ch != in_ch {
-        let exp_w = &w1x1[&format!("{prefix}.expand.0.weight")];
-        let exp_n = &norm_w[&format!("{prefix}.expand.1.weight")];
-        conv1x1(x, h * w, exp_w, None, tmp_a, act_q, parallel_inner);
-        rmsnorm2d_silu_inplace(tmp_a, mid_ch, h * w, exp_n, eps, inv_rms);
-        (tmp_a.as_slice(), mid_ch)
-    } else {
-        (x, in_ch)
-    };
-
     let dw_weight = &dw_w[&format!("{prefix}.dw.0.weight")];
     let dw_norm = &norm_w[&format!("{prefix}.dw.1.weight")];
-    let (h_out, w_out) = dw_conv3x3(
-        dw_in,
-        h,
-        w,
-        dw_weight,
-        stride,
-        dilation,
-        tmp_b,
-        parallel_inner,
-    );
-    rmsnorm2d_silu_inplace(tmp_b, dw_c, h_out * w_out, dw_norm, eps, inv_rms);
+    let h_out = h.div_ceil(stride);
+    let w_out = w.div_ceil(stride);
+    if mid_ch == in_ch {
+        dw_conv3x3(x, h, w, dw_weight, stride, dilation, tmp_b, parallel_inner);
+    } else {
+        let exp_w = &w1x1[&format!("{prefix}.expand.0.weight")];
+        let exp_n = &norm_w[&format!("{prefix}.expand.1.weight")];
+        zero_buffer(tmp_b, mid_ch * h_out * w_out);
+        const EXPANSION_BYTES: usize = 2 * 1024 * 1024;
+        let block = (EXPANSION_BYTES / size_of::<f32>() / mid_ch / w / stride).max(1);
+        for start in (0..h_out).step_by(block) {
+            let end = (start + block).min(h_out);
+            let first = (start * stride).saturating_sub(dilation);
+            let last = ((end - 1) * stride + dilation + 1).min(h);
+            let pixels = (last - first) * w;
+            conv1x1_span(
+                &x[first * w..],
+                h * w,
+                pixels,
+                exp_w,
+                None,
+                tmp_a,
+                parallel_inner,
+            );
+            rmsnorm2d_silu_inplace(tmp_a, mid_ch, pixels, exp_n, eps, inv_rms);
+            dw_rows(
+                tmp_a,
+                last - first,
+                w,
+                dw_weight,
+                stride,
+                dilation,
+                start..end,
+                tmp_b,
+                parallel_inner,
+            );
+        }
+    }
+    rmsnorm2d_silu_inplace(tmp_b, mid_ch, h_out * w_out, dw_norm, eps, inv_rms);
 
     let proj_w = &w1x1[&format!("{prefix}.project.0.weight")];
     let proj_n = &norm_w[&format!("{prefix}.project.1.weight")];
-    conv1x1(tmp_b, h_out * w_out, proj_w, None, out, act_q, parallel_inner);
+    conv1x1(tmp_b, h_out * w_out, proj_w, None, out, parallel_inner);
     rmsnorm2d_inplace(out, out_ch, h_out * w_out, proj_n, eps, inv_rms);
 
     if use_residual {
@@ -1165,15 +1048,14 @@ fn run_stage(
     dw_w: &HashMap<String, Dw3x3Weight>,
     norm_w: &HashMap<String, Vec<f32>>,
     stage_out: &mut Vec<f32>,
+    prev: &mut Vec<f32>,
     tmp_a: &mut Vec<f32>,
     tmp_b: &mut Vec<f32>,
     inv_rms: &mut Vec<f32>,
-    act_q: &mut Vec<f32>,
     parallel_inner: bool,
 ) -> (usize, usize) {
     let mut cur_h = h;
     let mut cur_w = w;
-    let mut prev = Vec::new();
 
     for idx in 0..num_blocks {
         let stride = if idx == 0 { 2 } else { 1 };
@@ -1184,7 +1066,7 @@ fn run_stage(
         };
         let blk_in = if idx == 0 { in_ch } else { out_ch };
         let prefix = format!("{stage_name}.{idx}");
-        let inp: &[f32] = if idx == 0 { x } else { &prev };
+        let inp: &[f32] = if idx == 0 { x } else { prev };
         let (nh, nw) = run_dwsep_block(
             inp,
             cur_h,
@@ -1203,14 +1085,12 @@ fn run_stage(
             tmp_a,
             tmp_b,
             inv_rms,
-            act_q,
             parallel_inner,
         );
         cur_h = nh;
         cur_w = nw;
         if idx + 1 < num_blocks {
-            prev.clear();
-            prev.extend_from_slice(stage_out);
+            std::mem::swap(prev, stage_out);
         }
     }
     (cur_h, cur_w)
@@ -1229,111 +1109,60 @@ fn run_fpn_fuse(
     tmp: &mut Vec<f32>,
     out: &mut Vec<f32>,
     inv_rms: &mut Vec<f32>,
-    act_q: &mut Vec<f32>,
     parallel_inner: bool,
 ) {
     let dw = &dw_w[&format!("{prefix}.dw.weight")];
     let pw = &w1x1[&format!("{prefix}.pw.weight")];
     let norm = &norm_w[&format!("{prefix}.norm.weight")];
     dw_conv3x3(x, h, w, dw, 1, 1, tmp, parallel_inner);
-    conv1x1(tmp, h * w, pw, None, out, act_q, parallel_inner);
+    conv1x1(tmp, h * w, pw, None, out, parallel_inner);
     rmsnorm2d_silu_inplace(out, pw.out_c, h * w, norm, eps, inv_rms);
 }
 
-/// Find the `(cols, rows)` tile grid whose aspect ratio `cols / rows` best matches `aspect`,
-/// constrained to `min_tiles <= cols * rows <= max_tiles` (ported from DeepSeek-OCR-2 `image_process.py`).
-pub fn find_closest_aspect_ratio(aspect: f32, min_tiles: usize, max_tiles: usize) -> (usize, usize) {
-    if max_tiles == 0 || min_tiles > max_tiles || !aspect.is_finite() || aspect <= 0.0 {
+fn tile_grid(w: usize, h: usize, min_tiles: usize, max_tiles: usize) -> (usize, usize) {
+    let long = w.max(h);
+    if long <= 1920 || max_tiles < 2 || min_tiles > max_tiles {
         return (1, 1);
     }
-    let min_t = min_tiles.max(1);
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
-    for total in min_t..=max_tiles {
-        for cols in 1..=total {
-            if total % cols == 0 {
-                let rows = total / cols;
-                candidates.push((cols, rows));
-            }
-        }
+    let budget = max_tiles.min(4);
+    if long / w.min(h) < 3 && budget == 4 {
+        return (2, 2);
     }
-    if candidates.is_empty() {
-        return (1, 1);
+    let count = long.div_ceil(896).max(min_tiles).min(budget);
+    if w >= h {
+        (count, 1)
+    } else {
+        (1, count)
     }
-
-    let mut best = candidates[0];
-    let mut best_diff = f32::INFINITY;
-    for &(cols, rows) in &candidates {
-        let ratio = cols as f32 / rows as f32;
-        let diff = (aspect - ratio).abs();
-        if diff < best_diff {
-            best_diff = diff;
-            best = (cols, rows);
-        }
-    }
-    best
 }
 
-fn sliding_window_starts(dim: usize, tile: usize, overlap: usize) -> Vec<usize> {
-    if dim <= tile {
-        return vec![0];
-    }
-    let stride = tile.saturating_sub(overlap).max(1);
-    let mut starts = Vec::new();
-    let mut pos = 0usize;
-    while pos + tile < dim {
-        starts.push(pos);
-        pos += stride;
-    }
-    let last = dim - tile;
-    if starts.last().copied() != Some(last) {
-        starts.push(last);
-    }
-    starts
+fn tile_span(size: usize, count: usize, index: usize) -> (usize, usize) {
+    let step = size.div_ceil(count);
+    let start = (step * index).saturating_sub(64);
+    let end = (step * (index + 1) + 64).min(size);
+    (start, end - start)
 }
 
-/// Fast strided luminance min/max check (`step = 8`) to skip blank/low-variance tiles
-/// (`max_luma - min_luma < 12`) in `< 0.05 ms` before running FPN.
-fn tile_has_contrast(
-    src: &[u8],
-    src_w: usize,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-    channels: usize,
-) -> bool {
-    const STEP: usize = 8;
-    const MIN_LUMA_RANGE: u8 = 12;
-    let mut min_luma = u8::MAX;
-    let mut max_luma = u8::MIN;
-    let mut y = 0usize;
-    while y < th {
-        let row_base = (y0 + y) * src_w + x0;
-        let mut x = 0usize;
-        while x < tw {
-            let idx = (row_base + x) * channels;
-            let luma = if channels == 3 {
-                ((77u32 * src[idx] as u32
-                    + 150u32 * src[idx + 1] as u32
-                    + 29u32 * src[idx + 2] as u32)
-                    >> 8) as u8
-            } else {
-                src[idx]
-            };
-            if luma < min_luma {
-                min_luma = luma;
-            }
-            if luma > max_luma {
-                max_luma = luma;
-            }
-            if max_luma.saturating_sub(min_luma) >= MIN_LUMA_RANGE {
-                return true;
-            }
-            x += STEP;
-        }
-        y += STEP;
+fn detection_size(w: usize, h: usize, stride: usize) -> (usize, usize) {
+    if w.max(h) <= 960 {
+        return (w, h);
     }
-    false
+    let scale = 800.0 / w.max(h) as f32;
+    let side = |n| ((n as f32 * scale).round() as usize / stride * stride).max(16);
+    (side(w), side(h))
+}
+
+#[test]
+fn sc2_2_route_pages_screens_and_strips() {
+    assert_eq!(detection_size(960, 480, 2), (960, 480));
+    assert_eq!(tile_grid(1920, 1080, 1, 4), (1, 1));
+    assert_eq!(detection_size(1920, 1080, 2), (800, 450));
+    assert_eq!(tile_grid(2000, 2800, 1, 4), (2, 2));
+    assert_eq!(tile_grid(3440, 220, 1, usize::MAX), (4, 1));
+    assert_eq!(tile_grid(220, 2400, 1, 4), (1, 3));
+    assert_eq!(tile_grid(2000, 2800, 1, 1), (1, 1));
+    assert_eq!(tile_span(2801, 2, 0), (0, 1465));
+    assert_eq!(tile_span(2801, 2, 1), (1337, 1464));
 }
 
 /// Merge global + tiled detections via deduplication, cross-tile seam stitching, and NMS.
@@ -1349,6 +1178,27 @@ pub fn merge_tiled_regions(
     nms_boxes(deduped2, nms_iou_thresh)
 }
 
+#[test]
+fn sc2_2_map_direction_and_deskew() {
+    let r = DetectedLineRegion {
+        bbox_xyxy: [2, 1, 10, 8],
+        center_xy: [6.0, 4.5],
+        angle_rad: 30f32.to_radians(),
+        angle_deg: 30.0,
+        deskew_deg: -30.0,
+        is_vertical: false,
+        score: 0.9,
+        area_px: 56,
+    };
+    let m = map_region_to_global(r, 10, 20, 1.0, 3.0, 100, 100);
+    assert_eq!(m.bbox_xyxy, [12, 23, 20, 44]);
+    assert_eq!(m.center_xy, [16.0, 33.5]);
+    assert_eq!(m.area_px, 168);
+    assert!((m.angle_deg - 60.0).abs() < 0.001);
+    assert!(m.is_vertical);
+    assert!((m.deskew_deg - 30.0).abs() < 0.001);
+}
+
 fn map_region_to_global(
     mut reg: DetectedLineRegion,
     offset_x: i32,
@@ -1358,44 +1208,34 @@ fn map_region_to_global(
     img_w: i32,
     img_h: i32,
 ) -> DetectedLineRegion {
-    let x0 = ((reg.bbox_xyxy[0] as f32 * scale_x).round() as i32 + offset_x).clamp(0, img_w);
-    let y0 = ((reg.bbox_xyxy[1] as f32 * scale_y).round() as i32 + offset_y).clamp(0, img_h);
-    let x1 = ((reg.bbox_xyxy[2] as f32 * scale_x).round() as i32 + offset_x).clamp(0, img_w);
-    let y1 = ((reg.bbox_xyxy[3] as f32 * scale_y).round() as i32 + offset_y).clamp(0, img_h);
-    reg.bbox_xyxy = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
-    reg.center_xy = [
-        0.5 * (reg.bbox_xyxy[0] + reg.bbox_xyxy[2]) as f32,
-        0.5 * (reg.bbox_xyxy[1] + reg.bbox_xyxy[3]) as f32,
-    ];
+    let map = |v: i32, scale: f32, offset: i32, limit: i32| {
+        ((v as f32 * scale).round() as i32)
+            .saturating_add(offset)
+            .clamp(0, limit)
+    };
+    let [x0, y0, x1, y1] = reg.bbox_xyxy;
+    let x0 = map(x0, scale_x, offset_x, img_w);
+    let x1 = map(x1, scale_x, offset_x, img_w);
+    let y0 = map(y0, scale_y, offset_y, img_h);
+    let y1 = map(y1, scale_y, offset_y, img_h);
+    reg.bbox_xyxy = [x0, y0, x1, y1];
+    reg.center_xy = [0.5 * (x0 as f32 + x1 as f32), 0.5 * (y0 as f32 + y1 as f32)];
+    if scale_x != scale_y {
+        let (sin, cos) = reg.angle_rad.sin_cos();
+        reg.angle_rad = (sin * scale_y).atan2(cos * scale_x);
+        reg.angle_deg = reg.angle_rad.to_degrees();
+        reg.is_vertical = reg.angle_deg.abs() > 45.0;
+        reg.deskew_deg = compute_deskew_deg(reg.angle_deg, reg.is_vertical);
+    }
     reg.area_px = ((reg.area_px as f32) * scale_x * scale_y).round().max(1.0) as usize;
     reg
 }
 
-fn crop_u8(
-    src: &[u8],
-    src_w: usize,
-    x0: usize,
-    y0: usize,
-    crop_w: usize,
-    crop_h: usize,
-    channels: usize,
-) -> Vec<u8> {
-    let mut out = vec![0u8; crop_w * crop_h * channels];
-    let row_bytes = crop_w * channels;
-    for y in 0..crop_h {
-        let src_off = ((y0 + y) * src_w + x0) * channels;
-        let dst_off = y * row_bytes;
-        out[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
-    }
-    out
-}
-
 fn resize_bilinear_u8(
     src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
+    pitch: usize,
+    (src_w, src_h): (usize, usize),
+    (dst_w, dst_h): (usize, usize),
     channels: usize,
 ) -> Vec<u8> {
     let mut out = vec![0u8; dst_w * dst_h * channels];
@@ -1403,20 +1243,20 @@ fn resize_bilinear_u8(
     let scale_y = src_h as f32 / dst_h as f32;
     for dy in 0..dst_h {
         let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = sy.floor() as usize;
+        let y0 = (sy.floor() as usize).min(src_h - 1);
         let y1 = (y0 + 1).min(src_h - 1);
         let fy = sy - y0 as f32;
         for dx in 0..dst_w {
             let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = sx.floor() as usize;
+            let x0 = (sx.floor() as usize).min(src_w - 1);
             let x1 = (x0 + 1).min(src_w - 1);
             let fx = sx - x0 as f32;
             let dst_base = (dy * dst_w + dx) * channels;
             for ch in 0..channels {
-                let p00 = src[(y0 * src_w + x0) * channels + ch] as f32;
-                let p01 = src[(y0 * src_w + x1) * channels + ch] as f32;
-                let p10 = src[(y1 * src_w + x0) * channels + ch] as f32;
-                let p11 = src[(y1 * src_w + x1) * channels + ch] as f32;
+                let p00 = src[(y0 * pitch + x0) * channels + ch] as f32;
+                let p01 = src[(y0 * pitch + x1) * channels + ch] as f32;
+                let p10 = src[(y1 * pitch + x0) * channels + ch] as f32;
+                let p11 = src[(y1 * pitch + x1) * channels + ch] as f32;
                 let top = p00 + fx * (p01 - p00);
                 let bot = p10 + fx * (p11 - p10);
                 out[dst_base + ch] = (top + fy * (bot - top)).round().clamp(0.0, 255.0) as u8;
