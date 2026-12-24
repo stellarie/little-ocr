@@ -234,10 +234,27 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "image",
+ "ocr-det",
  "ocr-formats",
  "ocr-infer",
  "ocr-render",
  "ocr-train",
+ "rand",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ocr-ctc"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "half",
+ "image",
+ "ocr-ffi",
+ "ocr-formats",
+ "ocr-render",
  "rand",
  "rayon",
  "serde",

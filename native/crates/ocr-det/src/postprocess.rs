@@ -29,7 +29,7 @@ impl Default for ExtractOptions {
             mask_thresh: 0.5,
             min_area: 4,
             min_box_side: 2,
-            max_aspect_ratio: 40.0,
+            max_aspect_ratio: 80.0,
             expand_scale: 1.8,
         }
     }
@@ -386,6 +386,95 @@ pub fn box_iou(a: [i32; 4], b: [i32; 4]) -> f32 {
     } else {
         inter / union
     }
+}
+
+/// Merge line boxes split across a tile seam into a single combined region.
+///
+/// For horizontal lines (`!is_vertical`), two boxes merge when they have `>= 60%` vertical
+/// overlap (`inter_y / min(h1, h2) >= 0.6`), similar height (`max(h1, h2) / min(h1, h2) <= 1.6`),
+/// and horizontal gap `<= 0.5 * min(h1, h2)` (or overlapping X). Vertical lines use the
+/// analogous X-overlap, width-similarity, and Y-gap criteria.
+pub fn stitch_split_lines(mut boxes: Vec<DetectedLineRegion>) -> Vec<DetectedLineRegion> {
+    if boxes.len() <= 1 {
+        return boxes;
+    }
+
+    fn should_stitch(a: &DetectedLineRegion, b: &DetectedLineRegion) -> bool {
+        if a.is_vertical != b.is_vertical {
+            return false;
+        }
+        let ba = a.bbox_xyxy;
+        let bb = b.bbox_xyxy;
+        if !a.is_vertical {
+            let h1 = (ba[3] - ba[1]).max(1) as f32;
+            let h2 = (bb[3] - bb[1]).max(1) as f32;
+            let min_h = h1.min(h2);
+            let max_h = h1.max(h2);
+            let inter_y = (ba[3].min(bb[3]) - ba[1].max(bb[1])).max(0) as f32;
+            if inter_y / min_h < 0.6 || max_h / min_h > 1.6 {
+                return false;
+            }
+            let gap_x = (ba[0].max(bb[0]) - ba[2].min(bb[2])) as f32;
+            gap_x <= 0.5 * min_h
+        } else {
+            let w1 = (ba[2] - ba[0]).max(1) as f32;
+            let w2 = (bb[2] - bb[0]).max(1) as f32;
+            let min_w = w1.min(w2);
+            let max_w = w1.max(w2);
+            let inter_x = (ba[2].min(bb[2]) - ba[0].max(bb[0])).max(0) as f32;
+            if inter_x / min_w < 0.6 || max_w / min_w > 1.6 {
+                return false;
+            }
+            let gap_y = (ba[1].max(bb[1]) - ba[3].min(bb[3])) as f32;
+            gap_y <= 0.5 * min_w
+        }
+    }
+
+    fn combine(a: &DetectedLineRegion, b: &DetectedLineRegion) -> DetectedLineRegion {
+        let ba = a.bbox_xyxy;
+        let bb = b.bbox_xyxy;
+        let x0 = ba[0].min(bb[0]);
+        let y0 = ba[1].min(bb[1]);
+        let x1 = ba[2].max(bb[2]);
+        let y1 = ba[3].max(bb[3]);
+        let primary = if a.area_px >= b.area_px { a } else { b };
+        let bbox_area = ((x1 - x0).max(0) as usize) * ((y1 - y0).max(0) as usize);
+        DetectedLineRegion {
+            bbox_xyxy: [x0, y0, x1, y1],
+            center_xy: [0.5 * (x0 + x1) as f32, 0.5 * (y0 + y1) as f32],
+            angle_rad: primary.angle_rad,
+            angle_deg: primary.angle_deg,
+            is_vertical: primary.is_vertical,
+            deskew_deg: primary.deskew_deg,
+            score: a.score.max(b.score),
+            area_px: (a.area_px + b.area_px).min(bbox_area.max(1)),
+        }
+    }
+
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i < boxes.len() {
+            let mut j = i + 1;
+            while j < boxes.len() {
+                if should_stitch(&boxes[i], &boxes[j]) {
+                    let combined = combine(&boxes[i], &boxes[j]);
+                    boxes[i] = combined;
+                    boxes.swap_remove(j);
+                    merged_any = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged_any {
+            break;
+        }
+    }
+
+    sort_reading_order(&mut boxes);
+    boxes
 }
 
 /// Containment-based nested box deduplication (ported from GLM-OCR `layout_postprocess_utils.py`).

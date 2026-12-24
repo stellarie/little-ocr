@@ -107,28 +107,77 @@ fn rotate_gray_bilinear(src: &GrayImage, angle_deg: f32, fill: u8) -> GrayImage 
 }
 
 fn sort_reading_order(regions: &mut [DetectedLineRegion]) {
+    if regions.len() <= 1 {
+        return;
+    }
     let n_vert = regions.iter().filter(|r| r.is_vertical).count();
     let predominantly_vertical = n_vert * 2 > regions.len();
     if predominantly_vertical {
         regions.sort_by(|a, b| {
-            let overlap_x = (a.bbox_xyxy[2].min(b.bbox_xyxy[2]) - a.bbox_xyxy[0].max(b.bbox_xyxy[0])).max(0);
-            let min_w = ((a.bbox_xyxy[2] - a.bbox_xyxy[0]).min(b.bbox_xyxy[2] - b.bbox_xyxy[0])).max(1);
-            if overlap_x * 2 >= min_w {
-                a.center_xy[1].total_cmp(&b.center_xy[1])
-            } else {
-                b.center_xy[0].total_cmp(&a.center_xy[0])
-            }
+            b.center_xy[0]
+                .total_cmp(&a.center_xy[0])
+                .then_with(|| a.center_xy[1].total_cmp(&b.center_xy[1]))
+                .then_with(|| a.bbox_xyxy[1].cmp(&b.bbox_xyxy[1]))
         });
+        let mut start = 0;
+        while start < regions.len() {
+            let mut col_x0 = regions[start].bbox_xyxy[0];
+            let mut col_x1 = regions[start].bbox_xyxy[2];
+            let mut end = start + 1;
+            while end < regions.len() {
+                let rx0 = regions[end].bbox_xyxy[0];
+                let rx1 = regions[end].bbox_xyxy[2];
+                let overlap_x = (col_x1.min(rx1) - col_x0.max(rx0)).max(0);
+                let min_w = ((col_x1 - col_x0).min(rx1 - rx0)).max(1);
+                if overlap_x * 2 >= min_w {
+                    col_x0 = col_x0.min(rx0);
+                    col_x1 = col_x1.max(rx1);
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            regions[start..end].sort_by(|a, b| {
+                a.center_xy[1]
+                    .total_cmp(&b.center_xy[1])
+                    .then_with(|| a.bbox_xyxy[1].cmp(&b.bbox_xyxy[1]))
+                    .then_with(|| b.center_xy[0].total_cmp(&a.center_xy[0]))
+            });
+            start = end;
+        }
     } else {
         regions.sort_by(|a, b| {
-            let overlap_y = (a.bbox_xyxy[3].min(b.bbox_xyxy[3]) - a.bbox_xyxy[1].max(b.bbox_xyxy[1])).max(0);
-            let min_h = ((a.bbox_xyxy[3] - a.bbox_xyxy[1]).min(b.bbox_xyxy[3] - b.bbox_xyxy[1])).max(1);
-            if overlap_y * 2 >= min_h {
-                a.bbox_xyxy[0].cmp(&b.bbox_xyxy[0])
-            } else {
-                a.center_xy[1].total_cmp(&b.center_xy[1])
-            }
+            a.center_xy[1]
+                .total_cmp(&b.center_xy[1])
+                .then_with(|| a.bbox_xyxy[0].cmp(&b.bbox_xyxy[0]))
+                .then_with(|| a.bbox_xyxy[1].cmp(&b.bbox_xyxy[1]))
         });
+        let mut start = 0;
+        while start < regions.len() {
+            let mut row_y0 = regions[start].bbox_xyxy[1];
+            let mut row_y1 = regions[start].bbox_xyxy[3];
+            let mut end = start + 1;
+            while end < regions.len() {
+                let ry0 = regions[end].bbox_xyxy[1];
+                let ry1 = regions[end].bbox_xyxy[3];
+                let overlap_y = (row_y1.min(ry1) - row_y0.max(ry0)).max(0);
+                let min_h = ((row_y1 - row_y0).min(ry1 - ry0)).max(1);
+                if overlap_y * 2 >= min_h {
+                    row_y0 = row_y0.min(ry0);
+                    row_y1 = row_y1.max(ry1);
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            regions[start..end].sort_by(|a, b| {
+                a.bbox_xyxy[0]
+                    .cmp(&b.bbox_xyxy[0])
+                    .then_with(|| a.center_xy[1].total_cmp(&b.center_xy[1]))
+                    .then_with(|| a.bbox_xyxy[1].cmp(&b.bbox_xyxy[1]))
+            });
+            start = end;
+        }
     }
 }
 
@@ -224,6 +273,40 @@ pub fn cmd_read(args: &[String]) -> Result<(), String> {
         return Err("Missing --q8pack <pack.q8pack>".into());
     }
 
+    let rgb = image::open(&image_path)
+        .map_err(|e| format!("Failed to open {}: {e}", image_path.display()))?
+        .into_rgb8();
+    let w = rgb.width() as usize;
+    let h = rgb.height() as usize;
+
+    let opts = ExtractOptions::default();
+    let raw_regions = {
+        let mut det = StandaloneDetector::load(&det_path)
+            .map_err(|e| format!("Failed to load detector {}: {e}", det_path.display()))?;
+        det.detect_tiled(rgb.as_raw(), w, h, &opts, 1, 4)
+            .map_err(|e| format!("detect_tiled failed: {e}"))?
+    };
+    let mut regions = dedup_contained_boxes(raw_regions, 0.8);
+    sort_reading_order(&mut regions);
+
+    // Convert RGB -> Gray once, then free RGB immediately unless --overlay needs it.
+    let gray = {
+        let raw = rgb.as_raw();
+        let mut luma = Vec::with_capacity(w * h);
+        for px in raw.chunks_exact(3) {
+            let y = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
+            luma.push(y);
+        }
+        GrayImage::from_raw(w as u32, h as u32, luma)
+            .ok_or_else(|| "Failed to build grayscale image".to_string())?
+    };
+    let mut overlay_rgb = if overlay_path.is_some() {
+        Some(rgb)
+    } else {
+        drop(rgb);
+        None
+    };
+
     let resolved_adapter =
         resolve_context_adapter_path(context_adapter_path.as_deref(), no_context_adapter, &locr_path);
     let adapter = match &resolved_adapter {
@@ -235,31 +318,18 @@ pub fn cmd_read(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
-    let mut det = StandaloneDetector::load(&det_path)
-        .map_err(|e| format!("Failed to load detector {}: {e}", det_path.display()))?;
     let pack_refs: Vec<&Path> = q8pack_paths.iter().map(|p| p.as_path()).collect();
     let mut rec = StandaloneRecogniser::load(&locr_path, &pack_refs)
         .map_err(|e| format!("Failed to load recogniser {}: {e}", locr_path.display()))?;
-
-    let dyn_img = image::open(&image_path)
-        .map_err(|e| format!("Failed to open {}: {e}", image_path.display()))?;
-    let mut rgb = dyn_img.to_rgb8();
-    let gray = dyn_img.to_luma8();
-    let w = rgb.width() as usize;
-    let h = rgb.height() as usize;
-
-    let opts = ExtractOptions::default();
-    let raw_regions = det
-        .detect_tiled(rgb.as_raw(), w, h, &opts, 1, 4)
-        .map_err(|e| format!("detect_tiled failed: {e}"))?;
-    let mut regions = dedup_contained_boxes(raw_regions, 0.8);
-    sort_reading_order(&mut regions);
 
     let img_w = gray.width() as i32;
     let img_h = gray.height() as i32;
     let mut lines_out: Vec<ReadLineOut> = Vec::with_capacity(regions.len());
 
     for reg in &regions {
+        if reg.score < 0.65 {
+            continue;
+        }
         let (sx, sy) = if reg.is_vertical {
             (1.12, 1.04)
         } else {
@@ -305,13 +375,23 @@ pub fn cmd_read(args: &[String]) -> Result<(), String> {
         apply_jp_heuristics(&mut batch_preds);
 
         let mut raw_text = String::with_capacity(batch_preds.len() * 3);
+        let mut sum_cos = 0.0f32;
+        let mut n_top = 0usize;
         for preds in &batch_preds {
             if let Some(top) = preds.first() {
                 raw_text.push_str(&top.ch);
+                sum_cos += top.score;
+                n_top += 1;
             }
         }
         let text = clamp_repeated_punct(&raw_text);
-        if !text.is_empty() {
+        let n_chars = text.chars().count();
+        let mean_cos = if n_top > 0 {
+            sum_cos / n_top as f32
+        } else {
+            0.0
+        };
+        if !text.is_empty() && !(n_chars <= 3 && mean_cos < 0.52) {
             lines_out.push(ReadLineOut {
                 text,
                 bbox: reg.bbox_xyxy,
@@ -325,10 +405,10 @@ pub fn cmd_read(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if let Some(ref out_path) = overlay_path {
+    if let (Some(ref out_path), Some(ref mut rgb)) = (&overlay_path, &mut overlay_rgb) {
         let pink = Rgb([0xe0, 0x67, 0x9a]);
-        for reg in &regions {
-            draw_rect_thick(&mut rgb, reg.bbox_xyxy, pink, 2);
+        for line in &lines_out {
+            draw_rect_thick(rgb, line.bbox, pink, 2);
         }
         rgb.save(out_path)
             .map_err(|e| format!("Failed to save overlay {}: {e}", out_path.display()))?;

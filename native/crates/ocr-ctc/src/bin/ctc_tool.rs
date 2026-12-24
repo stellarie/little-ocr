@@ -1,0 +1,479 @@
+use ocr_ctc::train::train_ctc;
+use ocr_ctc::{CerStats, CtcConfig, CtcRuntime, LctcFile, LineRenderer, TrainConfig};
+use ocr_formats::Q8PackFile;
+use ocr_render::{BackgroundBank, FontBank};
+use serde::Deserialize;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[cfg(windows)]
+fn peak_rss_mb() -> f64 {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        PageFaultCount: u32,
+        PeakWorkingSetSize: usize,
+        WorkingSetSize: usize,
+        QuotaPeakPagedPoolUsage: usize,
+        QuotaPagedPoolUsage: usize,
+        QuotaPeakNonPagedPoolUsage: usize,
+        QuotaNonPagedPoolUsage: usize,
+        PagefileUsage: usize,
+        PeakPagefileUsage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+        pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            pmc.PeakWorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn peak_rss_mb() -> f64 {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+                    return kb / 1024.0;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+}
+
+fn get_arg(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn cmd_info(args: &[String]) -> Result<(), String> {
+    let model_path = get_arg(args, "--model").ok_or("missing --model <path.lctc>")?;
+    let f = LctcFile::load(&model_path)?;
+    let model = f.to_fp32_model()?;
+    let bytes = fs::metadata(&model_path).map_err(|e| e.to_string())?.len();
+    println!(
+        "model={model_path} quantized={} bytes={bytes} ({:.2} MiB) encoder_params={} blank_bias={:.3}",
+        f.quantized,
+        bytes as f64 / (1024.0 * 1024.0),
+        model.encoder_param_count(),
+        f.blank_bias
+    );
+    println!("config={:?}", f.config);
+    Ok(())
+}
+
+fn cmd_train(args: &[String]) -> Result<(), String> {
+    let root = repo_root();
+    let pack_path = get_arg(args, "--pack")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("runs/v5_vk_r1/pack.q8pack"));
+    let out_dir = get_arg(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("runs/v6_ctc_r1"));
+    let fonts_dir = get_arg(args, "--fonts")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("data/fonts"));
+    let bgs_dir = get_arg(args, "--bgs")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("runs/steam_vn_corpus/backgrounds"));
+
+    let mut tcfg = TrainConfig::default();
+    if let Some(v) = get_arg(args, "--steps") {
+        tcfg.steps = v.parse().map_err(|e| format!("bad --steps: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--batch-size") {
+        tcfg.batch_size = v.parse().map_err(|e| format!("bad --batch-size: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--lr") {
+        tcfg.lr = v.parse().map_err(|e| format!("bad --lr: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--min-lr") {
+        tcfg.min_lr = v.parse().map_err(|e| format!("bad --min-lr: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--seed") {
+        tcfg.seed = v.parse().map_err(|e| format!("bad --seed: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--log-every") {
+        tcfg.log_every = v.parse().map_err(|e| format!("bad --log-every: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--eval-every") {
+        tcfg.eval_every = v.parse().map_err(|e| format!("bad --eval-every: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--eval-samples") {
+        tcfg.eval_samples = v.parse().map_err(|e| format!("bad --eval-samples: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--max-len") {
+        tcfg.max_line_len = v.parse().map_err(|e| format!("bad --max-len: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--uniform-prob") {
+        tcfg.uniform_prob = v.parse().map_err(|e| format!("bad --uniform-prob: {e}"))?;
+    }
+    if args.iter().any(|a| a == "--no-bucket") {
+        tcfg.bucket_lengths = false;
+    }
+    if let Some(v) = get_arg(args, "--warmup") {
+        tcfg.warmup_steps = v.parse().map_err(|e| format!("bad --warmup: {e}"))?;
+    }
+
+    let pack = Q8PackFile::load(&pack_path).map_err(|e| e.to_string())?;
+    let fonts = FontBank::from_dir(&fonts_dir)?;
+    let bgs = BackgroundBank::from_dir(&bgs_dir, BackgroundBank::DEFAULT_MAX_BACKGROUNDS);
+    let renderer = LineRenderer::new(fonts, bgs, &pack);
+
+    let mut mcfg = CtcConfig::default();
+    mcfg.vocab_size = pack.n_prototypes;
+    mcfg.embed_dim = pack.embed_dim;
+    if let Some(v) = get_arg(args, "--cos-scale") {
+        mcfg.cos_scale = v.parse().map_err(|e| format!("bad --cos-scale: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--curriculum-clean") {
+        tcfg.curriculum_clean_steps = v.parse().map_err(|e| format!("bad --curriculum-clean: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--aux-weight") {
+        tcfg.aux_weight = v.parse().map_err(|e| format!("bad --aux-weight: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--aux-hold") {
+        tcfg.aux_hold_steps = v.parse().map_err(|e| format!("bad --aux-hold: {e}"))?;
+    }
+    if let Some(v) = get_arg(args, "--aux-decay") {
+        tcfg.aux_decay_steps = v.parse().map_err(|e| format!("bad --aux-decay: {e}"))?;
+    }
+
+    let init_model = if let Some(resume_path) = get_arg(args, "--resume") {
+        let f = LctcFile::load(&resume_path)?;
+        println!("[ctc-train] resuming from {resume_path}");
+        Some(f.to_fp32_model()?)
+    } else {
+        None
+    };
+
+    train_ctc(mcfg, &tcfg, &pack, &renderer, &out_dir, init_model)?;
+    println!(
+        "[ctc-train] done! Saved to {} | Peak RSS={:.1} MB",
+        out_dir.display(),
+        peak_rss_mb()
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct VnManifestEntry {
+    id: String,
+    category: String,
+    subtype: String,
+    image_path: String,
+    text: String,
+    orientation: String,
+    char_boxes: Vec<[f32; 4]>,
+}
+
+#[derive(Deserialize)]
+struct SteamGtEntry {
+    id: String,
+    crop_path: String,
+    lang: String,
+    text: String,
+}
+
+/// Crop the widest high-edge horizontal text band from a full VN dialogue-box crop.
+/// Returns `(gray_pixels, crop_w, crop_h)` if a clean horizontal text band is found.
+fn crop_main_text_band(gray: &image::GrayImage) -> Option<(Vec<u8>, usize, usize)> {
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w < 32 || h < 20 {
+        return None;
+    }
+    let raw = gray.as_raw();
+    // Row horizontal gradient energy to locate dialogue text rows.
+    let mut row_e = vec![0.0f32; h];
+    for y in 0..h {
+        let row = &raw[y * w..(y + 1) * w];
+        let mut s = 0.0f32;
+        for x in 1..w {
+            s += (row[x] as f32 - row[x - 1] as f32).abs();
+        }
+        row_e[y] = s / w as f32;
+    }
+    let mean = row_e.iter().sum::<f32>() / h as f32;
+    let var = row_e.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / h as f32;
+    let max_e = row_e.iter().copied().fold(0.0f32, f32::max);
+    let thr = (max_e * 0.35).max(mean + var.sqrt());
+
+    let mut bands: Vec<(usize, usize, f32)> = Vec::new();
+    let mut in_band = false;
+    let mut s = 0usize;
+    let mut last = 0usize;
+    for (y, &e) in row_e.iter().enumerate() {
+        if e > thr {
+            if !in_band {
+                in_band = true;
+                s = y;
+            }
+            last = y;
+        } else if in_band && y - last > 8 {
+            if last - s >= 12 {
+                let score: f32 = row_e[s..=last].iter().sum();
+                bands.push((s, last, score));
+            }
+            in_band = false;
+        }
+    }
+    if in_band && last - s >= 12 {
+        let score: f32 = row_e[s..=last].iter().sum();
+        bands.push((s, last, score));
+    }
+    let &(y0_raw, y1_raw, _) = bands.iter().max_by(|a, b| a.2.total_cmp(&b.2))?;
+    let pad_y = ((y1_raw - y0_raw) as f32 * 0.25).round().max(3.0) as usize;
+    let y0 = y0_raw.saturating_sub(pad_y);
+    let y1 = (y1_raw + pad_y).min(h - 1);
+
+    // Find horizontal active span within [y0..=y1].
+    let mut col_e = vec![0.0f32; w];
+    for y in y0..=y1 {
+        let row = &raw[y * w..(y + 1) * w];
+        for x in 1..w {
+            col_e[x] += (row[x] as f32 - row[x - 1] as f32).abs();
+        }
+    }
+    let band_h = (y1 - y0 + 1) as f32;
+    let col_max = col_e.iter().copied().fold(0.0f32, f32::max);
+    let cthr = (col_max * 0.08).max(band_h * 3.0);
+    let x0_raw = col_e.iter().position(|&e| e > cthr)?;
+    let x1_raw = col_e.iter().rposition(|&e| e > cthr)?;
+    let pad_x = (band_h * 0.35).round().max(4.0) as usize;
+    let x0 = x0_raw.saturating_sub(pad_x);
+    let x1 = (x1_raw + pad_x).min(w - 1);
+    let cw = x1 - x0 + 1;
+    let ch = y1 - y0 + 1;
+    if cw < 16 || ch < 12 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cw * ch);
+    for y in y0..=y1 {
+        let row = &raw[y * w + x0..=y * w + x1];
+        out.extend_from_slice(row);
+    }
+    Some((out, cw, ch))
+}
+
+fn percentile_ms(v: &mut [f64], pct: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((v.len() - 1) as f64 * pct).round() as usize;
+    v[idx.min(v.len() - 1)]
+}
+
+fn crop_whole_line(path: &Path, char_boxes: &[[f32; 4]]) -> Result<(Vec<u8>, usize, usize), String> {
+    let img = image::open(path).map_err(|e| e.to_string())?.to_luma8();
+    let (iw, ih) = (img.width() as usize, img.height() as usize);
+    if char_boxes.is_empty() {
+        return Ok((img.into_raw(), iw, ih));
+    }
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for b in char_boxes {
+        x0 = x0.min(b[0]);
+        y0 = y0.min(b[1]);
+        x1 = x1.max(b[2]);
+        y1 = y1.max(b[3]);
+    }
+    let lh = (y1 - y0).max(8.0);
+    let pad_y = (lh * 0.25).max(3.0);
+    let pad_x = (lh * 0.25).max(4.0);
+    let ix0 = (x0 - pad_x).floor().max(0.0) as usize;
+    let iy0 = (y0 - pad_y).floor().max(0.0) as usize;
+    let ix1 = (x1 + pad_x).ceil().min(iw as f32) as usize;
+    let iy1 = (y1 + pad_y).ceil().min(ih as f32) as usize;
+    let cw = ix1.saturating_sub(ix0).max(1);
+    let ch = iy1.saturating_sub(iy0).max(1);
+    let raw = img.as_raw();
+    let mut out = Vec::with_capacity(cw * ch);
+    for y in iy0..iy0 + ch {
+        out.extend_from_slice(&raw[y * iw + ix0..y * iw + ix0 + cw]);
+    }
+    Ok((out, cw, ch))
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let root = repo_root();
+    let model_path = get_arg(args, "--model")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("runs/v6_ctc_r1/model_q8.lctc"));
+    let pack_path = get_arg(args, "--pack")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("runs/v5_vk_r1/pack.q8pack"));
+
+    let model_bytes = fs::metadata(&model_path).map_err(|e| e.to_string())?.len();
+    let pack_bytes = fs::metadata(&pack_path).map_err(|e| e.to_string())?.len();
+
+    let rt = CtcRuntime::load(&model_path, &pack_path)?;
+    let rss_after_load = peak_rss_mb();
+    println!(
+        "[ctc-bench] model={} ({:.2} MiB) + pack={} ({:.2} MiB) = {:.2} MiB | RSS after load={:.1} MB",
+        model_path.display(),
+        model_bytes as f64 / (1024.0 * 1024.0),
+        pack_path.display(),
+        pack_bytes as f64 / (1024.0 * 1024.0),
+        (model_bytes + pack_bytes) as f64 / (1024.0 * 1024.0),
+        rss_after_load
+    );
+
+    // 1. vn_benchmark/manifest.json -> vn_scenes (whole-line union bbox ONLY, zero char splitting!)
+    let manifest_path = root.join("runs/vn_benchmark/manifest.json");
+    if manifest_path.is_file() {
+        let data = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+        let entries: Vec<VnManifestEntry> = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        let vn: Vec<&VnManifestEntry> = entries
+            .iter()
+            .filter(|e| e.category == "vn_scenes" && e.orientation == "horizontal")
+            .collect();
+
+        let mut overall = CerStats::default();
+        let mut by_sub: std::collections::BTreeMap<String, CerStats> = std::collections::BTreeMap::new();
+        let mut lats = Vec::with_capacity(vn.len());
+
+        for (idx, e) in vn.iter().enumerate() {
+            let img_path = root.join("runs/vn_benchmark").join(&e.image_path);
+            let (gray, w, h) = crop_whole_line(&img_path, &e.char_boxes)?;
+            let t0 = Instant::now();
+            let pred = rt.recognize_line_u8(&gray, w, h);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            lats.push(ms);
+            overall.record(&pred, &e.text);
+            by_sub.entry(e.subtype.clone()).or_default().record(&pred, &e.text);
+            if idx < 4 {
+                println!(
+                    "  [vn_scenes {}] gt=\"{}\" | pred=\"{}\" ({:.1} ms)",
+                    e.id, e.text, pred, ms
+                );
+            }
+        }
+        let mean_ms = lats.iter().sum::<f64>() / lats.len().max(1) as f64;
+        let p50_ms = percentile_ms(&mut lats, 0.50);
+        println!(
+            "[vn_scenes] lines={} chars={} CER={:.2}% LineExact={:.2}% mean={:.2}ms/line p50={:.2}ms/line",
+            overall.total_lines,
+            overall.total_ref_chars,
+            overall.cer_pct(),
+            overall.line_exact_pct(),
+            mean_ms,
+            p50_ms
+        );
+        for (sub, st) in by_sub {
+            println!(
+                "  - {sub}: lines={} CER={:.2}% LineExact={:.2}%",
+                st.total_lines,
+                st.cer_pct(),
+                st.line_exact_pct()
+            );
+        }
+    }
+
+    // 2. Real Steam VN screenshots (runs/steam_vn_corpus/gt_valid_cjk.json)
+    let steam_path = root.join("runs/steam_vn_corpus/gt_valid_cjk.json");
+    if steam_path.is_file() {
+        let data = fs::read_to_string(&steam_path).map_err(|e| e.to_string())?;
+        let entries: Vec<SteamGtEntry> = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        let mut stats = CerStats::default();
+        let mut stats_short = CerStats::default();
+        let mut lats = Vec::new();
+        let mut shown = 0usize;
+        for e in &entries {
+            if e.text.contains('\n') {
+                continue;
+            }
+            let img_path = root.join(&e.crop_path);
+            let Ok(img) = image::open(&img_path) else {
+                continue;
+            };
+            let gray = img.to_luma8();
+            let Some((band, w, h)) = crop_main_text_band(&gray) else {
+                continue;
+            };
+            let t0 = Instant::now();
+            let pred = rt.recognize_line_u8(&band, w, h);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            lats.push(ms);
+            let ref_clean: String = e.text.chars().filter(|c| !c.is_whitespace()).collect();
+            stats.record(&pred, &ref_clean);
+            if ref_clean.chars().count() <= 24 {
+                stats_short.record(&pred, &ref_clean);
+            }
+            if shown < 5 {
+                println!(
+                    "  [steam {} ({})] {}x{} gt=\"{}\" | pred=\"{}\" ({:.1} ms)",
+                    e.id, e.lang, w, h, ref_clean, pred, ms
+                );
+                shown += 1;
+            }
+        }
+        let mean_ms = lats.iter().sum::<f64>() / lats.len().max(1) as f64;
+        let p50_ms = percentile_ms(&mut lats, 0.50);
+        println!(
+            "[steam_vn_corpus (all single-line)] lines={} chars={} CER={:.2}% LineExact={:.2}% mean={:.2}ms/line p50={:.2}ms/line",
+            stats.total_lines,
+            stats.total_ref_chars,
+            stats.cer_pct(),
+            stats.line_exact_pct(),
+            mean_ms,
+            p50_ms
+        );
+        println!(
+            "[steam_vn_corpus (len<=24 single-line)] lines={} chars={} CER={:.2}% LineExact={:.2}%",
+            stats_short.total_lines,
+            stats_short.total_ref_chars,
+            stats_short.cer_pct(),
+            stats_short.line_exact_pct()
+        );
+    }
+
+    println!("[ctc-bench] Peak RSS={:.1} MB", peak_rss_mb());
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    let res = match cmd {
+        "train" => cmd_train(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "info" => cmd_info(&args[2..]),
+        _ => {
+            println!("Usage:");
+            println!("  ctc-tool train [--pack P] [--out DIR] [--steps N] [--batch-size B] [--lr LR] [--resume M]");
+            println!("  ctc-tool bench [--model M.lctc] [--pack P.q8pack]");
+            println!("  ctc-tool info  --model M.lctc");
+            Ok(())
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}

@@ -1337,7 +1337,7 @@ impl DetSceneGenerator {
         out_stride: usize,
     ) -> Result<Self, String> {
         let fonts = FontBank::from_dir(fonts_dir)?;
-        let backgrounds = BackgroundBank::from_dir(bg_dir, 512);
+        let backgrounds = BackgroundBank::from_dir(bg_dir, 1024);
         Ok(Self {
             fonts: Arc::new(fonts),
             backgrounds: Arc::new(backgrounds),
@@ -1359,14 +1359,15 @@ impl DetSceneGenerator {
         let mut target = vec![0.0f32; 4 * ohw];
 
         let mode: f32 = rng.gen();
-        if mode < 0.10 {
-            // Hard negative: VN background or UI panel with NO text
+        if mode < 0.35 {
+            // 35% pure hard-negative scenes: raw anime backgrounds / UI chrome with ZERO text
+            // (target mask=0, kern=0) to eliminate false positives on anime hair, clothes, and UI.
             self.fill_background(&mut rgb, rng, true);
-            if rng.gen_bool(0.6) {
+            if rng.gen_bool(0.45) {
                 self.draw_vn_panel_chrome(&mut rgb, rng);
             }
-        } else if mode < 0.40 {
-            // Tilted horizontal lines (±15°) — primary target for det_v4!
+        } else if mode < 0.55 {
+            // 20% tilted horizontal lines (±15°)
             let prefer_vn = rng.gen_bool(0.55);
             self.fill_background(&mut rgb, rng, prefer_vn);
             let n_lines = rng.gen_range(1..=3);
@@ -1391,8 +1392,8 @@ impl DetSceneGenerator {
                     rng,
                 );
             }
-        } else if mode < 0.65 {
-            // Translucent VN dialogue box + UI chrome + optional furigana
+        } else if mode < 0.78 {
+            // 23% translucent VN dialogue box + UI chrome + optional furigana
             self.fill_background(&mut rgb, rng, true);
             let (py0, py1) = self.draw_vn_panel_chrome(&mut rgb, rng);
             let panel_h = (py1 - py0).max(40) as f32;
@@ -1418,8 +1419,8 @@ impl DetSceneGenerator {
                     self.draw_unlabeled_furigana(&mut rgb, cx, cy - font_px * 0.72, font_px * 0.38, rng);
                 }
             }
-        } else if mode < 0.85 {
-            // Vertical tategaki (preserve vertical accuracy)
+        } else if mode < 0.90 {
+            // 12% vertical tategaki (preserve vertical accuracy)
             let prefer_vn = rng.gen_bool(0.4);
             self.fill_background(&mut rgb, rng, prefer_vn);
             let n_cols = rng.gen_range(1..=3);

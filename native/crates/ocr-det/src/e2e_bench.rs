@@ -207,6 +207,51 @@ fn rotate_gray_bilinear(src: &GrayImage, angle_deg: f32, fill: u8) -> GrayImage 
     out
 }
 
+/// Compute an adaptive Otsu threshold on a 0..=255 deviation map.
+fn otsu_threshold_f32(values: &[f32]) -> f32 {
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    for &v in values {
+        let bin = v.round().clamp(0.0, 255.0) as usize;
+        hist[bin] += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 16.0;
+    }
+    let total_f = total as f64;
+    let mut sum_all = 0.0f64;
+    for (i, &c) in hist.iter().enumerate() {
+        sum_all += (i as f64) * (c as f64);
+    }
+
+    let mut sum_b = 0.0f64;
+    let mut w_b = 0.0f64;
+    let mut best_var = -1.0f64;
+    let mut best_t = 16usize;
+
+    for (t, &c) in hist.iter().enumerate() {
+        w_b += c as f64;
+        if w_b <= 0.0 {
+            continue;
+        }
+        let w_f = total_f - w_b;
+        if w_f <= 0.0 {
+            break;
+        }
+        sum_b += (t as f64) * (c as f64);
+        let m_b = sum_b / w_b;
+        let m_f = (sum_all - sum_b) / w_f;
+        let diff = m_b - m_f;
+        let var_between = w_b * w_f * diff * diff;
+        if var_between > best_var {
+            best_var = var_between;
+            best_t = t;
+        }
+    }
+    best_t as f32
+}
+
 /// Segment a single deskewed line crop into 32x32 u8 character cells using adaptive ink projection.
 pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u8; 1024]> {
     let w = crop.width() as usize;
@@ -217,7 +262,7 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
     let bg = border_median_u8(crop) as f32;
     let raw = crop.as_raw();
 
-    // Compute ink map as absolute deviation from border background
+    // 1. Compute ink deviation map from border background (handles both dark-on-light and light-on-dark)
     let mut ink = vec![0.0f32; w * h];
     let mut max_dev = 0.0f32;
     for i in 0..(w * h) {
@@ -230,10 +275,11 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
     if max_dev < 18.0 {
         return Vec::new();
     }
-    let thresh = (max_dev * 0.25).max(16.0);
+    let otsu_t = otsu_threshold_f32(&ink);
+    let thresh = otsu_t.clamp(16.0, (max_dev * 0.65).max(16.0));
 
     let (major_len, minor_len) = if is_vertical { (h, w) } else { (w, h) };
-    // Tighten minor-axis bounds to actual ink span so tilted/padded crops have accurate est_pitch
+    // Tighten minor-axis bounds to actual ink span so tilted/padded crops have accurate em pitch
     let mut minor_proj = vec![0.0f32; minor_len];
     for n in 0..minor_len {
         let mut s = 0.0f32;
@@ -260,6 +306,7 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
         .max(m_lo + 1);
     let tight_minor = (m_hi - m_lo).max(4);
 
+    // 2. Extract ink projection along the reading axis
     let mut proj = vec![0.0f32; major_len];
     for m in 0..major_len {
         let mut s = 0.0f32;
@@ -280,7 +327,7 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
     if max_proj <= 0.0 {
         return Vec::new();
     }
-    let cut_thresh = max_proj * 0.06;
+    let cut_thresh = max_proj * 0.05;
 
     // Extract raw ink runs along major axis
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -304,19 +351,40 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
         return Vec::new();
     }
 
-    // Estimate nominal char pitch from tightened minor axis thickness
-    let est_pitch = (tight_minor as f32 * 0.98).max(6.0);
+    // 3. Estimate nominal character pitch `em` from the line's ink thickness
+    let em = (tight_minor as f32).max(6.0);
 
-    // Split wide merged runs at local projection minima
-    let mut final_runs: Vec<(usize, usize)> = Vec::new();
+    // 4. Merge adjacent narrow radical fragments (e.g. left/right radicals like 氵+毎 or 亻+尔)
+    //    so split kanji stay together before splitting wide touching blobs.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
     for (r0, r1) in runs {
+        if let Some(last) = merged.last_mut() {
+            let last_w = (last.1 - last.0) as f32;
+            let cur_w = (r1 - r0) as f32;
+            let gap = r0.saturating_sub(last.1) as f32;
+            let combined = (r1 - last.0) as f32;
+            if (last_w < 0.65 * em || cur_w < 0.65 * em)
+                && gap <= 0.30 * em
+                && combined <= 1.25 * em
+            {
+                last.1 = r1;
+                continue;
+            }
+        }
+        merged.push((r0, r1));
+    }
+
+    // 5. Split wide touching blobs (span_w > 1.45 * em) into k = round(span_w / em) pieces
+    //    at the lowest ink-projection valley near each expected em boundary.
+    let mut final_runs: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    for (r0, r1) in merged {
         let span = r1 - r0;
-        if (span as f32) > est_pitch * 1.45 {
-            let n_parts = ((span as f32 / est_pitch).round() as usize).max(2);
+        if (span as f32) > 1.45 * em {
+            let k = ((span as f32 / em).round() as usize).max(2);
             let mut prev = r0;
-            for p in 1..n_parts {
-                let ideal = r0 + (span * p) / n_parts;
-                let win = ((est_pitch * 0.32) as usize).max(2);
+            for p in 1..k {
+                let ideal = r0 + (span * p) / k;
+                let win = ((em * 0.32) as usize).max(2);
                 let lo = ideal.saturating_sub(win).max(prev + 2);
                 let hi = (ideal + win).min(r1.saturating_sub(2));
                 if lo < hi {
@@ -342,31 +410,12 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
         }
     }
 
-    // Merge tiny split fragments (e.g. left/right radicals of kanji) that are close together
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (r0, r1) in final_runs {
-        if let Some(last) = merged.last_mut() {
-            let last_w = last.1 - last.0;
-            let cur_w = r1 - r0;
-            let gap = r0.saturating_sub(last.1);
-            let combined = r1 - last.0;
-            if (last_w as f32) < est_pitch * 0.42
-                && (cur_w as f32) < est_pitch * 0.65
-                && (gap as f32) <= est_pitch * 0.18
-                && (combined as f32) <= est_pitch * 1.15
-            {
-                last.1 = r1;
-                continue;
-            }
-        }
-        merged.push((r0, r1));
-    }
-
-    let side = ((tight_minor as f32) * (32.0 / 26.0)).round().max(8.0) as u32;
+    // 6. Frame each cell cleanly with em_side so ocr-infer sees crisp centered 32x32 glyphs.
+    let em_side = ((tight_minor as f32) * (32.0 / 26.0)).round().max(8.0) as u32;
     let bg_u8 = bg.round().clamp(0.0, 255.0) as u8;
-    let mut cells = Vec::with_capacity(merged.len());
+    let mut cells = Vec::with_capacity(final_runs.len());
 
-    for (r0, r1) in merged {
+    for (r0, r1) in final_runs {
         let span = r1 - r0;
         if span < 2 {
             continue;
@@ -392,7 +441,7 @@ pub fn segment_line_crop_to_cells(crop: &GrayImage, is_vertical: bool) -> Vec<[u
         };
         let cw = sub.width();
         let ch = sub.height();
-        let canvas_side = side.max(cw).max(ch);
+        let canvas_side = em_side.max(cw).max(ch);
         let mut canvas = GrayImage::from_pixel(canvas_side, canvas_side, image::Luma([bg_u8]));
         let px = ((canvas_side - cw) / 2) as i64;
         let py = ((canvas_side - ch) / 2) as i64;
