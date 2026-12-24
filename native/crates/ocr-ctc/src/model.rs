@@ -746,6 +746,36 @@ impl CtcModel {
         aux_weight: f32,
         grads: &mut CtcModel,
     ) -> (f32, f32, usize) {
+        self.forward_backward_with_protos(
+            input,
+            b,
+            w,
+            valid_t,
+            targets,
+            protos,
+            proto_vk_slot,
+            aux_frames,
+            aux_weight,
+            grads,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_with_protos(
+        &self,
+        input: &[f32],
+        b: usize,
+        w: usize,
+        valid_t: &[usize],
+        targets: &[Vec<usize>],
+        protos: &[f32],
+        proto_vk_slot: Option<usize>,
+        aux_frames: Option<&[Vec<usize>]>,
+        aux_weight: f32,
+        grads: &mut CtcModel,
+        proto_grad: Option<&mut [f32]>,
+    ) -> (f32, f32, usize) {
         let t0 = Instant::now();
         let (z, cache) = self.forward_encoder(input, b, w, valid_t);
         let t1 = Instant::now();
@@ -868,7 +898,22 @@ impl CtcModel {
         }
 
         let t4 = Instant::now();
-        // dz += dlogits_v @ protos (frozen protos -> no dw_proto!)
+        if let Some(dp) = proto_grad {
+            assert_eq!(dp.len(), v * d);
+            let on_gpu = proto_vk_slot.is_some()
+                && ocr_ffi::VkGemm::global()
+                    .is_some_and(|vk| vk.matmul_tn(&dlogits_v, &z, dp, v, d, bt).is_ok());
+            if !on_gpu {
+                dp.fill(0.0);
+                matmul_tn_add(&dlogits_v, &z, dp, v, d, bt);
+            }
+            for (g, p) in dp.chunks_exact_mut(d).zip(protos.chunks_exact(d)) {
+                let radial = dot_f32(g, p);
+                for (x, &u) in g.iter_mut().zip(p) {
+                    *x -= radial * u;
+                }
+            }
+        }
         let mut dz_v = vec![0.0; bt * d];
         matmul_nn_cached(&dlogits_v, protos, proto_vk_slot, &mut dz_v, bt, d, v);
         for i in 0..bt * d {

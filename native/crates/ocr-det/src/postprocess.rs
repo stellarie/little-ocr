@@ -640,6 +640,102 @@ pub fn tighten_box_vertical(
     }
 }
 
+/// Select the dialogue block.
+pub fn select_dialogue_regions(
+    regions: &[DetectedLineRegion],
+    img_w: i32,
+    img_h: i32,
+) -> Vec<DetectedLineRegion> {
+    let w = img_w as f32;
+    let h = img_h as f32;
+    let cropped = w > 3.0 * h;
+    let in_band = |r: &DetectedLineRegion| {
+        let [l, t, right, b] = r.bbox_xyxy.map(|v| v as f32);
+        let y = (t + b) * 0.5;
+        !r.is_vertical
+            && b > t
+            && right > l
+            && y >= h * if cropped { 0.10 } else { 0.60 }
+            && y <= h * 0.95
+    };
+    let anchor = regions
+        .iter()
+        .filter(|r| {
+            let [l, t, right, b] = r.bbox_xyxy.map(|v| v as f32);
+            in_band(r) && l < w * 0.70 && right - l >= 2.0 * (b - t)
+        })
+        .max_by_key(|r| r.bbox_xyxy[2].abs_diff(r.bbox_xyxy[0]));
+    let Some(anchor) = anchor else {
+        return regions.to_vec();
+    };
+    let [x0, y0, x1, y1] = anchor.bbox_xyxy.map(|v| v as f32);
+    let height = y1 - y0;
+    let upper_rows = regions.iter().filter(|r| {
+        let [l, t, right, b] = r.bbox_xyxy.map(|v| v as f32);
+        !r.is_vertical
+            && (t + b) * 0.5 < 0.60 * h
+            && (l - x0).abs() <= 2.5 * height
+            && right - l >= 6.0 * height
+            && (0.75..=1.33).contains(&((b - t) / height))
+    });
+    if !cropped && upper_rows.take(2).count() == 2 {
+        return regions.to_vec();
+    }
+    let mut block: Vec<_> = regions
+        .iter()
+        .filter(|r| {
+            let [l, t, right, b] = r.bbox_xyxy.map(|v| v as f32);
+            let dy = (t + b - y0 - y1) / (2.0 * height);
+            let same_row = dy.abs() < 0.5;
+            let aligned =
+                (l - x0).abs() <= 2.5 * height || (l + right - x0 - x1).abs() <= 3.0 * height;
+            let fragment = same_row && l <= x1 + 2.0 * height && right >= x0 - 2.0 * height;
+            let short_lead =
+                (l - x0).abs() < 0.25 * height && right - l <= 3.0 * height && dy >= -1.65;
+            let speaker =
+                !short_lead && dy < -0.5 && right - l < (6.0 * height).min(0.6 * (x1 - x0));
+            in_band(r)
+                && (0.55..=1.75).contains(&((b - t) / height))
+                && dy.abs() <= 3.5
+                && (aligned || fragment)
+                && !speaker
+        })
+        .cloned()
+        .collect();
+    sort_reading_order(&mut block);
+    block
+}
+
+/// Split gaps between rows.
+pub fn unclip_box_adaptive(
+    line: &DetectedLineRegion,
+    neighbors: &[DetectedLineRegion],
+    img_w: i32,
+    img_h: i32,
+) -> [i32; 4] {
+    if line.is_vertical {
+        return unclip_box(line.bbox_xyxy, 1.12, 1.04, img_w, img_h);
+    }
+    let [x0, mut top, x1, mut bottom] = unclip_box(line.bbox_xyxy, 1.04, 1.40, img_w, img_h);
+    let [_, y0, _, y1] = line.bbox_xyxy;
+    for other in neighbors {
+        let [l, t, r, b] = other.bbox_xyxy;
+        if l >= x1 || r <= x0 || t >= b {
+            continue;
+        }
+        if b <= y0 {
+            top = top.max(b.midpoint(y0));
+        } else if t >= y1 {
+            bottom = bottom.min(t.midpoint(y1));
+        } else if t < y0 && b < y1 && b <= y0.midpoint(y1) {
+            top = top.max(b);
+        } else if b > y1 && t > y0 && t > y0.midpoint(y1) {
+            bottom = bottom.min(t);
+        }
+    }
+    [x0, top, x1, bottom]
+}
+
 /// Center-anchored box expansion/contraction clamped to `[0, img_w] x [0, img_h]`
 /// (ported from GLM-OCR `layout_postprocess_utils.py`).
 pub fn unclip_box(b: [i32; 4], w_ratio: f32, h_ratio: f32, img_w: i32, img_h: i32) -> [i32; 4] {

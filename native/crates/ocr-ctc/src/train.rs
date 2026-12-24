@@ -4,10 +4,11 @@ use crate::config::CtcConfig;
 use crate::ctc::CerStats;
 use crate::format::save_lctc;
 use crate::line_render::LineRenderer;
-use crate::model::CtcModel;
+use crate::model::{CtcModel, GradRef, ParamRef};
+use crate::ops::dot_f32;
 use half::f16;
 use ocr_ffi::VkGemm;
-use ocr_formats::{Q8PackFile, BLOCK_Q8};
+use ocr_formats::{quantize_q8_matrix, Q8PackFile, BLOCK_Q8};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -21,6 +22,12 @@ pub struct TrainConfig {
     pub min_line_len: usize,
     pub max_line_len: usize,
     pub lr: f32,
+    #[serde(default)]
+    pub train_protos: bool,
+    #[serde(default)]
+    pub proto_lr: Option<f32>,
+    #[serde(default)]
+    pub corpus: Option<String>,
     pub min_lr: f32,
     pub warmup_steps: usize,
     pub weight_decay: f32,
@@ -60,6 +67,9 @@ impl Default for TrainConfig {
             min_line_len: 3,
             max_line_len: 32,
             lr: 2.5e-3,
+            train_protos: false,
+            proto_lr: None,
+            corpus: None,
             min_lr: 1.0e-4,
             warmup_steps: 100,
             weight_decay: 0.01,
@@ -67,7 +77,7 @@ impl Default for TrainConfig {
             seed: 2026,
             log_every: 50,
             eval_every: 500,
-            eval_samples: 48,
+            eval_samples: 96,
             vn_heavy: true,
             curriculum_clean_steps: 0,
             aux_weight: 1.0,
@@ -117,6 +127,10 @@ pub struct AdamWState {
 impl AdamWState {
     pub fn new(model: &mut CtcModel) -> Self {
         let params = model.params_mut();
+        Self::for_params(&params)
+    }
+
+    fn for_params(params: &[ParamRef<'_>]) -> Self {
         let m = params.iter().map(|p| vec![0.0; p.data.len()]).collect();
         let v = params.iter().map(|p| vec![0.0; p.data.len()]).collect();
         Self {
@@ -137,13 +151,28 @@ impl AdamWState {
         weight_decay: f32,
         grad_clip: f32,
     ) -> f32 {
-        let mut params = model.params_mut();
-        let mut g_refs = grads.grads_mut();
+        self.step_params(
+            &mut model.params_mut(),
+            &grads.grads_mut(),
+            lr,
+            weight_decay,
+            grad_clip,
+        )
+    }
+
+    fn step_params(
+        &mut self,
+        params: &mut [ParamRef<'_>],
+        g_refs: &[GradRef<'_>],
+        lr: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+    ) -> f32 {
         assert_eq!(params.len(), g_refs.len());
 
         // Global L2 gradient norm clip.
         let mut sq = 0.0f64;
-        for g in &g_refs {
+        for g in g_refs {
             for &x in g.data.iter() {
                 sq += (x as f64) * (x as f64);
             }
@@ -164,7 +193,7 @@ impl AdamWState {
 
         for idx in 0..params.len() {
             let p = &mut params[idx];
-            let g = &mut g_refs[idx];
+            let g = &g_refs[idx];
             let m = &mut self.m[idx];
             let v = &mut self.v[idx];
             let wd = if p.decay { weight_decay } else { 0.0 };
@@ -183,6 +212,45 @@ impl AdamWState {
         }
         gnorm
     }
+}
+
+fn proto_param(data: &mut [f32]) -> ParamRef<'_> {
+    ParamRef {
+        name: "prototypes",
+        data,
+        decay: true,
+    }
+}
+
+fn normalize_rows(protos: &mut [f32], dim: usize) -> Result<(), String> {
+    for row in protos.chunks_exact_mut(dim) {
+        let norm = dot_f32(row, row).sqrt();
+        if !norm.is_finite() || norm < 1e-6 {
+            return Err("invalid prototype norm".into());
+        }
+        for x in row {
+            *x /= norm;
+        }
+    }
+    Ok(())
+}
+
+fn save_checkpoint(
+    model: &CtcModel,
+    dir: &Path,
+    pack: &Q8PackFile,
+    trained: Option<&[f32]>,
+) -> Result<(), String> {
+    save_lctc(model, dir.join("model_fp32.lctc"), false)?;
+    save_lctc(model, dir.join("model_q8.lctc"), true)?;
+    if let Some(protos) = trained {
+        let mut updated = pack.clone();
+        (updated.wq, updated.ws) = quantize_q8_matrix(protos, pack.n_prototypes, pack.embed_dim);
+        updated
+            .save(dir.join("pack_q8.q8pack"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn cosine_lr(step: usize, cfg: &TrainConfig) -> f32 {
@@ -207,8 +275,24 @@ pub fn train_ctc(
     let out_dir = out_dir.as_ref();
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
-    let protos = load_proto_fp32(pack);
-    let proto_vk_slot = if let Some(vk) = VkGemm::global() {
+    let cfg = init_model.as_ref().map_or(&model_cfg, |m| &m.cfg);
+    if cfg.vocab_size != pack.n_prototypes || cfg.embed_dim != pack.embed_dim {
+        return Err("model and prototype pack dimensions differ".into());
+    }
+    let proto_lr = train_cfg.proto_lr.unwrap_or(0.25 * train_cfg.lr);
+    if train_cfg.train_protos
+        && (![train_cfg.lr, proto_lr]
+            .iter()
+            .all(|x| x.is_finite() && *x > 0.0))
+    {
+        return Err("encoder and prototype learning rates must be positive and finite".into());
+    }
+    let mut protos = load_proto_fp32(pack);
+    let mut proto_state = train_cfg.train_protos.then(|| {
+        let grad = vec![0.0; protos.len()];
+        (AdamWState::for_params(&[proto_param(&mut protos)]), grad)
+    });
+    let mut proto_vk_slot = if let Some(vk) = VkGemm::global() {
         match vk.upload_cached(None, &protos) {
             Ok(slot) => {
                 println!(
@@ -236,6 +320,14 @@ pub fn train_ctc(
     let mut model = init_model.unwrap_or_else(|| CtcModel::new(model_cfg.clone(), train_cfg.seed));
     let mut grads = model.zero_grads();
     let mut opt = AdamWState::new(&mut model);
+    let validation = (train_cfg.eval_every > 0).then(|| {
+        renderer.validation_batch(
+            train_cfg.eval_samples,
+            train_cfg.min_line_len,
+            train_cfg.max_line_len,
+            train_cfg.vn_heavy,
+        )
+    });
 
     println!(
         "[ctc-train] encoder_params={} vocab={} fonts={} (jp={} sc={} tc={}) bgs={} steps={} bs={} len={}..={} lr={:.2e}->{:.2e} uniform={:.2} bucket={}",
@@ -312,7 +404,7 @@ pub fn train_ctc(
         );
 
         grads.zero_all();
-        let (loss, aux_loss, valid) = model.forward_backward_step_aux(
+        let (loss, aux_loss, valid) = model.forward_backward_with_protos(
             &batch.input,
             batch.batch_size,
             batch.width,
@@ -320,9 +412,14 @@ pub fn train_ctc(
             &batch.targets,
             &protos,
             proto_vk_slot,
-            if aux_w > 0.0 { Some(&batch.char_frames) } else { None },
+            if aux_w > 0.0 {
+                Some(&batch.char_frames)
+            } else {
+                None
+            },
             aux_w,
             &mut grads,
+            proto_state.as_mut().map(|(_, grad)| grad.as_mut_slice()),
         );
         if valid == 0 || !loss.is_finite() {
             println!("[ctc-train] step={step} skipped (valid={valid}, loss={loss})");
@@ -330,6 +427,29 @@ pub fn train_ctc(
         }
         let lr = cosine_lr(step, train_cfg);
         let gnorm = opt.step(&mut model, &mut grads, lr, train_cfg.weight_decay, train_cfg.grad_clip);
+        if let Some((adam, grad)) = &mut proto_state {
+            let norm = adam.step_params(
+                &mut [proto_param(&mut protos)],
+                &[GradRef { data: grad }],
+                proto_lr * (lr / train_cfg.lr),
+                train_cfg.weight_decay,
+                train_cfg.grad_clip,
+            );
+            if !norm.is_finite() {
+                return Err(format!(
+                    "non-finite prototype gradient at step {}",
+                    step + 1
+                ));
+            }
+            normalize_rows(&mut protos, pack.embed_dim)?;
+            if let Some(slot) = proto_vk_slot {
+                let vk = VkGemm::global().ok_or("missing Vulkan cache")?;
+                if let Err(rc) = vk.upload_cached(Some(slot), &protos) {
+                    eprintln!("Vulkan refresh failed ({rc}), switching to CPU");
+                    proto_vk_slot = None;
+                }
+            }
+        }
 
         loss_acc += loss as f64;
         aux_acc += aux_loss as f64;
@@ -364,14 +484,7 @@ pub fn train_ctc(
         }
 
         if train_cfg.eval_every > 0 && ((step + 1) % train_cfg.eval_every == 0 || step + 1 == train_cfg.steps) {
-            let eval_batch = renderer.render_batch_ex(
-                train_cfg.eval_samples,
-                train_cfg.min_line_len,
-                train_cfg.max_line_len,
-                0xDEAD_BEEF_u64.wrapping_add(step as u64),
-                train_cfg.vn_heavy,
-                0.0,
-            );
+            let eval_batch = validation.as_ref().expect("validation enabled");
             let mut stats = CerStats::default();
             for bi in 0..eval_batch.batch_size {
                 let sz = 32 * eval_batch.width;
@@ -396,16 +509,48 @@ pub fn train_ctc(
             log_buf.push_str(&eline);
             log_buf.push('\n');
             let _ = fs::write(out_dir.join("train_log.txt"), &log_buf);
-            // Save checkpoint periodically.
-            save_lctc(&model, out_dir.join("model_fp32.lctc"), false)?;
-            save_lctc(&model, out_dir.join("model_q8.lctc"), true)?;
+            if step + 1 < train_cfg.steps {
+                save_checkpoint(
+                    &model,
+                    out_dir,
+                    pack,
+                    train_cfg.train_protos.then_some(&protos),
+                )?;
+            }
         }
     }
 
     fs::write(out_dir.join("train_log.txt"), log_buf).map_err(|e| e.to_string())?;
-    save_lctc(&model, out_dir.join("model_fp32.lctc"), false)?;
-    save_lctc(&model, out_dir.join("model_q8.lctc"), true)?;
+    save_checkpoint(&model, out_dir, pack, train_cfg.train_protos.then_some(&protos))?;
     let cfg_json = serde_json::to_string_pretty(train_cfg).map_err(|e| e.to_string())?;
     fs::write(out_dir.join("train_config.json"), cfg_json).map_err(|e| e.to_string())?;
     Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adam_updates_unit_prototypes() {
+        let mut p = [1.0, 0.0, 0.0, 1.0];
+        let mut grad = [0.0, 0.5, -0.5, 0.0];
+        let mut adam = AdamWState::for_params(&[proto_param(&mut p)]);
+        for _ in 0..3 {
+            adam.step_params(
+                &mut [proto_param(&mut p)],
+                &[GradRef { data: &mut grad }],
+                0.01,
+                0.01,
+                2.0,
+            );
+            normalize_rows(&mut p, 2).unwrap();
+            assert!(p[1] < 0.0 && p[2] > 0.0);
+            for row in p.chunks_exact(2) {
+                assert!((dot_f32(row, row) - 1.0).abs() < 1e-6);
+            }
+        }
+        assert!(normalize_rows(&mut [0.0; 2], 2).is_err());
+        assert!(normalize_rows(&mut [f32::NAN; 2], 2).is_err());
+    }
 }

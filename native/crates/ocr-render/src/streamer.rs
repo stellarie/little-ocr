@@ -265,6 +265,14 @@ impl BackgroundBank {
     /// When `dir` contains more than `max_images` files, evenly stride-samples across
     /// the sorted list so diverse Steam VN titles are preserved.
     pub fn from_dir(dir: impl AsRef<Path>, max_images: usize) -> Self {
+        Self::from_dir_filtered(dir, max_images, |_| true)
+    }
+
+    pub fn from_dir_filtered(
+        dir: impl AsRef<Path>,
+        max_images: usize,
+        include: impl Fn(&Path) -> bool,
+    ) -> Self {
         if max_images == 0 {
             return Self::default();
         }
@@ -283,6 +291,7 @@ impl BackgroundBank {
                         })
                         .unwrap_or(false)
             })
+            .filter(|path| include(path))
             .collect();
         paths.sort();
         if paths.len() > max_images {

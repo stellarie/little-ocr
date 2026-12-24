@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ocr-ctc = { path = "../ocr-ctc" }
 ocr-det = { path = "../ocr-det" }
 ocr-formats = { path = "../ocr-formats" }
 ocr-infer = { path = "../ocr-infer" }

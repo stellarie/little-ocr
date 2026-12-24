@@ -293,6 +293,54 @@ fn sc1_2_stitch_thresholds_on_both_axes() {
 }
 
 #[test]
+fn dialogue_ignores_speaker_and_ui_but_keeps_short_tail() {
+    let lines = [
+        [20, 40, 620, 72],
+        [144, 492, 244, 522],
+        [140, 540, 970, 570],
+        [155, 586, 210, 616],
+        [1000, 585, 1230, 608],
+    ]
+    .map(|b| make_region(b, 0.9));
+    assert_eq!(
+        ocr_det::select_dialogue_regions(&lines, 1280, 720),
+        lines[2..4]
+    );
+    for slice in [&lines[..1], &lines[3..4], &lines[..0]] {
+        assert_eq!(ocr_det::select_dialogue_regions(slice, 1280, 720), slice);
+    }
+}
+
+#[test]
+fn dialogue_preserves_full_page_and_short_reply() {
+    let page: Vec<_> = (2..=12)
+        .map(|i| make_region([100, 50 * i, 790, 50 * i + 30], 0.95))
+        .collect();
+    assert_eq!(ocr_det::select_dialogue_regions(&page, 1280, 720), page);
+    let short = [[120, 485, 240, 515], [132, 530, 177, 560]].map(|b| make_region(b, 0.9));
+    assert!(ocr_det::select_dialogue_regions(&short, 1280, 720).contains(&short[1]));
+    for right in [190, 230] {
+        let lead = [[140, 540, right, 570], [140, 586, 970, 616]].map(|b| make_region(b, 0.9));
+        assert_eq!(ocr_det::select_dialogue_regions(&lead, 1280, 720), lead);
+    }
+}
+
+#[test]
+fn adaptive_margin_respects_nearby_rows() {
+    let line = make_region([20, 40, 120, 60], 0.9);
+    let neighbors =
+        [[0, 10, 19, 38], [100, 62, 170, 82], [125, 60, 200, 80]].map(|b| make_region(b, 0.9));
+    assert_eq!(
+        ocr_det::unclip_box_adaptive(&line, &[], 200, 100),
+        [18, 36, 122, 64]
+    );
+    assert_eq!(
+        ocr_det::unclip_box_adaptive(&line, &neighbors, 200, 100),
+        [18, 39, 122, 61]
+    );
+}
+
+#[test]
 fn test_dedup_contained_boxes() {
     // Inner fragment box (lower score) contained in outer box -> dropped
     let outer = make_region([10, 10, 110, 50], 0.90);

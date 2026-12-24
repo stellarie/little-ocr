@@ -26,7 +26,7 @@ fn usage() {
     eprintln!(
         "little-ocr — native Rust trainer, benchmark & pack exporter\n\n\
          USAGE:\n\
-         \tlittle-ocr read <IMAGE> --det <PATH> --locr <PATH> --q8pack <PATH> [--context-adapter <PATH>] [--no-context-adapter] [--overlay <PATH>] [--json]\n\
+         \tlittle-ocr read <IMAGE> [--det <PATH>] [--lctc <PATH> | --locr <PATH>] [--q8pack <PATH>] [--dialogue-only | --all-boxes] [--context-adapter <PATH>] [--no-context-adapter] [--overlay <PATH>] [--json]\n\
          \tlittle-ocr train [OPTIONS]\n\
          \tlittle-ocr bench --locr <PATH> --q8pack <PATH> [--q8pack <PATH>...] [--manifest <PATH> | --dir <DIR>] [--sample <N>] [--seed <U64>]\n\
          \tlittle-ocr gen-mixed-bench [--out <DIR>] [--q8pack <PATH>] [--fonts <DIR>] [--bgs <DIR>] [--per-category <N>] [--seed <U64>]\n\

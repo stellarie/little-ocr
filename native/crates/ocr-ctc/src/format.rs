@@ -580,74 +580,78 @@ impl CtcRuntime {
             }
         };
 
+        let stem_len = (16 * w2 * c0).max(8 * t * c1).max(4 * t * c2).max(2 * t * h);
+        let mut a = vec![0.0; stem_len];
+        let mut b = vec![0.0; stem_len];
+
         // Stage 0
-        let mut s0_conv = vec![0.0; c0 * 16 * w2];
-        conv3x3_fwd(input, &self.conv0_w, &self.conv0_b, 1, 1, c0, 32, w, 2, 2, &mut s0_conv);
+        let s0_conv = &mut a[..c0 * 16 * w2];
+        conv3x3_fwd(input, &self.conv0_w, &self.conv0_b, 1, 1, c0, 32, w, 2, 2, s0_conv);
         let m0 = 16 * w2;
-        let mut s0_nhwc = vec![0.0; m0 * c0];
-        nchw_to_nhwc(&s0_conv, 1, c0, m0, &mut s0_nhwc);
-        let mut s0_norm = vec![0.0; m0 * c0];
+        let s0_nhwc = &mut b[..m0 * c0];
+        nchw_to_nhwc(s0_conv, 1, c0, m0, s0_nhwc);
+        let s0_norm = &mut a[..m0 * c0];
         let mut rstd = vec![0.0; m0.max(t)];
-        rmsnorm_fwd(&s0_nhwc, &self.norm0, m0, c0, eps, &mut s0_norm, &mut rstd[..m0]);
-        for v in &mut s0_norm {
+        rmsnorm_fwd(s0_nhwc, &self.norm0, m0, c0, eps, s0_norm, &mut rstd[..m0]);
+        for v in s0_norm.iter_mut() {
             *v = silu(*v);
         }
-        let mut s0_nchw = vec![0.0; m0 * c0];
-        nhwc_to_nchw(&s0_norm, 1, c0, m0, &mut s0_nchw);
+        let s0_nchw = &mut b[..m0 * c0];
+        nhwc_to_nchw(s0_norm, 1, c0, m0, s0_nchw);
 
         // Stage 1
-        let mut s1_dw = vec![0.0; c0 * 8 * t];
-        dwconv3x3_fwd(&s0_nchw, &self.dw1_w, &self.dw1_b, 1, c0, 16, w2, 2, 2, &mut s1_dw);
+        let s1_dw = &mut a[..c0 * 8 * t];
+        dwconv3x3_fwd(s0_nchw, &self.dw1_w, &self.dw1_b, 1, c0, 16, w2, 2, 2, s1_dw);
         let m1 = 8 * t;
-        let mut s1_dw_nhwc = vec![0.0; m1 * c0];
-        nchw_to_nhwc(&s1_dw, 1, c0, m1, &mut s1_dw_nhwc);
-        let mut s1_pw = vec![0.0; m1 * c1];
-        self.pw1_w.forward(&s1_dw_nhwc, m1, &mut s1_pw);
-        add_bias(&mut s1_pw, &self.pw1_b, m1, c1);
-        let mut s1_norm = vec![0.0; m1 * c1];
-        rmsnorm_fwd(&s1_pw, &self.norm1, m1, c1, eps, &mut s1_norm, &mut rstd[..m1]);
-        for v in &mut s1_norm {
+        let s1_dw_nhwc = &mut b[..m1 * c0];
+        nchw_to_nhwc(s1_dw, 1, c0, m1, s1_dw_nhwc);
+        let s1_pw = &mut a[..m1 * c1];
+        self.pw1_w.forward(s1_dw_nhwc, m1, s1_pw);
+        add_bias(s1_pw, &self.pw1_b, m1, c1);
+        let s1_norm = &mut b[..m1 * c1];
+        rmsnorm_fwd(s1_pw, &self.norm1, m1, c1, eps, s1_norm, &mut rstd[..m1]);
+        for v in s1_norm.iter_mut() {
             *v = silu(*v);
         }
-        let mut s1_nchw = vec![0.0; m1 * c1];
-        nhwc_to_nchw(&s1_norm, 1, c1, m1, &mut s1_nchw);
+        let s1_nchw = &mut a[..m1 * c1];
+        nhwc_to_nchw(s1_norm, 1, c1, m1, s1_nchw);
 
         // Stage 2
-        let mut s2_dw = vec![0.0; c1 * 4 * t];
-        dwconv3x3_fwd(&s1_nchw, &self.dw2_w, &self.dw2_b, 1, c1, 8, t, 2, 1, &mut s2_dw);
+        let s2_dw = &mut b[..c1 * 4 * t];
+        dwconv3x3_fwd(s1_nchw, &self.dw2_w, &self.dw2_b, 1, c1, 8, t, 2, 1, s2_dw);
         let m2 = 4 * t;
-        let mut s2_dw_nhwc = vec![0.0; m2 * c1];
-        nchw_to_nhwc(&s2_dw, 1, c1, m2, &mut s2_dw_nhwc);
-        let mut s2_pw = vec![0.0; m2 * c2];
-        self.pw2_w.forward(&s2_dw_nhwc, m2, &mut s2_pw);
-        add_bias(&mut s2_pw, &self.pw2_b, m2, c2);
-        let mut s2_norm = vec![0.0; m2 * c2];
-        rmsnorm_fwd(&s2_pw, &self.norm2, m2, c2, eps, &mut s2_norm, &mut rstd[..m2]);
-        for v in &mut s2_norm {
+        let s2_dw_nhwc = &mut a[..m2 * c1];
+        nchw_to_nhwc(s2_dw, 1, c1, m2, s2_dw_nhwc);
+        let s2_pw = &mut b[..m2 * c2];
+        self.pw2_w.forward(s2_dw_nhwc, m2, s2_pw);
+        add_bias(s2_pw, &self.pw2_b, m2, c2);
+        let s2_norm = &mut a[..m2 * c2];
+        rmsnorm_fwd(s2_pw, &self.norm2, m2, c2, eps, s2_norm, &mut rstd[..m2]);
+        for v in s2_norm.iter_mut() {
             *v = silu(*v);
         }
-        let mut s2_nchw = vec![0.0; m2 * c2];
-        nhwc_to_nchw(&s2_norm, 1, c2, m2, &mut s2_nchw);
+        let s2_nchw = &mut b[..m2 * c2];
+        nhwc_to_nchw(s2_norm, 1, c2, m2, s2_nchw);
 
         // Stage 3
-        let mut s3_dw = vec![0.0; c2 * 2 * t];
-        dwconv3x3_fwd(&s2_nchw, &self.dw3_w, &self.dw3_b, 1, c2, 4, t, 2, 1, &mut s3_dw);
+        let s3_dw = &mut a[..c2 * 2 * t];
+        dwconv3x3_fwd(s2_nchw, &self.dw3_w, &self.dw3_b, 1, c2, 4, t, 2, 1, s3_dw);
         let m3 = 2 * t;
-        let mut s3_dw_nhwc = vec![0.0; m3 * c2];
-        nchw_to_nhwc(&s3_dw, 1, c2, m3, &mut s3_dw_nhwc);
-        let mut s3_pw = vec![0.0; m3 * h];
-        self.pw3_w.forward(&s3_dw_nhwc, m3, &mut s3_pw);
-        add_bias(&mut s3_pw, &self.pw3_b, m3, h);
-        let mut s3_norm = vec![0.0; m3 * h];
-        rmsnorm_fwd(&s3_pw, &self.norm3, m3, h, eps, &mut s3_norm, &mut rstd[..m3]);
-        for v in &mut s3_norm {
+        let s3_dw_nhwc = &mut b[..m3 * c2];
+        nchw_to_nhwc(s3_dw, 1, c2, m3, s3_dw_nhwc);
+        let s3_pw = &mut a[..m3 * h];
+        self.pw3_w.forward(s3_dw_nhwc, m3, s3_pw);
+        add_bias(s3_pw, &self.pw3_b, m3, h);
+        let s3_norm = &mut b[..m3 * h];
+        rmsnorm_fwd(s3_pw, &self.norm3, m3, h, eps, s3_norm, &mut rstd[..m3]);
+        for v in s3_norm.iter_mut() {
             *v = silu(*v);
         }
 
         // Optional Stage 4 residual
         if let Some(pw4) = &self.pw4_w {
             let mut s3_nchw = vec![0.0; m3 * h];
-            nhwc_to_nchw(&s3_norm, 1, h, m3, &mut s3_nchw);
+            nhwc_to_nchw(s3_norm, 1, h, m3, &mut s3_nchw);
             let mut s4_dw = vec![0.0; m3 * h];
             dwconv3x3_fwd(&s3_nchw, &self.dw4_w, &self.dw4_b, 1, h, 2, t, 1, 1, &mut s4_dw);
             let mut s4_dw_nhwc = vec![0.0; m3 * h];
@@ -663,7 +667,8 @@ impl CtcRuntime {
         }
 
         let mut x = vec![0.0; t * h];
-        avgpool2x1_nhwc_fwd(&s3_norm, 1, t, h, &mut x);
+        avgpool2x1_nhwc_fwd(s3_norm, 1, t, h, &mut x);
+        drop((a, b));
 
         let n_heads = cfg.n_heads;
         let head_dim = cfg.head_dim();

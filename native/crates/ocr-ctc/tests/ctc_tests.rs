@@ -151,6 +151,46 @@ fn test_ctc_model_end_to_end_grad_check() {
     // Spot-check gradient on a few elements of EVERY parameter tensor.
     let eps = 1e-3f32;
     let n_groups = model.params_mut().len();
+    let mut dp = vec![0.0; protos.len()];
+    model.forward_backward_with_protos(
+        &input,
+        b,
+        w,
+        &valid_t,
+        &targets,
+        &protos,
+        None,
+        None,
+        0.0,
+        &mut model.zero_grads(),
+        Some(&mut dp),
+    );
+    for index in [0, 33, 70, 225] {
+        let loss = |delta| {
+            let mut p = protos.clone();
+            p[index] += delta;
+            let row = &mut p
+                .chunks_exact_mut(cfg.embed_dim)
+                .nth(index / cfg.embed_dim)
+                .unwrap();
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            row.iter_mut().for_each(|x| *x /= norm);
+            model
+                .forward_backward_step(
+                    &input,
+                    b,
+                    w,
+                    &valid_t,
+                    &targets,
+                    &p,
+                    None,
+                    &mut model.zero_grads(),
+                )
+                .0
+        };
+        let num = (loss(eps) - loss(-eps)) / (2.0 * eps);
+        assert!((dp[index] - num).abs() < 0.002, "{} vs {num}", dp[index]);
+    }
     let mut worst_rel = 0.0f32;
     let mut checked = 0usize;
     for gi in 0..n_groups {

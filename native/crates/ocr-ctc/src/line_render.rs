@@ -19,6 +19,70 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn r4_pack_dialogue_coverage() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let pack_path = root.join("runs/v5_vk_r1/pack.q8pack");
+        if !pack_path.is_file() || !root.join("data/fonts").is_dir() {
+            return;
+        }
+        let pack = Q8PackFile::load(pack_path).unwrap();
+        let fonts = FontBank::from_dir_limited(root.join("data/fonts"), 3, 100_000_000).unwrap();
+        let mut r = LineRenderer::new(fonts, BackgroundBank::default(), &pack);
+        assert_eq!(r.char_id('…'), Some(171));
+        assert_eq!(r.char_id('—'), Some(10001));
+        for ch in ['…', '—', '「', '」', '“', '”'] {
+            let id = r.char_id(ch).unwrap();
+            assert_eq!(pack.entries[id].ch, ch.to_string());
+        }
+        assert_eq!(r.char_id('３'), r.char_id('3'));
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut seen = HashSet::new();
+        for _ in 0..10000 {
+            let (ids, _) = r.sample_line_target(&mut rng, 24, 24, 0.0);
+            assert_eq!(ids.len(), 24);
+            seen.extend(ids);
+        }
+        let n = r
+            .all_kanji_ids
+            .iter()
+            .filter(|id| seen.contains(*id))
+            .count();
+        println!("Han coverage {n}/{}", r.all_kanji_ids.len());
+        assert!(n * 100 >= 95 * r.all_kanji_ids.len());
+        let counts = [
+            r.jp_sentences.len(),
+            r.sc_sentences.len(),
+            r.tc_sentences.len(),
+        ];
+        assert!(counts.iter().all(|&n| n >= 150));
+        assert_eq!(
+            r.add_corpus("jp\t駅で会おう\nsc\t这是哪里\ntc\t這是哪裡")
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            counts.map(|n| n + 1),
+            [
+                r.jp_sentences.len(),
+                r.sc_sentences.len(),
+                r.tc_sentences.len()
+            ]
+        );
+        assert!(r.add_corpus("   ").is_err());
+        let a = r.validation_batch(10, 8, 16, true);
+        let b = r.validation_batch(10, 8, 16, true);
+        assert_eq!(a.input, b.input);
+        assert_eq!(a.targets, b.targets);
+        assert!(a.texts.iter().any(|t| t.contains("……") && t.contains("——")));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LineBatch {
     /// Row-major NCHW `[batch, 1, 32, width]`, normalized to `[-1, 1]`.
@@ -139,6 +203,9 @@ pub struct LineRenderer {
     fonts: FontBank,
     backgrounds: BackgroundBank,
     id_to_char: Vec<char>,
+    char_to_id: HashMap<char, usize>,
+    digits: Vec<usize>,
+    rare_han: Vec<usize>,
     jp_hira: Vec<usize>,
     jp_kata: Vec<usize>,
     jp_punct: Vec<usize>,
@@ -159,6 +226,21 @@ pub struct LineRenderer {
     jp_sentences: Vec<Vec<usize>>,
     sc_sentences: Vec<Vec<usize>>,
     tc_sentences: Vec<Vec<usize>>,
+}
+
+fn sample_dialogue(pool: &[Vec<usize>], min: usize, max: usize, rng: &mut SmallRng) -> Vec<usize> {
+    let mut ids = Vec::with_capacity(max);
+    while ids.len() < min {
+        let line = &pool[rng.gen_range(0..pool.len())];
+        let n = line.len().min(max - ids.len());
+        let start = if ids.is_empty() {
+            rng.gen_range(0..=line.len() - n)
+        } else {
+            0
+        };
+        ids.extend_from_slice(&line[start..start + n]);
+    }
+    ids
 }
 
 impl LineRenderer {
@@ -225,17 +307,67 @@ impl LineRenderer {
             }
         }
 
-        let map_sentences = |list: &[&str]| -> Vec<Vec<usize>> {
-            list.iter()
-                .map(|s| {
-                    s.chars()
-                        .filter(|c| !c.is_control() && *c != ' ' && *c != '\u{3000}')
-                        .filter_map(|c| char_to_id.get(&c).copied())
-                        .collect::<Vec<usize>>()
-                })
-                .filter(|v| v.len() >= 3)
-                .collect()
+        let dialogue = |list: &[&str], places: &str, replies: &str| {
+            let mut lines: Vec<_> = list.iter().map(|s| map_str(s)).collect();
+            for place in places.split_whitespace() {
+                for reply in replies.split_whitespace() {
+                    lines.push(map_str(&format!("「{place}{reply}」")));
+                }
+            }
+            lines.retain(|ids| ids.len() >= 3);
+            lines
         };
+        let jp_sentences = dialogue(
+            JP_SENTENCES,
+            "港の倉庫で 霧の深い峠で 廃線の踏切で 市役所の受付で 旅館の玄関で 地下鉄の改札で
+             病院の待合室で 神社の境内で 営業所の駐車場で 城跡の展望台で 水族館の裏口で
+             商店街の薬局で 美術館の中庭で 劇場の楽屋で 避難所の体育館で 雪山の宿で",
+            "青い封筒を拾ったんだ。 偶然、幼なじみに出会ったの。 財布を落としたらしい。
+             誰かが僕の名前を呼んだ。 妙な噂を耳にしたよ。 怪しい影を見かけなかった？
+             合流する予定だったのに…… 兄が迎えに来るのを待ってる。 無線機の電池が切れた！
+             証拠の写真を撮ったぞ。 迷子の姉妹を保護しました。 手袋を片方なくしちゃった。
+             謎の暗号を解いたんだ！ 懐中時計を交換したよね？ 警備員に事情を説明して。
+             鍵の束を預かったんだけど……",
+        );
+        let sc_sentences = dialogue(
+            SC_SENTENCES,
+            "趁着天还没黑， 等暴风雨停了， 如果航班取消， 等修理厂开门， 要是隧道封了，
+             既然预算有限， 等博物馆闭馆， 趁队长还在， 等邻居搬走以后， 等这场比赛结束，
+             要是计划有变， 等潮水退了， 趁巡逻队还没回来， 等医生检查完， 等电梯修好，
+             如果明天放假，",
+            "咱们去码头碰头吧。 你能陪我去趟银行吗？ 先把合同送到律师那里。
+             我就去仓库取工具。 别忘了通知旅客换票。 我打算骑车绕过那座桥。
+             你负责清点剩下的物资。 我们再商量撤退路线。 请把钥匙交给值班经理。
+             我得回宿舍拿护照。 把录音备份到电脑上吧。 记得提前预约会议室。
+             谁去照顾受伤的小狗？ 我想亲自向她道歉…… 先确认一下设备是否正常。
+             帮我把这箱药品搬上车！",
+        );
+        let tc_sentences = dialogue(
+            TC_SENTENCES,
+            "剛才在櫃檯， 昨晚在巷口， 那年在漁村， 前天在診所， 週末在書店， 上次在郵局，
+             昨天在餐廳， 剛剛在車站， 那天在碼頭， 清晨在市場， 中午在校門口， 傍晚在廣場，
+             早上在辦公室， 上個月在劇院， 放學後在操場， 上星期在機場，",
+            "我碰巧遇見了舅舅。 有人把雨傘拿錯了。 我差點忘了領包裹！
+             是誰偷偷換掉了照片？ 我看到一隻受傷的麻雀。 媽媽突然接到一通電話。
+             我才發現鑰匙不見了…… 他終於承認自己的錯誤。 他們為了獎金吵了一架。
+             有個陌生人問我怎麼去醫院。 你為什麼突然跑掉？ 他答應陪我去買禮物。
+             她把戒指還給了我。 我無意間聽見了那段對話。 警察攔住了那輛貨車。
+             姊姊送了我一張音樂會的票。",
+        );
+        let mut in_dialogue = vec![false; id_to_char.len()];
+        for &id in jp_sentences
+            .iter()
+            .chain(&sc_sentences)
+            .chain(&tc_sentences)
+            .flatten()
+        {
+            in_dialogue[id] = true;
+        }
+        let rare_han = all_kanji_ids
+            .iter()
+            .copied()
+            .filter(|&id| !in_dialogue[id])
+            .collect();
 
         Self {
             fonts,
@@ -255,10 +387,60 @@ impl LineRenderer {
             jp_fonts,
             sc_fonts,
             tc_fonts,
-            jp_sentences: map_sentences(JP_SENTENCES),
-            sc_sentences: map_sentences(SC_SENTENCES),
-            tc_sentences: map_sentences(TC_SENTENCES),
+            jp_sentences,
+            sc_sentences,
+            tc_sentences,
+            rare_han,
+            digits: map_str("０１２３４５６７８９0123456789"),
+            char_to_id,
         }
+    }
+
+    fn char_id(&self, ch: char) -> Option<usize> {
+        self.char_to_id.get(&ch).copied().or_else(|| {
+            if ('０'..='９').contains(&ch) {
+                self.char_to_id
+                    .get(&char::from_u32(ch as u32 - 0xfee0)?)
+                    .copied()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// UTF-8, optional jp/sc/tc tab.
+    pub fn add_corpus(&mut self, text: &str) -> Result<usize, String> {
+        let mut added = 0;
+        for line in text.lines() {
+            let (tag, text) = line
+                .trim_start_matches('\u{feff}')
+                .split_once('\t')
+                .unwrap_or(("", line));
+            let ids: Vec<_> = text.chars().filter_map(|c| self.char_id(c)).collect();
+            if ids.len() < 3 {
+                continue;
+            }
+            let pool = match tag {
+                "jp" | "ja" => &mut self.jp_sentences,
+                "tc" => &mut self.tc_sentences,
+                "sc" => &mut self.sc_sentences,
+                "" if text.chars().any(|c| ('ぁ'..='ヿ').contains(&c)) => &mut self.jp_sentences,
+                "" if text
+                    .chars()
+                    .any(|c| "這個們為說會裡對學還見體實時來".contains(c)) =>
+                {
+                    &mut self.tc_sentences
+                }
+                "" => &mut self.sc_sentences,
+                _ => return Err(format!("unknown corpus script: {tag}")),
+            };
+            pool.push(ids);
+            added += 1;
+        }
+        if added == 0 {
+            return Err("no usable corpus lines".into());
+        }
+        Ok(added)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -303,8 +485,6 @@ impl LineRenderer {
         self.tc_fonts.len()
     }
 
-    /// Generate a diverse synthetic line target (NEVER copied from any test/benchmark file).
-    /// Returns `(target_ids, script_tag)` where `script_tag` is `0=uniform, 1=JP(60%), 2=SC(30%), 3=TC(10%)`.
     fn sample_line_target(
         &self,
         rng: &mut SmallRng,
@@ -312,193 +492,77 @@ impl LineRenderer {
         max_len: usize,
         uniform_prob: f32,
     ) -> (Vec<usize>, u8) {
-        let len = rng.gen_range(min_len..=max_len.max(min_len));
-        let mode: f32 = rng.gen();
+        let len = rng.gen_range(min_len..=max_len.max(min_len)).max(1);
+        if rng.gen::<f32>() < uniform_prob {
+            return (
+                (0..len)
+                    .map(|_| rng.gen_range(0..self.vocab_size()))
+                    .collect(),
+                0,
+            );
+        }
+        let script = match rng.gen_range(0..10) {
+            0..=4 => 1,
+            5..=7 => 2,
+            _ => 3,
+        };
+        let (sentences, common, han, punct) = match script {
+            1 => (
+                &self.jp_sentences,
+                &self.jp_hira,
+                &self.jp_kanji_ids,
+                &self.jp_punct,
+            ),
+            2 => (
+                &self.sc_sentences,
+                &self.zh_sc_common,
+                &self.sc_hanzi_ids,
+                &self.zh_punct,
+            ),
+            _ => (
+                &self.tc_sentences,
+                &self.zh_tc_common,
+                &self.tc_hanzi_ids,
+                &self.zh_punct,
+            ),
+        };
+        if !sentences.is_empty() && rng.gen_bool(0.5) {
+            return (sample_dialogue(sentences, min_len.max(1), len, rng), script);
+        }
         let mut ids = Vec::with_capacity(len);
-
-        // Among realistic lines: 60% JP, 30% Simplified Chinese, 10% Traditional Chinese.
-        let non_u = 1.0 - uniform_prob;
-        let jp_end = uniform_prob + non_u * 0.60;
-        let sc_end = jp_end + non_u * 0.30;
-
-        let sample_natural = |pool: &[Vec<usize>], rng: &mut SmallRng, target_len: usize| -> Option<Vec<usize>> {
-            if pool.is_empty() || rng.gen::<f32>() >= 0.65 {
-                return None;
-            }
-            let mut out = Vec::with_capacity(target_len);
-            let s1 = &pool[rng.gen_range(0..pool.len())];
-            if s1.len() >= target_len {
-                let start = rng.gen_range(0..=s1.len() - target_len);
-                out.extend_from_slice(&s1[start..start + target_len]);
-            } else {
-                out.extend_from_slice(s1);
-                while out.len() < target_len {
-                    let s2 = &pool[rng.gen_range(0..pool.len())];
-                    let need = target_len - out.len();
-                    if s2.len() >= need {
-                        let start = rng.gen_range(0..=s2.len() - need);
-                        out.extend_from_slice(&s2[start..start + need]);
-                    } else {
-                        out.extend_from_slice(s2);
-                    }
+        let quotes = match rng.gen_range(0..10) {
+            0..=2 => Some(('「', '」')),
+            3..=4 if script == 2 => Some(('“', '”')),
+            3..=4 => Some(('『', '』')),
+            _ => None,
+        }
+        .filter(|_| len >= 4)
+        .and_then(|(l, r)| self.char_id(l).zip(self.char_id(r)));
+        if let Some((open, _)) = quotes {
+            ids.push(open);
+        }
+        let end = len - usize::from(quotes.is_some());
+        while ids.len() < end {
+            let roll = rng.gen_range(0..100);
+            if roll < 5 && ids.len() + 2 <= end {
+                if let Some(id) = self.char_id(if roll < 3 { '…' } else { '—' }) {
+                    ids.extend([id, id]);
+                    continue;
                 }
             }
-            Some(out)
-        };
-
-        let script: u8 = if mode < uniform_prob {
-            // Uniform across ALL 10,084 vocabulary characters (ensures rare kanji/hanzi coverage).
-            for _ in 0..len {
-                ids.push(rng.gen_range(0..self.id_to_char.len()));
-            }
-            0
-        } else if mode < jp_end {
-            if let Some(nat) = sample_natural(&self.jp_sentences, rng, len) {
-                ids = nat;
-            } else {
-                // Synthetic Japanese VN-style line (quotes, ellipses, kana + kanji + punct + occasional ASCII).
-                let q_roll: f32 = rng.gen();
-                let quote_pair = if q_roll < 0.45 && len >= 4 && self.jp_punct.len() >= 4 {
-                    Some((self.jp_punct[0], self.jp_punct[1])) // 「」
-                } else if q_roll < 0.58 && len >= 4 && self.jp_punct.len() >= 4 {
-                    Some((self.jp_punct[2], self.jp_punct[3])) // 『』
-                } else {
-                    None
-                };
-                if let Some((qo, _)) = quote_pair {
-                    ids.push(qo);
-                }
-                let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
-                let mut k = 0;
-                while k < inner {
-                    let r: f32 = rng.gen();
-                    if r < 0.04 && k + 2 <= inner && self.jp_punct.len() >= 9 {
-                        // Paired ellipsis ……
-                        ids.push(self.jp_punct[8]);
-                        ids.push(self.jp_punct[8]);
-                        k += 2;
-                        continue;
-                    }
-                    let id = if r < 0.42 {
-                        self.pick_from(&self.jp_hira, rng)
-                    } else if r < 0.68 {
-                        self.pick_from(&self.jp_kanji_ids, rng)
-                    } else if r < 0.82 {
-                        self.pick_from(&self.jp_kata, rng)
-                    } else if r < 0.89 {
-                        self.pick_from(&self.all_kanji_ids, rng)
-                    } else if r < 0.96 {
-                        self.pick_from(&self.jp_punct, rng)
-                    } else {
-                        self.pick_from(&self.ascii_ids, rng)
-                    };
-                    ids.push(id);
-                    k += 1;
-                }
-                if let Some((_, qc)) = quote_pair {
-                    ids.push(qc);
-                }
-            }
-            1
-        } else if mode < sc_end {
-            if let Some(nat) = sample_natural(&self.sc_sentences, rng, len) {
-                ids = nat;
-            } else {
-                // Synthetic Simplified Chinese VN/article line (common SC + modern_zh_sc + shared CJK + punct).
-                let q_roll: f32 = rng.gen();
-                let quote_pair = if q_roll < 0.30 && len >= 4 && self.zh_punct.len() >= 6 {
-                    Some((self.zh_punct[0], self.zh_punct[1])) // 「」
-                } else if q_roll < 0.55 && len >= 4 && self.zh_punct.len() >= 6 {
-                    Some((self.zh_punct[4], self.zh_punct[5])) // “”
-                } else {
-                    None
-                };
-                if let Some((qo, _)) = quote_pair {
-                    ids.push(qo);
-                }
-                let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
-                let mut k = 0;
-                while k < inner {
-                    let r: f32 = rng.gen();
-                    if r < 0.04 && k + 2 <= inner && self.zh_punct.len() >= 14 {
-                        ids.push(self.zh_punct[12]); // …
-                        ids.push(self.zh_punct[12]);
-                        k += 2;
-                        continue;
-                    }
-                    let id = if r < 0.52 {
-                        self.pick_from(&self.zh_sc_common, rng)
-                    } else if r < 0.80 {
-                        self.pick_from(&self.sc_hanzi_ids, rng)
-                    } else if r < 0.89 {
-                        self.pick_from(&self.all_kanji_ids, rng)
-                    } else if r < 0.96 {
-                        self.pick_from(&self.zh_punct, rng)
-                    } else {
-                        self.pick_from(&self.ascii_ids, rng)
-                    };
-                    ids.push(id);
-                    k += 1;
-                }
-                if let Some((_, qc)) = quote_pair {
-                    ids.push(qc);
-                }
-            }
-            2
-        } else {
-            if let Some(nat) = sample_natural(&self.tc_sentences, rng, len) {
-                ids = nat;
-            } else {
-                // Synthetic Traditional Chinese VN/article line (common TC + modern_zh_tc + shared CJK + punct).
-                let q_roll: f32 = rng.gen();
-                let quote_pair = if q_roll < 0.45 && len >= 4 && self.zh_punct.len() >= 4 {
-                    Some((self.zh_punct[0], self.zh_punct[1])) // 「」
-                } else if q_roll < 0.60 && len >= 4 && self.zh_punct.len() >= 4 {
-                    Some((self.zh_punct[2], self.zh_punct[3])) // 『』
-                } else {
-                    None
-                };
-                if let Some((qo, _)) = quote_pair {
-                    ids.push(qo);
-                }
-                let inner = if quote_pair.is_some() { len.saturating_sub(2) } else { len };
-                let mut k = 0;
-                while k < inner {
-                    let r: f32 = rng.gen();
-                    if r < 0.04 && k + 2 <= inner && self.zh_punct.len() >= 14 {
-                        ids.push(self.zh_punct[12]);
-                        ids.push(self.zh_punct[12]);
-                        k += 2;
-                        continue;
-                    }
-                    let id = if r < 0.52 {
-                        self.pick_from(&self.zh_tc_common, rng)
-                    } else if r < 0.80 {
-                        self.pick_from(&self.tc_hanzi_ids, rng)
-                    } else if r < 0.89 {
-                        self.pick_from(&self.all_kanji_ids, rng)
-                    } else if r < 0.96 {
-                        self.pick_from(&self.zh_punct, rng)
-                    } else {
-                        self.pick_from(&self.ascii_ids, rng)
-                    };
-                    ids.push(id);
-                    k += 1;
-                }
-                if let Some((_, qc)) = quote_pair {
-                    ids.push(qc);
-                }
-            }
-            3
-        };
-
-        // Filter out control/newline chars and ensure non-empty.
-        ids.retain(|&id| {
-            let c = self.id_to_char[id];
-            !c.is_control() && c != ' ' && c != '\u{3000}'
-        });
-        if ids.is_empty() {
-            ids.push(self.pick_from(&self.jp_hira, rng));
+            let pool = match roll {
+                5..=34 => &self.all_kanji_ids,
+                35..=49 => han,
+                50..=59 if script == 1 => &self.jp_kata,
+                60..=67 => punct,
+                68..=71 => &self.digits,
+                72..=74 => &self.ascii_ids,
+                _ => common,
+            };
+            ids.push(self.pick_from(pool, rng));
+        }
+        if let Some((_, close)) = quotes {
+            ids.push(close);
         }
         (ids, script)
     }
@@ -556,7 +620,21 @@ impl LineRenderer {
         script: u8,
     ) -> (Vec<u8>, usize, Vec<usize>) {
         let mut rng = SmallRng::seed_from_u64(seed);
-        let chars: Vec<char> = target.iter().map(|&id| self.id_to_char[id]).collect();
+        let chars: Vec<char> = target
+            .iter()
+            .map(|&id| {
+                let ch = self.id_to_char[id];
+                if ch.is_ascii_digit() && rng.gen_bool(0.5) {
+                    let wide = char::from_u32(ch as u32 + 0xfee0).unwrap();
+                    if self.char_id(wide) == Some(id)
+                        && (0..self.fonts.len()).any(|i| self.fonts.get(i).glyph_id(wide).0 != 0)
+                    {
+                        return wide;
+                    }
+                }
+                ch
+            })
+            .collect();
         let base_font = self.pick_line_font(&chars, script, &mut rng);
 
         // Render at 2x supersampling (height = 64 -> downsample to 32) for crisp VN outlines.
@@ -899,12 +977,59 @@ impl LineRenderer {
         vn_heavy: bool,
         uniform_prob: f32,
     ) -> LineBatch {
+        self.render_samples(batch_size, seed, vn_heavy, |_, rng| {
+            self.sample_line_target(rng, min_len, max_len, uniform_prob)
+        })
+    }
+
+    pub fn validation_batch(
+        &self,
+        size: usize,
+        min: usize,
+        max: usize,
+        vn_heavy: bool,
+    ) -> LineBatch {
+        self.render_samples(size, 0xDEAD_BEEF, vn_heavy, |i, rng| {
+            let n = rng.gen_range(min..=max.max(min)).max(1);
+            let pools = [&self.jp_sentences, &self.sc_sentences, &self.tc_sentences];
+            let group = i % 5;
+            if group < 3 && !pools[group].is_empty() {
+                return (
+                    sample_dialogue(pools[group], min.max(1), max.max(min).max(1), rng),
+                    group as u8 + 1,
+                );
+            }
+            if group == 3 && !self.rare_han.is_empty() {
+                return (
+                    (0..n)
+                        .map(|_| self.pick_from(&self.rare_han, rng))
+                        .collect(),
+                    0,
+                );
+            }
+            let (mut ids, script) = self.sample_line_target(rng, n, n, 0.0);
+            for (id, ch) in ids.iter_mut().zip("……——１２".chars()) {
+                if let Some(value) = self.char_id(ch) {
+                    *id = value;
+                }
+            }
+            (ids, script)
+        })
+    }
+
+    fn render_samples(
+        &self,
+        batch_size: usize,
+        seed: u64,
+        vn_heavy: bool,
+        sample: impl Fn(usize, &mut SmallRng) -> (Vec<usize>, u8) + Sync,
+    ) -> LineBatch {
         let items: Vec<(Vec<u8>, usize, Vec<usize>, Vec<usize>, String)> = (0..batch_size)
             .into_par_iter()
             .map(|bi| {
                 let sample_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(bi as u64 * 1013 + 17);
                 let mut rng = SmallRng::seed_from_u64(sample_seed);
-                let (target, script) = self.sample_line_target(&mut rng, min_len, max_len, uniform_prob);
+                let (target, script) = sample(bi, &mut rng);
                 let text: String = target.iter().map(|&id| self.id_to_char[id]).collect();
                 let (img, w, cframes) = self.render_single_line_script(&target, sample_seed ^ 0x517C_C1B7_2722_0A95, vn_heavy, script);
                 (img, w, target, cframes, text)

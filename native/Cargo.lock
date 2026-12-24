@@ -234,6 +234,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "image",
+ "ocr-ctc",
  "ocr-det",
  "ocr-formats",
  "ocr-infer",

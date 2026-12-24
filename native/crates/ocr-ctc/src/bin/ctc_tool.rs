@@ -6,6 +6,7 @@ use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,6 +89,57 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn training_path(path: &Path) -> Result<PathBuf, String> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if path
+        .components()
+        .any(|p| p.as_os_str().eq_ignore_ascii_case("real_vn_eval"))
+    {
+        return Err("evaluation files cannot supply training data".into());
+    }
+    Ok(path)
+}
+
+fn background_allowed(path: &Path, excluded: &HashSet<u64>) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let id = stem.rsplit('_').nth(1).and_then(|s| s.parse::<u64>().ok());
+    !path.is_symlink() && id.is_none_or(|id| !excluded.contains(&id))
+}
+
+fn training_backgrounds(root: &Path, dir: &Path) -> Result<BackgroundBank, String> {
+    #[derive(Deserialize)]
+    struct Title {
+        appid: u64,
+    }
+    let manifest = root.join("runs/real_vn_eval/manifest.json");
+    if !manifest.exists() || !dir.exists() {
+        eprintln!("No background directory or exclusion list. Using synthetic panels.");
+        return Ok(BackgroundBank::default());
+    }
+    let titles: Vec<Title> =
+        serde_json::from_reader(fs::File::open(manifest).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let excluded = titles.into_iter().map(|t| t.appid).collect();
+    Ok(BackgroundBank::from_dir_filtered(
+        training_path(dir)?,
+        BackgroundBank::DEFAULT_MAX_BACKGROUNDS,
+        |path| background_allowed(path, &excluded),
+    ))
+}
+
+#[test]
+fn excludes_title_variants() {
+    let excluded = HashSet::from([123]);
+    for name in ["123_0.jpg", "v4_123_5.png"] {
+        assert!(!background_allowed(Path::new(name), &excluded));
+    }
+    assert!(background_allowed(Path::new("v4_456_0.jpg"), &excluded));
+}
+
 fn cmd_train(args: &[String]) -> Result<(), String> {
     let root = repo_root();
     let pack_path = get_arg(args, "--pack")
@@ -112,6 +164,16 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     }
     if let Some(v) = get_arg(args, "--lr") {
         tcfg.lr = v.parse().map_err(|e| format!("bad --lr: {e}"))?;
+    }
+    tcfg.train_protos = args.iter().any(|a| a == "--train-protos");
+    if args.iter().any(|a| a == "--proto-lr") {
+        if !tcfg.train_protos {
+            return Err("--proto-lr requires --train-protos".into());
+        }
+        let lr = get_arg(args, "--proto-lr").ok_or("missing --proto-lr value")?;
+        tcfg.proto_lr = Some(lr.parse().map_err(|e| format!("bad --proto-lr: {e}"))?);
+    } else if tcfg.train_protos {
+        tcfg.proto_lr = Some(0.25 * tcfg.lr);
     }
     if let Some(v) = get_arg(args, "--min-lr") {
         tcfg.min_lr = v.parse().map_err(|e| format!("bad --min-lr: {e}"))?;
@@ -143,8 +205,18 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
 
     let pack = Q8PackFile::load(&pack_path).map_err(|e| e.to_string())?;
     let fonts = FontBank::from_dir(&fonts_dir)?;
-    let bgs = BackgroundBank::from_dir(&bgs_dir, BackgroundBank::DEFAULT_MAX_BACKGROUNDS);
-    let renderer = LineRenderer::new(fonts, bgs, &pack);
+    let bgs = training_backgrounds(&root, &bgs_dir)?;
+    let mut renderer = LineRenderer::new(fonts, bgs, &pack);
+    if args.iter().any(|a| a == "--corpus") {
+        let path = get_arg(args, "--corpus").ok_or("missing --corpus path")?;
+        let text =
+            fs::read_to_string(training_path(Path::new(&path))?).map_err(|e| e.to_string())?;
+        if text.trim_start().starts_with(['[', '{']) {
+            return Err("expected plain text or script-tagged TSV corpus".into());
+        }
+        println!("[ctc-train] corpus lines={}", renderer.add_corpus(&text)?);
+        tcfg.corpus = Some(path);
+    }
 
     let mut mcfg = CtcConfig::default();
     mcfg.vocab_size = pack.n_prototypes;
@@ -433,7 +505,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let root = repo_root();
     let model_path = get_arg(args, "--model")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("runs/v6_ctc_r1/model_q8.lctc"));
+        .unwrap_or_else(|| root.join("runs/v6_ctc_r3/model_q8.lctc"));
     let pack_path = get_arg(args, "--pack")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("runs/v5_vk_r1/pack.q8pack"));
@@ -599,6 +671,7 @@ fn main() {
         _ => {
             println!("Usage:");
             println!("  ctc-tool train [--pack P] [--out DIR] [--steps N] [--batch-size B] [--lr LR] [--resume M]");
+            println!("                 [--train-protos] [--proto-lr LR] [--corpus UTF8_TEXT_OR_TSV]");
             println!("  ctc-tool bench [--model M.lctc] [--pack P.q8pack] [--manifest M.json] [--sample N] [--seed S]");
             println!("  ctc-tool info  --model M.lctc");
             Ok(())
