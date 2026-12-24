@@ -47,7 +47,7 @@ pub fn decode_orientation(cos_2t: f32, sin_2t: f32) -> (f32, bool) {
     (angle_rad, is_vertical)
 }
 
-fn compute_deskew_deg(angle_deg: f32, is_vertical: bool) -> f32 {
+pub(crate) fn compute_deskew_deg(angle_deg: f32, is_vertical: bool) -> f32 {
     if !is_vertical {
         return -angle_deg;
     }
@@ -388,12 +388,7 @@ pub fn box_iou(a: [i32; 4], b: [i32; 4]) -> f32 {
     }
 }
 
-/// Merge line boxes split across a tile seam into a single combined region.
-///
-/// For horizontal lines (`!is_vertical`), two boxes merge when they have `>= 60%` vertical
-/// overlap (`inter_y / min(h1, h2) >= 0.6`), similar height (`max(h1, h2) / min(h1, h2) <= 1.6`),
-/// and horizontal gap `<= 0.5 * min(h1, h2)` (or overlapping X). Vertical lines use the
-/// analogous X-overlap, width-similarity, and Y-gap criteria.
+/// Join aligned fragments.
 pub fn stitch_split_lines(mut boxes: Vec<DetectedLineRegion>) -> Vec<DetectedLineRegion> {
     if boxes.len() <= 1 {
         return boxes;
@@ -403,31 +398,16 @@ pub fn stitch_split_lines(mut boxes: Vec<DetectedLineRegion>) -> Vec<DetectedLin
         if a.is_vertical != b.is_vertical {
             return false;
         }
-        let ba = a.bbox_xyxy;
-        let bb = b.bbox_xyxy;
-        if !a.is_vertical {
-            let h1 = (ba[3] - ba[1]).max(1) as f32;
-            let h2 = (bb[3] - bb[1]).max(1) as f32;
-            let min_h = h1.min(h2);
-            let max_h = h1.max(h2);
-            let inter_y = (ba[3].min(bb[3]) - ba[1].max(bb[1])).max(0) as f32;
-            if inter_y / min_h < 0.6 || max_h / min_h > 1.6 {
-                return false;
-            }
-            let gap_x = (ba[0].max(bb[0]) - ba[2].min(bb[2])) as f32;
-            gap_x <= 0.5 * min_h
-        } else {
-            let w1 = (ba[2] - ba[0]).max(1) as f32;
-            let w2 = (bb[2] - bb[0]).max(1) as f32;
-            let min_w = w1.min(w2);
-            let max_w = w1.max(w2);
-            let inter_x = (ba[2].min(bb[2]) - ba[0].max(bb[0])).max(0) as f32;
-            if inter_x / min_w < 0.6 || max_w / min_w > 1.6 {
-                return false;
-            }
-            let gap_y = (ba[1].max(bb[1]) - ba[3].min(bb[3])) as f32;
-            gap_y <= 0.5 * min_w
-        }
+        let (along, across) = if a.is_vertical { (1, 0) } else { (0, 1) };
+        let [a, b] = [a, b].map(|r| r.bbox_xyxy.map(i64::from));
+        let thickness = |r: [i64; 4]| r[across + 2] - r[across];
+        let small = thickness(a).min(thickness(b));
+        let large = thickness(a).max(thickness(b));
+        let overlap = |i: usize| a[i + 2].min(b[i + 2]) - a[i].max(b[i]);
+        small > 0
+            && large * 4 <= small * 7
+            && overlap(across) * 100 >= small * 65
+            && -overlap(along) * 100 <= small * 85
     }
 
     fn combine(a: &DetectedLineRegion, b: &DetectedLineRegion) -> DetectedLineRegion {
@@ -438,16 +418,16 @@ pub fn stitch_split_lines(mut boxes: Vec<DetectedLineRegion>) -> Vec<DetectedLin
         let x1 = ba[2].max(bb[2]);
         let y1 = ba[3].max(bb[3]);
         let primary = if a.area_px >= b.area_px { a } else { b };
-        let bbox_area = ((x1 - x0).max(0) as usize) * ((y1 - y0).max(0) as usize);
+        let bbox_area = (x1.abs_diff(x0) as usize).saturating_mul(y1.abs_diff(y0) as usize);
         DetectedLineRegion {
             bbox_xyxy: [x0, y0, x1, y1],
-            center_xy: [0.5 * (x0 + x1) as f32, 0.5 * (y0 + y1) as f32],
+            center_xy: [0.5 * (x0 as f32 + x1 as f32), 0.5 * (y0 as f32 + y1 as f32)],
             angle_rad: primary.angle_rad,
             angle_deg: primary.angle_deg,
             is_vertical: primary.is_vertical,
             deskew_deg: primary.deskew_deg,
             score: a.score.max(b.score),
-            area_px: (a.area_px + b.area_px).min(bbox_area.max(1)),
+            area_px: a.area_px.saturating_add(b.area_px).min(bbox_area.max(1)),
         }
     }
 
@@ -565,6 +545,99 @@ pub fn nms_boxes(boxes: Vec<DetectedLineRegion>, iou_thresh: f32) -> Vec<Detecte
         .collect();
     sort_reading_order(&mut out);
     out
+}
+
+/// Tighten a horizontal line bounding box vertically using full-resolution horizontal
+/// gradient projection so boxes hug text ink tightly rather than including loose padding.
+pub fn tighten_box_vertical(
+    region: &mut DetectedLineRegion,
+    rgb_or_gray: &[u8],
+    img_w: usize,
+    img_h: usize,
+    channels: usize,
+) {
+    if region.is_vertical
+        || !region.angle_rad.is_finite()
+        || !(-15.0..=15.0).contains(&region.angle_deg)
+        || !matches!(channels, 1 | 3)
+        || img_w > i32::MAX as usize
+        || img_h > i32::MAX as usize
+        || img_w
+            .checked_mul(img_h)
+            .and_then(|n| n.checked_mul(channels))
+            != Some(rgb_or_gray.len())
+    {
+        return;
+    }
+    let x0 = region.bbox_xyxy[0].clamp(0, img_w as i32) as usize;
+    let y0 = region.bbox_xyxy[1].clamp(0, img_h as i32) as usize;
+    let x1 = region.bbox_xyxy[2].clamp(0, img_w as i32) as usize;
+    let y1 = region.bbox_xyxy[3].clamp(0, img_h as i32) as usize;
+    if x1 <= x0 + 2 || y1 <= y0 + 12 {
+        return;
+    }
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+
+    let luma_at = |x: usize, y: usize| -> i32 {
+        let idx = (y * img_w + x) * channels;
+        if channels == 3 {
+            (rgb_or_gray[idx] as i32 * 77
+                + rgb_or_gray[idx + 1] as i32 * 150
+                + rgb_or_gray[idx + 2] as i32 * 29)
+                >> 8
+        } else {
+            rgb_or_gray[idx] as i32
+        }
+    };
+
+    let mut row_energy = vec![0.0f32; bh];
+    let inv_w = 1.0 / (bw - 1) as f32;
+    let mut peak = 0.0f32;
+    for (r, energy) in row_energy.iter_mut().enumerate() {
+        let y = y0 + r;
+        let mut prev = luma_at(x0, y);
+        let mut acc = 0i64;
+        for x in (x0 + 1)..x1 {
+            let cur = luma_at(x, y);
+            acc += i64::from((cur - prev).abs());
+            prev = cur;
+        }
+        let e = acc as f32 * inv_w;
+        *energy = e;
+        if e > peak {
+            peak = e;
+        }
+    }
+
+    let mut sorted = row_energy.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[(bh as f32 * 0.15) as usize];
+    if peak - floor < 4.0 {
+        return;
+    }
+    let thr = floor + 0.22 * (peak - floor);
+
+    let Some(r_top) = row_energy.iter().position(|&e| e >= thr) else {
+        return;
+    };
+    let Some(r_bot) = row_energy.iter().rposition(|&e| e >= thr) else {
+        return;
+    };
+    if r_bot <= r_top + 4 {
+        return;
+    }
+
+    let tight_h = r_bot - r_top + 1;
+    let pad = (tight_h as f32 * 0.12).round().clamp(2.0, 6.0) as usize;
+    let ny0 = (y0 + r_top).saturating_sub(pad).max(y0);
+    let ny1 = (y0 + r_bot + 1 + pad).min(y1);
+    let bbox = [x0 as i32, ny0 as i32, x1 as i32, ny1 as i32];
+    if ny1 > ny0 + 6 && bbox != region.bbox_xyxy {
+        region.bbox_xyxy = bbox;
+        region.center_xy = [0.5 * (x0 + x1) as f32, 0.5 * (ny0 + ny1) as f32];
+        region.area_px = bw * (ny1 - ny0);
+    }
 }
 
 /// Center-anchored box expansion/contraction clamped to `[0, img_w] x [0, img_h]`
