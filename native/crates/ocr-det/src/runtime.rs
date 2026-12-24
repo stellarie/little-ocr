@@ -245,8 +245,8 @@ impl StandaloneDetector {
         w: usize,
         h: usize,
         opts: &ExtractOptions,
-        _min_tiles: usize,
-        _max_tiles: usize,
+        min_tiles: usize,
+        max_tiles: usize,
     ) -> Result<Vec<DetectedLineRegion>, LdetError> {
         let channels = image_channels(rgb_or_gray.len(), w, h)?;
         if rgb_or_gray.is_empty() {
